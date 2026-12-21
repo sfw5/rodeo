@@ -319,6 +319,35 @@ class ArchiveRepository(private val context: Context) {
         updateApprovalStatus(approvalItem, ApprovalStatus.FAILED, err)
       }
       log("ERROR", "DOWNLOAD", "$name ($version): $err")
+      if (cfg.manualInstallOnFailure) {
+        val prompt =
+          BuildReadyPromptState(
+            approvalId = approvalItem?.id,
+            archiveRecordId = null,
+            repoTitle = repoTitle,
+            assetName = name,
+            version = version,
+            savedFilePath = "",
+            extractedDirPath = "",
+            apkNamesSummary = "",
+            htmlUrl = htmlUrl,
+            sizeBytes = expectedSizeBytes,
+            autoDownloaded = autoTriggered,
+            isFailureFallback = true,
+            failureReason = "Automatic download failed: $err",
+          )
+        BuildPipelineBus.showBuildReadyPrompt(prompt)
+        if (cfg.notificationsEnabled) {
+          notifications.showAutoInstallFailedNotification(
+            approvalId = approvalItem?.id,
+            archiveRecordId = null,
+            repoTitle = repoTitle,
+            assetName = name,
+            version = version,
+            failureReason = err,
+          )
+        }
+      }
       return false
     }
 
@@ -410,6 +439,35 @@ class ArchiveRepository(private val context: Context) {
         )
         if (approvalItem != null) {
           updateApprovalStatus(approvalItem.copy(localUri = savedPath), ApprovalStatus.FAILED, err)
+        }
+        if (cfg.manualInstallOnFailure) {
+          val prompt =
+            BuildReadyPromptState(
+              approvalId = approvalItem?.id,
+              archiveRecordId = null,
+              repoTitle = repoTitle,
+              assetName = name,
+              version = version,
+              savedFilePath = savedPath,
+              extractedDirPath = "",
+              apkNamesSummary = "",
+              htmlUrl = htmlUrl,
+              sizeBytes = file.length(),
+              autoDownloaded = autoTriggered,
+              isFailureFallback = true,
+              failureReason = "Automatic extraction failed. Zip archive is saved for manual inspection/install.",
+            )
+          BuildPipelineBus.showBuildReadyPrompt(prompt)
+          if (cfg.notificationsEnabled) {
+            notifications.showAutoInstallFailedNotification(
+              approvalId = approvalItem?.id,
+              archiveRecordId = null,
+              repoTitle = repoTitle,
+              assetName = name,
+              version = version,
+              failureReason = "Extraction failed; archive preserved",
+            )
+          }
         }
         return false
       }

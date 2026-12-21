@@ -237,6 +237,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
           it.zipFileName.contains(item.assetName.substringBeforeLast("."), ignoreCase = true) &&
             it.status == ArchiveStatus.STAGED.name
         }
+      val isFailed = item.status == ApprovalStatus.FAILED.name
       BuildPipelineBus.showBuildReadyPrompt(
         BuildReadyPromptState(
           approvalId = item.id,
@@ -250,6 +251,8 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
           htmlUrl = item.htmlUrl,
           sizeBytes = item.sizeBytes,
           autoDownloaded = item.status == ApprovalStatus.APPROVED.name,
+          isFailureFallback = isFailed,
+          failureReason = item.errorMessage,
         )
       )
     }
@@ -342,6 +345,56 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       if (enabled) "Auto-download enabled for successful builds"
       else "Auto-download paused — builds will wait for approval"
     )
+  }
+
+  fun setManualInstallOnFailure(enabled: Boolean) {
+    repository.preferences.update { it.copy(manualInstallOnFailure = enabled) }
+    emitMessage(
+      if (enabled) "Manual install fallback enabled on auto-install failures"
+      else "Manual install fallback disabled on failures"
+    )
+  }
+
+  fun triggerManualInstallForDownload(state: DownloadProgressState) {
+    val approval =
+      approvals.value.firstOrNull { it.assetName == state.artifactName && it.version == state.version }
+    val prompt =
+      BuildReadyPromptState(
+        approvalId = approval?.id,
+        archiveRecordId = null,
+        repoTitle = approval?.title ?: "GitHub Build",
+        assetName = state.artifactName,
+        version = state.version,
+        savedFilePath = approval?.localUri ?: "",
+        extractedDirPath = "",
+        apkNamesSummary = "",
+        htmlUrl = approval?.htmlUrl ?: "",
+        sizeBytes = state.totalBytes,
+        autoDownloaded = false,
+        isFailureFallback = true,
+        failureReason = state.errorMessage ?: "Automatic installation encountered an error.",
+      )
+    BuildPipelineBus.showBuildReadyPrompt(prompt)
+  }
+
+  fun triggerManualInstallForApproval(item: PendingApproval) {
+    val prompt =
+      BuildReadyPromptState(
+        approvalId = item.id,
+        archiveRecordId = null,
+        repoTitle = item.title,
+        assetName = item.assetName,
+        version = item.version,
+        savedFilePath = item.localUri ?: "",
+        extractedDirPath = "",
+        apkNamesSummary = "",
+        htmlUrl = item.htmlUrl,
+        sizeBytes = item.sizeBytes,
+        autoDownloaded = false,
+        isFailureFallback = true,
+        failureReason = item.errorMessage ?: "Automatic installation encountered an error.",
+      )
+    BuildPipelineBus.showBuildReadyPrompt(prompt)
   }
 
   fun setNotificationsEnabled(enabled: Boolean) {

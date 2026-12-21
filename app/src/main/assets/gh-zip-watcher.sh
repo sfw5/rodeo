@@ -172,8 +172,9 @@ install_extracted_apks() {
 
   while IFS= read -r apk; do
     [ -n "$apk" ] || continue
+    local install_failed=0
+    local dest="$apk"
     if is_termux && command -v termux-open >/dev/null 2>&1; then
-      local dest="$apk"
       if [ -d "$HOME/storage/downloads" ]; then
         dest="$HOME/storage/downloads/$(basename "$apk")"
         cp -f "$apk" "$dest"
@@ -182,14 +183,35 @@ install_extracted_apks() {
         cp -f "$apk" "$dest"
       fi
       log_info "Launching Android installer for $dest"
-      termux-open --view --content-type "application/vnd.android.package-archive" "$dest"
+      if ! termux-open --view --content-type "application/vnd.android.package-archive" "$dest"; then
+        log_warn "termux-open automatic launch failed for $dest"
+        install_failed=1
+      fi
     elif command -v adb >/dev/null 2>&1 && get_adb_device >/dev/null 2>&1; then
       local dev
       dev="$(get_adb_device)"
       log_info "Installing $(basename "$apk") via ADB onto $dev..."
-      adb -s "$dev" install -r -d "$apk"
+      if ! adb -s "$dev" install -r -d "$apk"; then
+        log_warn "ADB automatic install failed for $apk"
+        install_failed=1
+      fi
     else
       log_info "Extracted APK saved to $apk"
+    fi
+
+    if [ "$install_failed" -eq 1 ] && [ "${AI_MANUAL_INSTALL_ON_FAIL:-1}" -eq 1 ]; then
+      log_warn "Automatic install failed. Providing manual install fallback for $(basename "$apk")..."
+      if is_termux && command -v termux-notification >/dev/null 2>&1; then
+        local manual_cmd="termux-open '$dest'"
+        termux-notification \
+          --id "gh_manual_apk_$(basename "$apk" | tr -cd 'A-Za-z0-9_')" \
+          --title "Auto-Install Failed • Manual Install" \
+          --content "Run or tap: $manual_cmd" \
+          --priority high \
+          --button1 "Manual Install" \
+          --button1-action "$manual_cmd" || true
+      fi
+      send_android_toast "Auto-Install Failed" "Manual install ready: termux-open $(basename "$apk")"
     fi
   done <<< "$kept"
 

@@ -15,6 +15,7 @@ data class WatcherConfig(
   val pollIntervalSeconds: Int = 15,
   val autoExtract: Boolean = true,
   val autoDownloadBuilds: Boolean = true,
+  val manualInstallOnFailure: Boolean = true,
   val notificationsEnabled: Boolean = true,
   val maxExtractSizeMb: Int = 250,
   val repoUrl: String = "https://github.com/sfw5/gh-android-watcher",
@@ -55,6 +56,7 @@ class WatcherPreferences(context: Context) {
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 15).coerceIn(5, 300),
       autoExtract = prefs.getBoolean(KEY_AUTO_EXTRACT, true),
       autoDownloadBuilds = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
+      manualInstallOnFailure = prefs.getBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, true),
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS, true),
       maxExtractSizeMb = prefs.getInt(KEY_MAX_EXTRACT_MB, 250).coerceIn(10, 1024),
       repoUrl = primaryRepo,
@@ -77,6 +79,7 @@ class WatcherPreferences(context: Context) {
       putInt(KEY_POLL_INTERVAL, next.pollIntervalSeconds)
       putBoolean(KEY_AUTO_EXTRACT, next.autoExtract)
       putBoolean(KEY_AUTO_DOWNLOAD, next.autoDownloadBuilds)
+      putBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, next.manualInstallOnFailure)
       putBoolean(KEY_NOTIFICATIONS, next.notificationsEnabled)
       putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
       putString(KEY_REPO_URL, next.repoUrl)
@@ -99,6 +102,7 @@ class WatcherPreferences(context: Context) {
     private const val KEY_POLL_INTERVAL = "poll_interval"
     private const val KEY_AUTO_EXTRACT = "auto_extract"
     private const val KEY_AUTO_DOWNLOAD = "auto_download_builds"
+    private const val KEY_MANUAL_INSTALL_ON_FAILURE = "manual_install_on_failure"
     private const val KEY_NOTIFICATIONS = "notifications_enabled"
     private const val KEY_MAX_EXTRACT_MB = "max_extract_mb"
     private const val KEY_REPO_URL = "repo_url"

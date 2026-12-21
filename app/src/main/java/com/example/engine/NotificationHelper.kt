@@ -213,6 +213,56 @@ class NotificationHelper(private val context: Context) {
     return true
   }
 
+  fun showAutoInstallFailedNotification(
+    approvalId: Long?,
+    archiveRecordId: Long?,
+    repoTitle: String,
+    assetName: String,
+    version: String,
+    failureReason: String,
+  ): Boolean {
+    ensureChannels()
+    if (!hasNotificationPermission()) return false
+
+    val openIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_WATCHER, true)
+        if (approvalId != null) putExtra(EXTRA_PROMPT_APPROVAL_ID, approvalId)
+      }
+    val reqCode = (BUILD_NOTIF_BASE + ((approvalId ?: 101L) % 1000L) + 500L).toInt()
+    val pending =
+      PendingIntent.getActivity(
+        context,
+        reqCode,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val body =
+      buildString {
+        append("$repoTitle · $assetName")
+        append("\nVersion: $version")
+        append("\nAuto-install issue: $failureReason")
+        append("\nTap to open manual install & Termux handoff")
+      }
+
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_ALERTS)
+        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setContentTitle("Auto-Install Failed · Manual Install")
+        .setContentText("$assetName · Tap for manual install")
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setContentIntent(pending)
+        .addAction(0, "Manual Install", pending)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(reqCode, notification)
+    return true
+  }
+
   fun showTestNotification(): Boolean {
     ensureChannels()
     if (!hasNotificationPermission()) return false

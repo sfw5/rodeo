@@ -17,11 +17,14 @@ data class BuildReadyPromptState(
   val htmlUrl: String = "",
   val sizeBytes: Long = 0L,
   val autoDownloaded: Boolean = true,
+  val isFailureFallback: Boolean = false,
+  val failureReason: String? = null,
 ) {
   fun buildTermuxCommand(): String {
     val target =
       if (extractedDirPath.isNotBlank()) "$extractedDirPath/*.apk"
-      else savedFilePath
+      else if (savedFilePath.isNotBlank()) savedFilePath
+      else "/storage/emulated/0/Download/*.apk"
     return "termux-open \"$target\""
   }
 }

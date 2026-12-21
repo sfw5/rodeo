@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Inventory2
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -53,21 +54,22 @@ fun BuildReadyPromptDialog(
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
   val termuxCommand = prompt.buildTermuxCommand()
+  val isFailure = prompt.isFailureFallback
 
   AlertDialog(
     onDismissRequest = onDismiss,
     modifier = Modifier.testTag("build_ready_prompt_dialog"),
     icon = {
       Icon(
-        imageVector = Icons.Outlined.CheckCircle,
+        imageVector = if (isFailure) Icons.Outlined.WarningAmber else Icons.Outlined.CheckCircle,
         contentDescription = null,
-        tint = statusColors.success,
+        tint = if (isFailure) statusColors.warning else statusColors.success,
         modifier = Modifier.size(32.dp),
       )
     },
     title = {
       Text(
-        text = "Build Successful · Ready",
+        text = if (isFailure) "Auto-Install Failed · Manual Install" else "Build Successful · Ready",
         style = MaterialTheme.typography.titleLarge,
       )
     },
@@ -75,11 +77,16 @@ fun BuildReadyPromptDialog(
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Surface(
           shape = MaterialTheme.shapes.small,
-          color = statusColors.successContainer,
-          border = BorderStroke(1.dp, statusColors.success.copy(alpha = 0.35f)),
+          color = if (isFailure) statusColors.warningContainer else statusColors.successContainer,
+          border =
+            BorderStroke(
+              1.dp,
+              if (isFailure) statusColors.warning.copy(alpha = 0.45f)
+              else statusColors.success.copy(alpha = 0.35f),
+            ),
           modifier = Modifier.fillMaxWidth(),
         ) {
-          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
               text = prompt.assetName,
               style = MaterialTheme.typography.titleSmall,
@@ -90,10 +97,17 @@ fun BuildReadyPromptDialog(
             Text(
               text = "${prompt.version} · ${prompt.repoTitle} · ${FormatUtils.formatBytes(prompt.sizeBytes)}",
               style = MaterialTheme.typography.labelSmall,
-              color = statusColors.success,
+              color = if (isFailure) statusColors.warning else statusColors.success,
               maxLines = 2,
               overflow = TextOverflow.Ellipsis,
             )
+            if (isFailure && !prompt.failureReason.isNullOrBlank()) {
+              Text(
+                text = "Reason: ${prompt.failureReason}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
           }
         }
 
@@ -125,7 +139,7 @@ fun BuildReadyPromptDialog(
               modifier = Modifier.size(16.dp),
             )
             Text(
-              text = "TERMUX INSTALL HANDOFF",
+              text = if (isFailure) "MANUAL TERMUX INSTALL" else "TERMUX INSTALL HANDOFF",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -141,7 +155,10 @@ fun BuildReadyPromptDialog(
 
         Text(
           text =
-            "Saved to downloaded_zips${if (prompt.extractedDirPath.isNotBlank()) " and extracted to extracted_apks" else ""}. Direct in-app APK installation is omitted for Creator Program compliance — use Termux handoff or inspect the staged build.",
+            if (isFailure)
+              "Automatic install encountered an issue. Copy the Termux command above to install via Termux, or inspect the file below."
+            else
+              "Saved to downloaded_zips${if (prompt.extractedDirPath.isNotBlank()) " and extracted to extracted_apks" else ""}. Direct in-app APK installation is omitted for Creator Program compliance — use Termux handoff or inspect the staged build.",
           style = MaterialTheme.typography.labelSmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

@@ -65,6 +65,7 @@ fun SettingsScreen(
   onSetPollInterval: (Int) -> Unit,
   onSetAutoExtract: (Boolean) -> Unit,
   onSetAutoDownloadBuilds: (Boolean) -> Unit,
+  onSetManualInstallOnFailure: (Boolean) -> Unit,
   onSetNotificationsEnabled: (Boolean) -> Unit,
   onRequestNotificationPermission: () -> Unit,
   onSendTestNotification: () -> Unit,
@@ -236,6 +237,26 @@ fun SettingsScreen(
               checked = config.autoDownloadBuilds,
               onCheckedChange = onSetAutoDownloadBuilds,
               modifier = Modifier.testTag("toggle_auto_download_builds"),
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Manual Install on Failure", style = MaterialTheme.typography.titleSmall)
+              Text(
+                text = "Show manual install prompt and Termux commands when automatic install or extraction fails",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = config.manualInstallOnFailure,
+              onCheckedChange = onSetManualInstallOnFailure,
+              modifier = Modifier.testTag("toggle_manual_install_on_failure"),
             )
           }
 

@@ -242,5 +242,32 @@ class WatcherLogicTest {
         extractedDirPath = "/storage/extracted_apks/debug-apk",
       )
     assertEquals("termux-open \"/storage/extracted_apks/debug-apk/*.apk\"", prompt.buildTermuxCommand())
+
+    val fallbackPrompt =
+      com.example.engine.BuildReadyPromptState(
+        repoTitle = "sfw5/gh-android-watcher",
+        assetName = "app-debug.apk",
+        version = "run #43 (main@1234567)",
+        savedFilePath = "/sdcard/Download/app-debug.apk",
+        extractedDirPath = "",
+        isFailureFallback = true,
+        failureReason = "Extraction failed",
+      )
+    assertTrue(fallbackPrompt.isFailureFallback)
+    assertEquals("Extraction failed", fallbackPrompt.failureReason)
+    assertEquals("termux-open \"/sdcard/Download/app-debug.apk\"", fallbackPrompt.buildTermuxCommand())
+  }
+
+  @Test
+  fun `WatcherPreferences persists and reads manualInstallOnFailure setting`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = com.example.data.WatcherPreferences(context)
+    assertTrue(prefs.config.value.manualInstallOnFailure)
+
+    prefs.update { it.copy(manualInstallOnFailure = false) }
+    assertFalse(prefs.config.value.manualInstallOnFailure)
+
+    prefs.update { it.copy(manualInstallOnFailure = true) }
+    assertTrue(prefs.config.value.manualInstallOnFailure)
   }
 }

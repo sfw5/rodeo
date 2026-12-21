@@ -292,6 +292,7 @@ fun MainScreen(
                       onDownloadOnly = viewModel::downloadOnlyApproval,
                       onDismissApproval = viewModel::dismissApproval,
                       onReviewApproval = { item -> viewModel.openPromptForApproval(item.id) },
+                      onManualInstallDownload = viewModel::triggerManualInstallForDownload,
                       onClearResolvedApprovals = viewModel::clearResolvedApprovals,
                       onClearDownloadHistory = viewModel::clearDownloadHistory,
                       onOpenArchive = { id ->
@@ -344,6 +345,7 @@ fun MainScreen(
                       onSetPollInterval = viewModel::setPollInterval,
                       onSetAutoExtract = viewModel::setAutoExtract,
                       onSetAutoDownloadBuilds = viewModel::setAutoDownloadBuilds,
+                      onSetManualInstallOnFailure = viewModel::setManualInstallOnFailure,
                       onSetNotificationsEnabled = viewModel::setNotificationsEnabled,
                       onRequestNotificationPermission = requestNotifPermission,
                       onSendTestNotification = viewModel::sendTestNotification,

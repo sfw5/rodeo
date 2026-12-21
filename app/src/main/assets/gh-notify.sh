@@ -78,7 +78,31 @@ case "$ENV_TYPE" in
       "$BASH_BIN" "$SCRIPT_DIR/gh-install.sh" --job "$JOB_FILE" --download-only || true
     fi
 
-    # 3. Update notification with Install Prompt (tap body or button1) and explicit Termux PATH
+    # 3. If INSTALL_MODE=auto, attempt automatic install immediately, with manual install fallback
+    if [ "$INSTALL_MODE" = "auto" ] && [ -x "$SCRIPT_DIR/gh-install.sh" ]; then
+      log_info "Auto-install mode enabled. Executing automatic install..."
+      if ! "$BASH_BIN" "$SCRIPT_DIR/gh-install.sh" --job "$JOB_FILE"; then
+        log_warn "Automatic install failed. Prompting for manual install..."
+        MANUAL_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
+        DISMISS_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
+        termux-notification \
+          --id "$NOTIF_ID" \
+          --title "Auto-Install Failed • Manual Install" \
+          --content "$REPO • Automatic install failed. Tap for manual install." \
+          --priority high \
+          --sound \
+          --vibrate 300,150,300 \
+          --action "$MANUAL_CMD" \
+          --button1 "Manual Install" \
+          --button1-action "$MANUAL_CMD" \
+          --button2 "Dismiss" \
+          --button2-action "$DISMISS_CMD"
+        exit 0
+      fi
+      exit 0
+    fi
+
+    # 4. Standard notification with Install Prompt (tap body or button1) and explicit Termux PATH
     INSTALL_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
     DOWNLOAD_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE' --download-only; termux-notification-remove '$NOTIF_ID'"
     DISMISS_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"

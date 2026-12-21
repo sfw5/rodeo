@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tag
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -105,6 +106,7 @@ fun WatcherScreen(
   onDownloadOnly: (PendingApproval) -> Unit,
   onDismissApproval: (PendingApproval) -> Unit,
   onReviewApproval: (PendingApproval) -> Unit,
+  onManualInstallDownload: (DownloadProgressState) -> Unit,
   onClearResolvedApprovals: () -> Unit,
   onClearDownloadHistory: () -> Unit,
   onOpenArchive: (Long) -> Unit,
@@ -479,7 +481,11 @@ fun WatcherScreen(
         }
       } else {
         items(downloadHistory, key = { it.id }) { dl ->
-          DownloadProgressCard(state = dl)
+          DownloadProgressCard(
+            state = dl,
+            showManualInstallFallback = config.manualInstallOnFailure,
+            onManualInstall = onManualInstallDownload,
+          )
         }
       }
 
@@ -741,7 +747,11 @@ private fun WorkflowRunCard(
 }
 
 @Composable
-private fun DownloadProgressCard(state: DownloadProgressState) {
+private fun DownloadProgressCard(
+  state: DownloadProgressState,
+  showManualInstallFallback: Boolean,
+  onManualInstall: (DownloadProgressState) -> Unit,
+) {
   val statusColors = LocalStatusColors.current
   val accentColor =
     when {
@@ -828,6 +838,22 @@ private fun DownloadProgressCard(state: DownloadProgressState) {
           style = MaterialTheme.typography.labelSmall,
           color = statusColors.error,
         )
+      }
+
+      if (state.isFailed && showManualInstallFallback) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.End,
+        ) {
+          OutlinedButton(
+            onClick = { onManualInstall(state) },
+            modifier = Modifier.height(48.dp).testTag("manual_install_download_button_${state.id}"),
+          ) {
+            Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Manual Install")
+          }
+        }
       }
     }
   }
@@ -966,11 +992,10 @@ private fun ResolvedApprovalRow(
       ApprovalStatus.FAILED.name -> statusColors.error
       else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-  val canReview =
-    item.status == ApprovalStatus.APPROVED.name || item.status == ApprovalStatus.DOWNLOAD_ONLY.name
+  val canReview = true
 
   Surface(
-    onClick = { if (canReview) onReview() },
+    onClick = onReview,
     enabled = canReview,
     modifier = Modifier.fillMaxWidth().testTag("resolved_approval_${item.id}"),
     shape = MaterialTheme.shapes.small,
@@ -993,7 +1018,8 @@ private fun ResolvedApprovalRow(
         Text(
           text = buildString {
             append(item.version)
-            if (canReview) append(" · Tap for Termux / review prompt")
+            if (item.status == ApprovalStatus.FAILED.name) append(" · Tap for manual install")
+            else append(" · Tap for Termux / review prompt")
             item.errorMessage?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
           },
           style = MaterialTheme.typography.labelSmall,
