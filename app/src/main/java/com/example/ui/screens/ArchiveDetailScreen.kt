@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
@@ -201,7 +202,7 @@ fun ArchiveDetailScreen(
             }
 
             if (record.extractedPath.isNotBlank()) {
-              Column {
+              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                   text = "CENTRALIZED STAGING PATH",
                   style = MaterialTheme.typography.labelSmall,
@@ -212,6 +213,34 @@ fun ArchiveDetailScreen(
                   style = MaterialTheme.typography.labelMedium,
                   color = MaterialTheme.colorScheme.primary,
                 )
+                OutlinedButton(
+                  onClick = {
+                    val file = java.io.File(record.extractedPath)
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                      setDataAndType(uri, "resource/folder")
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching {
+                      context.startActivity(intent)
+                    }.onFailure {
+                      val fallback = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file), "*/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      runCatching { context.startActivity(fallback) }.onFailure {
+                        onMessage("Staged at: ${file.absolutePath}")
+                      }
+                    }
+                  },
+                  modifier = Modifier.height(40.dp).testTag("open_extracted_folder_button"),
+                ) {
+                  Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Open Staging Folder")
+                }
               }
             }
 
