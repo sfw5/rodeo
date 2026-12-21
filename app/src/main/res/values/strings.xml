@@ -16,4 +16,6 @@
     <string name="cd_add_script">Add watcher script</string>
     <string name="cd_delete_script">Delete script</string>
     <string name="cd_clear_search">Clear search query</string>
+    <string name="cd_open_build_page">Open build page in browser</string>
+    <string name="cd_dismiss_approval">Dismiss build notification</string>
 </resources>

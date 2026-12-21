@@ -53,4 +53,22 @@ interface WatcherDao {
 
   @Query("DELETE FROM script_entries WHERE id = :id")
   suspend fun deleteScriptById(id: Long)
+
+  @Query("SELECT * FROM pending_approvals ORDER BY detectedAt DESC")
+  fun observeApprovals(): Flow<List<PendingApproval>>
+
+  @Query("SELECT * FROM pending_approvals WHERE dedupKey = :dedupKey LIMIT 1")
+  suspend fun findApprovalByDedupKey(dedupKey: String): PendingApproval?
+
+  @Insert(onConflict = OnConflictStrategy.REPLACE)
+  suspend fun insertApproval(item: PendingApproval): Long
+
+  @Update
+  suspend fun updateApproval(item: PendingApproval)
+
+  @Query("DELETE FROM pending_approvals WHERE id = :id")
+  suspend fun deleteApprovalById(id: Long)
+
+  @Query("DELETE FROM pending_approvals WHERE status != :keepStatus")
+  suspend fun clearResolvedApprovals(keepStatus: String = ApprovalStatus.PENDING.name)
 }

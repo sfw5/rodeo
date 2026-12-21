@@ -26,15 +26,15 @@ data class ExtractionResult(
 class ZipExtractionEngine(private val context: Context) {
 
   fun getWatchInboxDir(): File {
-    val base = context.getExternalFilesDir("watch_inbox") ?: File(context.filesDir, "watch_inbox")
+    val base = context.getExternalFilesDir("downloaded_zips") ?: File(context.filesDir, "downloaded_zips")
     if (!base.exists()) base.mkdirs()
     return base
   }
 
   fun getCentralOutputDir(): File {
     val base =
-      context.getExternalFilesDir("centralized_archives")
-        ?: File(context.filesDir, "centralized_archives")
+      context.getExternalFilesDir("extracted_apks")
+        ?: File(context.filesDir, "extracted_apks")
     if (!base.exists()) base.mkdirs()
     return base
   }

@@ -8,15 +8,16 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class WatcherConfig(
   val watchFolderUri: String? = null,
-  val watchFolderLabel: String = "App Watch Inbox",
+  val watchFolderLabel: String = "Downloaded Zips (downloaded_zips)",
   val outputFolderUri: String? = null,
-  val outputFolderLabel: String = "Centralized App Storage",
+  val outputFolderLabel: String = "Extracted APKs (extracted_apks)",
   val useAppCentralFolder: Boolean = true,
   val pollIntervalSeconds: Int = 15,
   val autoExtract: Boolean = true,
   val notificationsEnabled: Boolean = true,
   val maxExtractSizeMb: Int = 250,
   val repoUrl: String = "https://github.com/sfw5/gh-android-watcher",
+  val githubToken: String = "",
   val lastScanAt: Long? = null,
 )
 
@@ -31,16 +32,22 @@ class WatcherPreferences(context: Context) {
     val lastScan = prefs.getLong(KEY_LAST_SCAN_AT, 0L).takeIf { it > 0L }
     return WatcherConfig(
       watchFolderUri = prefs.getString(KEY_WATCH_URI, null),
-      watchFolderLabel = prefs.getString(KEY_WATCH_LABEL, "App Watch Inbox") ?: "App Watch Inbox",
+      watchFolderLabel =
+        prefs.getString(KEY_WATCH_LABEL, "Downloaded Zips (downloaded_zips)")
+          ?: "Downloaded Zips (downloaded_zips)",
       outputFolderUri = prefs.getString(KEY_OUTPUT_URI, null),
       outputFolderLabel =
-        prefs.getString(KEY_OUTPUT_LABEL, "Centralized App Storage") ?: "Centralized App Storage",
+        prefs.getString(KEY_OUTPUT_LABEL, "Extracted APKs (extracted_apks)")
+          ?: "Extracted APKs (extracted_apks)",
       useAppCentralFolder = prefs.getBoolean(KEY_USE_APP_CENTRAL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 15).coerceIn(5, 300),
       autoExtract = prefs.getBoolean(KEY_AUTO_EXTRACT, true),
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS, true),
       maxExtractSizeMb = prefs.getInt(KEY_MAX_EXTRACT_MB, 250).coerceIn(10, 1024),
-      repoUrl = prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher") ?: "https://github.com/sfw5/gh-android-watcher",
+      repoUrl =
+        prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher")
+          ?: "https://github.com/sfw5/gh-android-watcher",
+      githubToken = prefs.getString(KEY_GITHUB_TOKEN, "") ?: "",
       lastScanAt = lastScan,
     )
   }
@@ -60,6 +67,8 @@ class WatcherPreferences(context: Context) {
       putBoolean(KEY_NOTIFICATIONS, next.notificationsEnabled)
       putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
       putString(KEY_REPO_URL, next.repoUrl)
+      if (next.githubToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, next.githubToken.trim())
+      else remove(KEY_GITHUB_TOKEN)
       if (next.lastScanAt != null) putLong(KEY_LAST_SCAN_AT, next.lastScanAt)
       else remove(KEY_LAST_SCAN_AT)
       apply()
@@ -78,6 +87,7 @@ class WatcherPreferences(context: Context) {
     private const val KEY_NOTIFICATIONS = "notifications_enabled"
     private const val KEY_MAX_EXTRACT_MB = "max_extract_mb"
     private const val KEY_REPO_URL = "repo_url"
+    private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_LAST_SCAN_AT = "last_scan_at"
   }
 }

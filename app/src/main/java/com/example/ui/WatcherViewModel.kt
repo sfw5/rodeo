@@ -5,9 +5,11 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ApprovalStatus
 import com.example.data.ArchiveRecord
 import com.example.data.ArchiveRepository
 import com.example.data.ArchiveStatus
+import com.example.data.PendingApproval
 import com.example.data.ScriptEntry
 import com.example.data.WatcherConfig
 import com.example.data.WatcherLog
@@ -16,6 +18,7 @@ import com.example.engine.GitHubArtifact
 import com.example.engine.GitHubArtifactFetcher
 import com.example.service.ServiceRuntimeState
 import com.example.service.WatcherServiceController
+import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -24,6 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -41,11 +45,18 @@ data class DashboardStats(
 )
 
 data class DownloadProgressState(
+  val id: String = System.currentTimeMillis().toString(),
   val artifactName: String,
+  val version: String = "unversioned",
+  val sourceType: String = "artifact",
   val progress: Float, // 0f to 1f
   val downloadedBytes: Long,
   val totalBytes: Long,
   val isComplete: Boolean,
+  val isFailed: Boolean = false,
+  val statusLabel: String = if (isComplete) "Finished" else "Downloading",
+  val errorMessage: String? = null,
+  val updatedAt: Long = System.currentTimeMillis(),
 )
 
 class WatcherViewModel(application: Application) : AndroidViewModel(application) {
@@ -76,14 +87,36 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       initialValue = emptyList(),
     )
 
+  val approvals: StateFlow<List<PendingApproval>> =
+    repository.approvals.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5000),
+      initialValue = emptyList(),
+    )
+
+  val pendingApprovalCount: StateFlow<Int> =
+    approvals
+      .map { list -> list.count { it.status == ApprovalStatus.PENDING.name } }
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = 0,
+      )
+
   private val _githubArtifacts = MutableStateFlow<List<GitHubArtifact>>(emptyList())
   val githubArtifacts: StateFlow<List<GitHubArtifact>> = _githubArtifacts.asStateFlow()
 
   private val _isSyncingArtifacts = MutableStateFlow(false)
   val isSyncingArtifacts: StateFlow<Boolean> = _isSyncingArtifacts.asStateFlow()
 
+  private val _lastSyncError = MutableStateFlow<String?>(null)
+  val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
+
   private val _activeDownload = MutableStateFlow<DownloadProgressState?>(null)
   val activeDownload: StateFlow<DownloadProgressState?> = _activeDownload.asStateFlow()
+
+  private val _downloadHistory = MutableStateFlow<List<DownloadProgressState>>(emptyList())
+  val downloadHistory: StateFlow<List<DownloadProgressState>> = _downloadHistory.asStateFlow()
 
   private val _archiveFilter = MutableStateFlow(ArchiveFilter.ALL)
   val archiveFilter: StateFlow<ArchiveFilter> = _archiveFilter.asStateFlow()
@@ -163,6 +196,10 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
     _activeDownload.value = null
   }
 
+  fun clearDownloadHistory() {
+    _downloadHistory.value = emptyList()
+  }
+
   fun toggleWatcher() {
     val ctx = getApplication<Application>()
     if (serviceState.value.isRunning) {
@@ -177,7 +214,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
   fun scanNow() {
     val ctx = getApplication<Application>()
     WatcherServiceController.scanNow(ctx)
-    emitMessage("Scanning folders for .zip archives…")
+    emitMessage("Scanning downloaded_zips for archives…")
   }
 
   fun onWatchFolderPicked(uri: Uri) {
@@ -198,9 +235,9 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
 
   fun clearWatchFolder() {
     repository.preferences.update {
-      it.copy(watchFolderUri = null, watchFolderLabel = "App Watch Inbox")
+      it.copy(watchFolderUri = null, watchFolderLabel = "Downloaded Zips (downloaded_zips)")
     }
-    emitMessage("Reverted to App Watch Inbox")
+    emitMessage("Reverted to downloaded_zips folder")
   }
 
   fun onOutputFolderPicked(uri: Uri) {
@@ -220,7 +257,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       )
     }
     viewModelScope.launch { repository.log("INFO", "CONFIG", "Output folder set to $label") }
-    emitMessage("Centralized mirror set to: $label")
+    emitMessage("Extracted mirror set to: $label")
   }
 
   fun setUseAppCentralFolder(useApp: Boolean) {
@@ -228,7 +265,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       it.copy(
         useAppCentralFolder = useApp,
         outputFolderLabel =
-          if (useApp) "Centralized App Storage"
+          if (useApp) "Extracted APKs (extracted_apks)"
           else it.outputFolderUri?.let { uriStr -> FormatUtils.friendlyTreeLabel(Uri.parse(uriStr)) }
             ?: "Select SAF Folder",
       )
@@ -257,52 +294,287 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
     emitMessage("Repository URL updated")
   }
 
+  fun setGithubToken(token: String) {
+    repository.preferences.update { it.copy(githubToken = token.trim()) }
+    emitMessage(if (token.isBlank()) "GitHub token cleared" else "GitHub token saved locally")
+  }
+
   fun syncGitHubArtifacts() {
-    val url = config.value.repoUrl
-    if (url.isBlank()) {
+    val cfg = config.value
+    if (cfg.repoUrl.isBlank()) {
       emitMessage("Enter a GitHub repository URL first")
       return
     }
     viewModelScope.launch {
       _isSyncingArtifacts.value = true
-      emitMessage("Checking GitHub Actions builds & artifacts…")
-      val arts = artifactFetcher.fetchLatestArtifacts(url)
-      _githubArtifacts.value = arts
+      _lastSyncError.value = null
+      val result = artifactFetcher.fetchLatestBuilds(cfg.repoUrl, cfg.githubToken)
+      _githubArtifacts.value = result.items
+      _lastSyncError.value = result.errorMessage
       _isSyncingArtifacts.value = false
-      emitMessage(if (arts.isNotEmpty()) "Found ${arts.size} online build(s)" else "No active builds found")
+
+      var newlyQueued = 0
+      val repoSlug = GitHubArtifactFetcher.extractRepoSlug(cfg.repoUrl) ?: cfg.repoUrl
+      result.items.forEach { art ->
+        val added =
+          repository.enqueuePendingApprovalIfNew(
+            PendingApproval(
+              dedupKey = art.dedupKey,
+              title = repoSlug,
+              assetName = art.name,
+              version = art.version,
+              sourceType = art.sourceType,
+              downloadUrl = art.downloadUrl,
+              sizeBytes = art.sizeInBytes,
+              branch = art.branch,
+              commitSha = art.commitSha,
+              htmlUrl = art.htmlUrl,
+            )
+          )
+        if (added) newlyQueued++
+      }
+
+      if (result.items.isNotEmpty()) {
+        repository.log(
+          "INFO",
+          "SYNC",
+          "Synced ${result.items.size} GitHub build(s), queued $newlyQueued awaiting approval",
+        )
+        emitMessage(
+          if (newlyQueued > 0) "$newlyQueued new build(s) waiting for approval in Watcher"
+          else "Found ${result.items.size} build(s) — all already tracked"
+        )
+      } else if (result.errorMessage != null) {
+        repository.log("ERROR", "SYNC", result.errorMessage)
+        emitMessage(result.errorMessage)
+      } else {
+        repository.log("INFO", "SYNC", "No active Actions artifacts or releases found")
+        emitMessage("No active builds or releases found")
+      }
     }
   }
 
   fun downloadAndImportArtifact(artifact: GitHubArtifact) {
-    val url = config.value.repoUrl
-    viewModelScope.launch {
-      _activeDownload.value = DownloadProgressState(
-        artifactName = artifact.name,
-        progress = 0f,
-        downloadedBytes = 0L,
-        totalBytes = artifact.sizeInBytes.coerceAtLeast(1L),
-        isComplete = false,
-      )
+    executeDownload(
+      dlId = "gh_${artifact.id}_${artifact.version}",
+      name = artifact.name,
+      version = artifact.version,
+      sourceType = artifact.sourceType,
+      downloadUrl = artifact.downloadUrl,
+      itemId = artifact.id.toString(),
+      expectedSizeBytes = artifact.sizeInBytes,
+      extractAfterDownload = true,
+      approvalItem = null,
+    )
+  }
 
-      val file =
-        artifactFetcher.downloadAndImportArtifactWithProgress(artifact, url, repository.extractionEngine) { progress, downloaded, total ->
-          _activeDownload.value = DownloadProgressState(
-            artifactName = artifact.name,
-            progress = progress,
-            downloadedBytes = downloaded,
-            totalBytes = total,
-            isComplete = progress >= 1f,
+  fun approveAndStage(item: PendingApproval) {
+    if (item.sourceType == "local_zip" && item.localUri.isNotBlank()) {
+      viewModelScope.launch {
+        _isBusyImporting.value = true
+        val ok = repository.importZipFromUri(Uri.parse(item.localUri))
+        _isBusyImporting.value = false
+        if (ok) {
+          repository.updateApprovalStatus(item, ApprovalStatus.APPROVED)
+          emitMessage("Approved and extracted ${item.assetName}")
+        } else {
+          repository.updateApprovalStatus(item, ApprovalStatus.FAILED, "Extraction failed — check logs")
+          emitMessage("Could not extract ${item.assetName}")
+        }
+      }
+      return
+    }
+    executeDownload(
+      dlId = "approval_${item.id}",
+      name = item.assetName,
+      version = item.version,
+      sourceType = item.sourceType,
+      downloadUrl = item.downloadUrl,
+      itemId = item.id.toString(),
+      expectedSizeBytes = item.sizeBytes,
+      extractAfterDownload = true,
+      approvalItem = item,
+    )
+  }
+
+  fun downloadOnlyApproval(item: PendingApproval) {
+    if (item.sourceType == "local_zip") {
+      viewModelScope.launch {
+        repository.updateApprovalStatus(item, ApprovalStatus.DOWNLOAD_ONLY)
+        repository.log("INFO", "APPROVAL", "Kept ${item.assetName} in downloaded_zips only")
+        emitMessage("Kept ${item.assetName} in downloaded_zips")
+      }
+      return
+    }
+    executeDownload(
+      dlId = "approval_${item.id}",
+      name = item.assetName,
+      version = item.version,
+      sourceType = item.sourceType,
+      downloadUrl = item.downloadUrl,
+      itemId = item.id.toString(),
+      expectedSizeBytes = item.sizeBytes,
+      extractAfterDownload = false,
+      approvalItem = item,
+    )
+  }
+
+  fun dismissApproval(item: PendingApproval) {
+    viewModelScope.launch {
+      repository.updateApprovalStatus(item, ApprovalStatus.DISMISSED)
+      repository.log("INFO", "APPROVAL", "Dismissed ${item.assetName} (${item.version})")
+      emitMessage("Dismissed ${item.assetName}")
+    }
+  }
+
+  fun clearResolvedApprovals() {
+    viewModelScope.launch {
+      repository.clearResolvedApprovals()
+      emitMessage("Cleared resolved approvals")
+    }
+  }
+
+  private fun executeDownload(
+    dlId: String,
+    name: String,
+    version: String,
+    sourceType: String,
+    downloadUrl: String,
+    itemId: String,
+    expectedSizeBytes: Long,
+    extractAfterDownload: Boolean,
+    approvalItem: PendingApproval?,
+  ) {
+    val token = config.value.githubToken
+    viewModelScope.launch {
+      val initial =
+        DownloadProgressState(
+          id = dlId,
+          artifactName = name,
+          version = version,
+          sourceType = sourceType,
+          progress = 0f,
+          downloadedBytes = 0L,
+          totalBytes = expectedSizeBytes.coerceAtLeast(1L),
+          isComplete = false,
+          statusLabel = if (extractAfterDownload) "Downloading to stage…" else "Downloading zip…",
+        )
+      updateDownloadState(initial)
+
+      val dlResult =
+        artifactFetcher.downloadArtifactWithProgress(
+          downloadUrl = downloadUrl,
+          assetName = name,
+          sourceType = sourceType,
+          itemId = itemId,
+          fallbackSizeBytes = expectedSizeBytes,
+          token = token,
+          extractionEngine = repository.extractionEngine,
+        ) { progress, downloaded, total ->
+          updateDownloadState(
+            initial.copy(
+              progress = progress,
+              downloadedBytes = downloaded,
+              totalBytes = total,
+              isComplete = false,
+              statusLabel = if (progress >= 1f) "Saved to downloaded_zips" else "Downloading…",
+              updatedAt = System.currentTimeMillis(),
+            )
           )
         }
 
-      if (file != null) {
-        emitMessage("Download finished — extracting & staging…")
-        repository.importZipFromUri(Uri.fromFile(file))
+      val file: File? = dlResult.file
+      if (file == null) {
+        val err = dlResult.errorMessage ?: "Download failed"
+        val failedState =
+          initial.copy(
+            isComplete = false,
+            isFailed = true,
+            statusLabel = "Failed",
+            errorMessage = err,
+            updatedAt = System.currentTimeMillis(),
+          )
+        updateDownloadState(failedState)
+        if (approvalItem != null) {
+          repository.updateApprovalStatus(approvalItem, ApprovalStatus.FAILED, err)
+        }
+        repository.log("ERROR", "DOWNLOAD", "$name ($version): $err")
+        emitMessage(err)
+        return@launch
+      }
+
+      if (extractAfterDownload && file.name.lowercase().endsWith(".zip")) {
+        updateDownloadState(
+          initial.copy(
+            progress = 1f,
+            downloadedBytes = file.length(),
+            totalBytes = maxOf(file.length(), 1L),
+            isComplete = false,
+            statusLabel = "Extracting to extracted_apks…",
+            updatedAt = System.currentTimeMillis(),
+          )
+        )
+        val ok = repository.importZipFromUri(Uri.fromFile(file))
+        if (ok) {
+          updateDownloadState(
+            initial.copy(
+              progress = 1f,
+              downloadedBytes = file.length(),
+              totalBytes = maxOf(file.length(), 1L),
+              isComplete = true,
+              statusLabel = "Extracted & Staged",
+              updatedAt = System.currentTimeMillis(),
+            )
+          )
+          if (approvalItem != null) {
+            repository.updateApprovalStatus(approvalItem, ApprovalStatus.APPROVED)
+          }
+          emitMessage("Staged $name ($version)")
+        } else {
+          val err = "Downloaded, but extraction failed — check logs"
+          updateDownloadState(
+            initial.copy(
+              progress = 1f,
+              downloadedBytes = file.length(),
+              totalBytes = maxOf(file.length(), 1L),
+              isFailed = true,
+              statusLabel = "Extract Failed",
+              errorMessage = err,
+              updatedAt = System.currentTimeMillis(),
+            )
+          )
+          if (approvalItem != null) {
+            repository.updateApprovalStatus(approvalItem, ApprovalStatus.FAILED, err)
+          }
+          emitMessage(err)
+        }
       } else {
-        _activeDownload.value = null
-        emitMessage("Failed to download artifact")
+        updateDownloadState(
+          initial.copy(
+            progress = 1f,
+            downloadedBytes = file.length(),
+            totalBytes = maxOf(file.length(), 1L),
+            isComplete = true,
+            statusLabel = "Saved in downloaded_zips",
+            updatedAt = System.currentTimeMillis(),
+          )
+        )
+        if (approvalItem != null) {
+          repository.updateApprovalStatus(
+            approvalItem,
+            if (extractAfterDownload) ApprovalStatus.APPROVED else ApprovalStatus.DOWNLOAD_ONLY,
+          )
+        }
+        repository.log("SUCCESS", "DOWNLOAD", "Saved ${file.name} ($version) to downloaded_zips")
+        emitMessage("Saved ${file.name} to downloaded_zips")
       }
     }
+  }
+
+  private fun updateDownloadState(state: DownloadProgressState) {
+    _activeDownload.value = state
+    val rest = _downloadHistory.value.filterNot { it.id == state.id }
+    _downloadHistory.value = (listOf(state) + rest).take(12)
   }
 
   fun importZip(uri: Uri) {
@@ -311,7 +583,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       val ok = repository.importZipFromUri(uri)
       _isBusyImporting.value = false
       emitMessage(
-        if (ok) "ZIP archive extracted and staged" else "Could not extract archive — check logs"
+        if (ok) "ZIP archive extracted to extracted_apks" else "Could not extract archive — check logs"
       )
     }
   }

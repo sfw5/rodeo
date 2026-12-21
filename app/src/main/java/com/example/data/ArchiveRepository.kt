@@ -30,6 +30,7 @@ class ArchiveRepository(private val context: Context) {
   val archives: Flow<List<ArchiveRecord>> = dao.observeArchives()
   val logs: Flow<List<WatcherLog>> = dao.observeLogs()
   val scripts: Flow<List<ScriptEntry>> = dao.observeScripts()
+  val approvals: Flow<List<PendingApproval>> = dao.observeApprovals()
   val config: StateFlow<WatcherConfig> = preferences.config
 
   fun observeArchiveById(id: Long): Flow<ArchiveRecord?> = dao.observeArchiveById(id)
@@ -86,7 +87,18 @@ class ArchiveRepository(private val context: Context) {
               detectedAt = System.currentTimeMillis(),
             )
           )
-          log("INFO", "DETECT", "Queued ${zip.fileName} (auto-extract disabled)")
+          enqueuePendingApprovalIfNew(
+            PendingApproval(
+              dedupKey = "local_zip:${zip.fileName}:${zip.sizeBytes}",
+              title = zip.sourceLabel,
+              assetName = zip.fileName,
+              version = "local archive",
+              sourceType = "local_zip",
+              localUri = zip.uri.toString(),
+              sizeBytes = zip.sizeBytes,
+            )
+          )
+          log("INFO", "DETECT", "Queued ${zip.fileName} for approval (auto-extract disabled)")
         }
         skipped++
         continue
@@ -145,7 +157,7 @@ class ArchiveRepository(private val context: Context) {
             apkNamesSummary = apkNames,
             sha256 = result.sha256,
             centralFolderLabel =
-              if (result.mirroredToSaf) cfg.outputFolderLabel else "Centralized App Storage",
+              if (result.mirroredToSaf) cfg.outputFolderLabel else "Extracted APKs (extracted_apks)",
           )
         } else {
           false
@@ -284,6 +296,36 @@ class ArchiveRepository(private val context: Context) {
     log("INFO", "SCRIPT", "Deleted script configuration")
   }
 
+  suspend fun enqueuePendingApprovalIfNew(item: PendingApproval): Boolean {
+    val existing = dao.findApprovalByDedupKey(item.dedupKey)
+    if (existing != null) return false
+    dao.insertApproval(item)
+    return true
+  }
+
+  suspend fun updateApprovalStatus(
+    item: PendingApproval,
+    status: ApprovalStatus,
+    errorMessage: String? = null,
+  ) {
+    dao.updateApproval(
+      item.copy(
+        status = status.name,
+        errorMessage = errorMessage,
+        resolvedAt = if (status == ApprovalStatus.PENDING) null else System.currentTimeMillis(),
+      )
+    )
+  }
+
+  suspend fun deleteApproval(id: Long) {
+    dao.deleteApprovalById(id)
+  }
+
+  suspend fun clearResolvedApprovals() {
+    dao.clearResolvedApprovals()
+    log("INFO", "CLEAN", "Cleared resolved approval notifications")
+  }
+
   suspend fun loadStarterTemplate() {
     val existingRef =
       ScriptEntry(
@@ -300,8 +342,8 @@ class ArchiveRepository(private val context: Context) {
           # 2. Extract safely to centralized staging directory
           # 3. Verify SHA-256 checksum and inspect APK metadata
           # 4. Dispatch local staged-ready notification
-          WATCH_DIR="${'$'}{1:-./watch_inbox}"
-          STAGE_DIR="${'$'}{2:-./centralized_archives}"
+          WATCH_DIR="${'$'}{1:-./downloaded_zips}"
+          STAGE_DIR="${'$'}{2:-./extracted_apks}"
           echo "[stage] watching ${'$'}WATCH_DIR -> ${'$'}STAGE_DIR"
           """.trimIndent(),
         isEnabled = true,

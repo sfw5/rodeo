@@ -51,3 +51,31 @@ data class ScriptEntry(
   val isEnabled: Boolean = true,
   val updatedAt: Long = System.currentTimeMillis(),
 )
+
+enum class ApprovalStatus {
+  PENDING,
+  APPROVED,
+  DOWNLOAD_ONLY,
+  DISMISSED,
+  FAILED,
+}
+
+@Entity(tableName = "pending_approvals")
+data class PendingApproval(
+  @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+  val dedupKey: String,
+  val title: String,
+  val assetName: String,
+  val version: String,
+  val sourceType: String, // "artifact", "release", or "local_zip"
+  val downloadUrl: String = "",
+  val localUri: String = "",
+  val sizeBytes: Long = 0L,
+  val branch: String = "",
+  val commitSha: String = "",
+  val htmlUrl: String = "",
+  val status: String = ApprovalStatus.PENDING.name,
+  val errorMessage: String? = null,
+  val detectedAt: Long = System.currentTimeMillis(),
+  val resolvedAt: Long? = null,
+)

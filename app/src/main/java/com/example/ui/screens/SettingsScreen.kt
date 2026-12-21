@@ -20,19 +20,31 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.WatcherConfig
 import com.example.ui.theme.LocalStatusColors
@@ -56,11 +68,14 @@ fun SettingsScreen(
   onRequestNotificationPermission: () -> Unit,
   onSendTestNotification: () -> Unit,
   onSetMaxExtractSize: (Int) -> Unit,
+  onSetGithubToken: (String) -> Unit,
   onClearArchives: () -> Unit,
   onClearLogs: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val statusColors = LocalStatusColors.current
+  var tokenInput by remember(config.githubToken) { mutableStateOf(config.githubToken) }
+  var showToken by remember { mutableStateOf(false) }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     LazyColumn(
@@ -98,7 +113,7 @@ fun SettingsScreen(
             color = MaterialTheme.colorScheme.onSurface,
           )
           Text(
-            text = "Default inbox: $watchInboxPath",
+            text = "Downloaded zips folder: $watchInboxPath",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -264,6 +279,57 @@ fun SettingsScreen(
               )
               Spacer(modifier = Modifier.width(6.dp))
               Text("Test Alert")
+            }
+          }
+        }
+      }
+
+      // GitHub Auth (Optional)
+      item {
+        SettingsCard(title = "GitHub Auth (Optional)") {
+          Text(
+            text =
+              "GitHub requires a Personal Access Token (actions:read / repo) to download Actions artifacts or inspect private repositories. Stored locally on this device only.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          OutlinedTextField(
+            value = tokenInput,
+            onValueChange = { tokenInput = it },
+            label = { Text("Personal Access Token") },
+            placeholder = { Text("github_pat_...") },
+            leadingIcon = { Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp)) },
+            trailingIcon = {
+              IconButton(onClick = { showToken = !showToken }) {
+                Icon(
+                  imageVector = if (showToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                  contentDescription = if (showToken) "Hide token" else "Show token",
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+            },
+            visualTransformation =
+              if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("settings_github_token_input"),
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+              onClick = { onSetGithubToken(tokenInput) },
+              modifier = Modifier.height(48.dp).testTag("settings_save_token_button"),
+            ) {
+              Text("Save Token")
+            }
+            if (config.githubToken.isNotBlank()) {
+              TextButton(
+                onClick = {
+                  tokenInput = ""
+                  onSetGithubToken("")
+                },
+                modifier = Modifier.height(48.dp).testTag("settings_clear_token_button"),
+              ) {
+                Text("Clear")
+              }
             }
           }
         }

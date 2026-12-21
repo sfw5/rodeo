@@ -15,14 +15,16 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -50,6 +52,7 @@ import com.example.ui.screens.ArchivesScreen
 import com.example.ui.screens.MonitorScreen
 import com.example.ui.screens.ScriptsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.WatcherScreen
 
 enum class AppTab(
   val label: String,
@@ -57,7 +60,7 @@ enum class AppTab(
   val inactiveIcon: ImageVector,
 ) {
   MONITOR("Monitor", Icons.Filled.Radar, Icons.Outlined.Radar),
-  TRAFFIC("Traffic", Icons.Filled.SwapVert, Icons.Outlined.SwapVert),
+  WATCHER("Watcher", Icons.Filled.NotificationsActive, Icons.Outlined.Notifications),
   ARCHIVES("Archives", Icons.Filled.Inventory2, Icons.Outlined.Inventory2),
   SCRIPTS("Scripts", Icons.Filled.Code, Icons.Outlined.Code),
   SETTINGS("Settings", Icons.Filled.Settings, Icons.Outlined.Settings),
@@ -79,6 +82,11 @@ fun MainScreen(
   val filteredArchives by viewModel.filteredArchives.collectAsStateWithLifecycle()
   val logs by viewModel.logs.collectAsStateWithLifecycle()
   val scripts by viewModel.scripts.collectAsStateWithLifecycle()
+  val approvals by viewModel.approvals.collectAsStateWithLifecycle()
+  val pendingCount by viewModel.pendingApprovalCount.collectAsStateWithLifecycle()
+  val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
+  val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
+  val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
   val filter by viewModel.archiveFilter.collectAsStateWithLifecycle()
   val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
   val selectedArchiveId by viewModel.selectedArchiveId.collectAsStateWithLifecycle()
@@ -153,9 +161,10 @@ fun MainScreen(
                   currentTab = tab
                 },
                 icon = {
-                  Icon(
-                    imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
-                    contentDescription = tab.label,
+                  TabIconWithBadge(
+                    tab = tab,
+                    selected = selected,
+                    pendingCount = pendingCount,
                   )
                 },
                 label = { Text(tab.label, maxLines = 1) },
@@ -179,9 +188,10 @@ fun MainScreen(
                     currentTab = tab
                   },
                   icon = {
-                    Icon(
-                      imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
-                      contentDescription = tab.label,
+                    TabIconWithBadge(
+                      tab = tab,
+                      selected = selected,
+                      pendingCount = pendingCount,
                     )
                   },
                   label = { Text(tab.label, maxLines = 1) },
@@ -228,10 +238,27 @@ fun MainScreen(
                       onOpenSettings = { currentTab = AppTab.SETTINGS },
                     )
 
-                  AppTab.TRAFFIC ->
-                    com.example.ui.screens.TrafficScreen(
+                  AppTab.WATCHER ->
+                    WatcherScreen(
+                      config = config,
+                      approvals = approvals,
+                      downloadHistory = downloadHistory,
                       archives = archives,
                       logs = logs,
+                      isSyncingArtifacts = syncingArtifacts,
+                      lastSyncError = lastSyncError,
+                      onSyncNow = viewModel::syncGitHubArtifacts,
+                      onApproveAndStage = viewModel::approveAndStage,
+                      onDownloadOnly = viewModel::downloadOnlyApproval,
+                      onDismissApproval = viewModel::dismissApproval,
+                      onClearResolvedApprovals = viewModel::clearResolvedApprovals,
+                      onClearDownloadHistory = viewModel::clearDownloadHistory,
+                      onOpenArchive = { id ->
+                        viewModel.selectArchive(id)
+                        currentTab = AppTab.ARCHIVES
+                      },
+                      onOpenSettings = { currentTab = AppTab.SETTINGS },
+                      onMessage = viewModel::emitMessage,
                     )
 
                   AppTab.ARCHIVES ->
@@ -247,7 +274,6 @@ fun MainScreen(
 
                   AppTab.SCRIPTS -> {
                     val ghArtifacts by viewModel.githubArtifacts.collectAsStateWithLifecycle()
-                    val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
                     ScriptsScreen(
                       repoUrl = config.repoUrl,
                       scripts = scripts,
@@ -280,6 +306,7 @@ fun MainScreen(
                       onRequestNotificationPermission = requestNotifPermission,
                       onSendTestNotification = viewModel::sendTestNotification,
                       onSetMaxExtractSize = viewModel::setMaxExtractSizeMb,
+                      onSetGithubToken = viewModel::setGithubToken,
                       onClearArchives = viewModel::clearAllArchives,
                       onClearLogs = viewModel::clearLogs,
                     )
@@ -289,16 +316,45 @@ fun MainScreen(
           }
         }
 
-        // In-app floating Download Progress & Build Finished Install Confirmation popup
-        DownloadProgressBarOverlay(
-          downloadState = activeDownload,
-          onDismiss = {
-            viewModel.dismissDownloadPopup()
-            currentTab = AppTab.ARCHIVES
-          },
-          modifier = Modifier.align(Alignment.BottomCenter),
-        )
+        // In-app floating Download Progress popup when outside the Watcher window
+        if (currentTab != AppTab.WATCHER) {
+          DownloadProgressBarOverlay(
+            downloadState = activeDownload,
+            onOpenWatcher = {
+              viewModel.selectArchive(null)
+              currentTab = AppTab.WATCHER
+            },
+            onDismiss = {
+              val wasComplete = activeDownload?.isComplete == true
+              viewModel.dismissDownloadPopup()
+              if (wasComplete) currentTab = AppTab.ARCHIVES
+            },
+            modifier = Modifier.align(Alignment.BottomCenter),
+          )
+        }
       }
     }
+  }
+}
+
+@Composable
+private fun TabIconWithBadge(
+  tab: AppTab,
+  selected: Boolean,
+  pendingCount: Int,
+) {
+  val iconVector = if (selected) tab.activeIcon else tab.inactiveIcon
+  if (tab == AppTab.WATCHER && pendingCount > 0) {
+    BadgedBox(
+      badge = {
+        Badge {
+          Text(if (pendingCount > 99) "99+" else pendingCount.toString())
+        }
+      }
+    ) {
+      Icon(imageVector = iconVector, contentDescription = tab.label)
+    }
+  } else {
+    Icon(imageVector = iconVector, contentDescription = tab.label)
   }
 }

@@ -320,6 +320,13 @@ private fun GitHubArtifactCard(
           overflow = TextOverflow.Ellipsis,
         )
         Text(
+          text = "${artifact.sourceType.uppercase()} · ${artifact.version}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
           text = "${com.example.engine.FormatUtils.formatBytes(artifact.sizeInBytes)} · Created ${artifact.createdAt.take(10)}",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -327,7 +334,7 @@ private fun GitHubArtifactCard(
       }
       Button(
         onClick = onDownload,
-        modifier = Modifier.height(40.dp).testTag("download_artifact_${artifact.id}"),
+        modifier = Modifier.height(48.dp).testTag("download_artifact_${artifact.id}"),
       ) {
         Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(modifier = Modifier.width(4.dp))

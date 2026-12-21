@@ -1,15 +1,15 @@
 package com.example.engine
 
 import android.content.Context
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
-import java.util.Locale
 
 data class GitHubArtifact(
   val id: Long,
@@ -18,87 +18,162 @@ data class GitHubArtifact(
   val downloadUrl: String,
   val createdAt: String,
   val expired: Boolean,
+  val sourceType: String = "artifact", // "artifact" or "release"
+  val version: String = "unversioned",
+  val branch: String = "",
+  val commitSha: String = "",
+  val runNumber: Int = 0,
+  val htmlUrl: String = "",
   val workflowRunStatus: String = "completed",
   val workflowConclusion: String = "success",
+) {
+  val dedupKey: String
+    get() = "${sourceType}:${id}:${version}"
+}
+
+data class GitHubFetchResult(
+  val items: List<GitHubArtifact>,
+  val errorMessage: String? = null,
+)
+
+data class DownloadFileResult(
+  val file: File? = null,
+  val errorMessage: String? = null,
 )
 
 class GitHubArtifactFetcher(private val context: Context) {
   private val client = OkHttpClient()
 
-  suspend fun fetchLatestArtifacts(repoUrl: String): List<GitHubArtifact> =
+  suspend fun fetchLatestBuilds(
+    repoUrl: String,
+    token: String = "",
+  ): GitHubFetchResult =
     withContext(Dispatchers.IO) {
-      val cleanRepo = repoUrl.trim().removeSuffix("/").substringAfter("github.com/")
-      if (cleanRepo.isBlank() || !cleanRepo.contains("/")) return@withContext emptyList()
+      val cleanRepo = extractRepoSlug(repoUrl)
+      if (cleanRepo == null) {
+        return@withContext GitHubFetchResult(
+          items = emptyList(),
+          errorMessage = "Enter a valid GitHub URL (e.g., https://github.com/owner/repo)",
+        )
+      }
 
-      val apiEndpoint = "https://api.github.com/repos/$cleanRepo/actions/artifacts"
-      val request =
-        Request.Builder()
-          .url(apiEndpoint)
-          .header("Accept", "application/vnd.github+json")
-          .header("User-Agent", "ArchiveWatcher-Android")
-          .build()
+      val combined = mutableListOf<GitHubArtifact>()
+      val errors = mutableListOf<String>()
 
-      runCatching {
-        client.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) return@withContext emptyList()
-          val bodyStr = response.body?.string() ?: return@withContext emptyList()
-          val root = JSONObject(bodyStr)
-          val artifactsArr = root.optJSONArray("artifacts") ?: return@withContext emptyList()
+      val artifactsRes = fetchEndpoint(
+        url = "https://api.github.com/repos/$cleanRepo/actions/artifacts?per_page=15",
+        token = token,
+        accept = "application/vnd.github+json",
+      ) { bodyStr ->
+        parseArtifactsJson(bodyStr, cleanRepo)
+      }
+      combined.addAll(artifactsRes.items)
+      artifactsRes.errorMessage?.let { errors.add("Artifacts: $it") }
 
-          buildList {
-            for (i in 0 until artifactsArr.length()) {
-              val obj = artifactsArr.optJSONObject(i) ?: continue
-              val id = obj.optLong("id")
-              val name = obj.optString("name", "artifact")
-              val size = obj.optLong("size_in_bytes", 0L)
-              val downloadUrl = obj.optString("archive_download_url")
-              val createdAt = obj.optString("created_at")
-              val expired = obj.optBoolean("expired", false)
-              
-              val runObj = obj.optJSONObject("workflow_run")
-              val runStatus = runObj?.optString("status", "completed") ?: "completed"
-              val runConclusion = runObj?.optString("conclusion", "success") ?: "success"
+      val releasesRes = fetchEndpoint(
+        url = "https://api.github.com/repos/$cleanRepo/releases?per_page=10",
+        token = token,
+        accept = "application/vnd.github+json",
+      ) { bodyStr ->
+        parseReleasesJson(bodyStr)
+      }
+      combined.addAll(releasesRes.items)
+      releasesRes.errorMessage?.let { errors.add("Releases: $it") }
 
-              if (id > 0L && downloadUrl.isNotBlank() && !expired) {
-                add(
-                  GitHubArtifact(
-                    id = id,
-                    name = name,
-                    sizeInBytes = size,
-                    downloadUrl = downloadUrl,
-                    createdAt = createdAt,
-                    expired = expired,
-                    workflowRunStatus = runStatus,
-                    workflowConclusion = runConclusion,
-                  )
-                )
-              }
-            }
-          }
-        }
-      }.getOrDefault(emptyList())
+      val errorSummary =
+        if (combined.isEmpty() && errors.isNotEmpty()) errors.joinToString(" • ")
+        else if (errors.isNotEmpty() && token.isBlank()) null
+        else if (errors.isNotEmpty()) errors.first()
+        else null
+
+      GitHubFetchResult(
+        items = combined.sortedByDescending { it.createdAt },
+        errorMessage = errorSummary,
+      )
     }
 
-  suspend fun downloadAndImportArtifactWithProgress(
-    artifact: GitHubArtifact,
+  suspend fun fetchLatestArtifacts(
     repoUrl: String,
+    token: String = "",
+  ): List<GitHubArtifact> = fetchLatestBuilds(repoUrl, token).items
+
+  private fun fetchEndpoint(
+    url: String,
+    token: String,
+    accept: String,
+    parser: (String) -> List<GitHubArtifact>,
+  ): GitHubFetchResult {
+    val request =
+      Request.Builder()
+        .url(url)
+        .header("Accept", accept)
+        .header("User-Agent", "ArchiveWatcher-Android")
+        .apply {
+          if (token.isNotBlank()) header("Authorization", "Bearer ${token.trim()}")
+        }
+        .build()
+
+    return try {
+      client.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) {
+          val msg = formatHttpError(response.code, token.isNotBlank())
+          return GitHubFetchResult(emptyList(), msg)
+        }
+        val bodyStr = response.body?.string() ?: return GitHubFetchResult(emptyList(), "Empty response")
+        GitHubFetchResult(items = parser(bodyStr))
+      }
+    } catch (e: Exception) {
+      GitHubFetchResult(emptyList(), e.message ?: "Network error")
+    }
+  }
+
+  suspend fun downloadArtifactWithProgress(
+    downloadUrl: String,
+    assetName: String,
+    sourceType: String,
+    itemId: String,
+    fallbackSizeBytes: Long,
+    token: String,
     extractionEngine: ZipExtractionEngine,
     onProgress: (Float, Long, Long) -> Unit,
-  ): File? =
+  ): DownloadFileResult =
     withContext(Dispatchers.IO) {
+      if (downloadUrl.isBlank()) {
+        return@withContext DownloadFileResult(errorMessage = "Missing download URL")
+      }
+      val acceptHeader =
+        if (sourceType == "release") "application/octet-stream"
+        else "application/vnd.github+json"
+
       val request =
         Request.Builder()
-          .url(artifact.downloadUrl)
-          .header("Accept", "application/vnd.github+json")
+          .url(downloadUrl)
+          .header("Accept", acceptHeader)
           .header("User-Agent", "ArchiveWatcher-Android")
+          .apply {
+            if (token.isNotBlank()) header("Authorization", "Bearer ${token.trim()}")
+          }
           .build()
 
-      runCatching {
+      try {
         client.newCall(request).execute().use { response ->
-          if (!response.isSuccessful) return@withContext null
-          val body = response.body ?: return@withContext null
-          val totalBytes = body.contentLength().coerceAtLeast(1L)
-          val safeName = "${artifact.name}_${artifact.id}.zip"
+          if (!response.isSuccessful) {
+            return@withContext DownloadFileResult(
+              errorMessage = formatHttpError(response.code, token.isNotBlank()),
+            )
+          }
+          val body = response.body ?: return@withContext DownloadFileResult(errorMessage = "Empty file body")
+          val totalBytes =
+            body.contentLength().takeIf { it > 0L }
+              ?: fallbackSizeBytes.coerceAtLeast(1L)
+
+          val sanitizedBase = assetName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+          val safeName =
+            when {
+              sanitizedBase.lowercase(Locale.US).endsWith(".zip") ||
+                sanitizedBase.lowercase(Locale.US).endsWith(".apk") -> sanitizedBase
+              else -> "${sanitizedBase}_${itemId}.zip"
+            }
           val targetFile = File(extractionEngine.getWatchInboxDir(), safeName)
 
           body.byteStream().use { input ->
@@ -110,13 +185,162 @@ class GitHubArtifactFetcher(private val context: Context) {
                 if (read <= 0) break
                 output.write(buffer, 0, read)
                 downloaded += read
-                val progress = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                onProgress(progress, downloaded, totalBytes)
+                val progress = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 0.99f)
+                onProgress(progress, downloaded, maxOf(totalBytes, downloaded))
               }
+              onProgress(1f, downloaded, maxOf(downloaded, 1L))
             }
           }
-          targetFile
+          DownloadFileResult(file = targetFile)
         }
-      }.getOrNull()
+      } catch (e: Exception) {
+        DownloadFileResult(errorMessage = e.message ?: "Download failed")
+      }
     }
+
+  suspend fun downloadAndImportArtifactWithProgress(
+    artifact: GitHubArtifact,
+    repoUrl: String,
+    extractionEngine: ZipExtractionEngine,
+    token: String = "",
+    onProgress: (Float, Long, Long) -> Unit,
+  ): File? =
+    downloadArtifactWithProgress(
+      downloadUrl = artifact.downloadUrl,
+      assetName = artifact.name,
+      sourceType = artifact.sourceType,
+      itemId = artifact.id.toString(),
+      fallbackSizeBytes = artifact.sizeInBytes,
+      token = token,
+      extractionEngine = extractionEngine,
+      onProgress = onProgress,
+    ).file
+
+  companion object {
+    fun extractRepoSlug(repoUrl: String): String? {
+      val trimmed = repoUrl.trim().removeSuffix("/").removeSuffix(".git")
+      val slug =
+        when {
+          trimmed.contains("github.com/") -> trimmed.substringAfter("github.com/")
+          trimmed.matches(Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")) -> trimmed
+          else -> return null
+        }
+      val parts = slug.split("/").filter { it.isNotBlank() }
+      return if (parts.size >= 2) "${parts[0]}/${parts[1]}" else null
+    }
+
+    fun formatHttpError(code: Int, hasToken: Boolean): String =
+      when (code) {
+        401 -> "HTTP 401 — invalid or expired GitHub token"
+        403 ->
+          if (hasToken) "HTTP 403 — token lacks Actions/repo permission or rate limited"
+          else "HTTP 403 — rate limited or token required for artifact download"
+        404 ->
+          if (hasToken) "HTTP 404 — repository or endpoint not found"
+          else "HTTP 404 — repo not found or private (add a GitHub token)"
+        else -> "HTTP $code"
+      }
+
+    fun parseArtifactsJson(bodyStr: String, repoSlug: String): List<GitHubArtifact> {
+      val root = JSONObject(bodyStr)
+      val artifactsArr = root.optJSONArray("artifacts") ?: return emptyList()
+
+      return buildList {
+        for (i in 0 until artifactsArr.length()) {
+          val obj = artifactsArr.optJSONObject(i) ?: continue
+          val id = obj.optLong("id")
+          val name = obj.optString("name", "artifact")
+          val size = obj.optLong("size_in_bytes", 0L)
+          val downloadUrl = obj.optString("archive_download_url")
+          val createdAt = obj.optString("created_at")
+          val expired = obj.optBoolean("expired", false)
+
+          val runObj = obj.optJSONObject("workflow_run")
+          val runId = runObj?.optLong("id", 0L) ?: 0L
+          val runNumber = runObj?.optInt("run_number", 0) ?: 0
+          val headBranch = runObj?.optString("head_branch", "") ?: ""
+          val headSha = runObj?.optString("head_sha", "")?.take(7) ?: ""
+          val runStatus = runObj?.optString("status", "completed") ?: "completed"
+          val runConclusion = runObj?.optString("conclusion", "success") ?: "success"
+
+          val versionLabel =
+            buildString {
+              if (runNumber > 0) append("run #$runNumber")
+              else if (runId > 0L) append("run $runId")
+              else append("build")
+              if (headBranch.isNotBlank() || headSha.isNotBlank()) {
+                append(" (")
+                append(listOf(headBranch, headSha).filter { it.isNotBlank() }.joinToString("@"))
+                append(")")
+              }
+            }
+
+          val htmlUrl =
+            if (runId > 0L) "https://github.com/$repoSlug/actions/runs/$runId"
+            else "https://github.com/$repoSlug/actions"
+
+          if (id > 0L && downloadUrl.isNotBlank() && !expired) {
+            add(
+              GitHubArtifact(
+                id = id,
+                name = name,
+                sizeInBytes = size,
+                downloadUrl = downloadUrl,
+                createdAt = createdAt,
+                expired = expired,
+                sourceType = "artifact",
+                version = versionLabel,
+                branch = headBranch,
+                commitSha = headSha,
+                runNumber = runNumber,
+                htmlUrl = htmlUrl,
+                workflowRunStatus = runStatus,
+                workflowConclusion = runConclusion,
+              )
+            )
+          }
+        }
+      }
+    }
+
+    fun parseReleasesJson(bodyStr: String): List<GitHubArtifact> {
+      val releasesArr = JSONArray(bodyStr)
+      return buildList {
+        for (i in 0 until releasesArr.length()) {
+          val rel = releasesArr.optJSONObject(i) ?: continue
+          if (rel.optBoolean("draft", false)) continue
+          val tagName = rel.optString("tag_name", "").ifBlank { rel.optString("name", "release") }
+          val createdAt = rel.optString("published_at", rel.optString("created_at", ""))
+          val htmlUrl = rel.optString("html_url", "")
+          val assets = rel.optJSONArray("assets") ?: continue
+          for (j in 0 until assets.length()) {
+            val asset = assets.optJSONObject(j) ?: continue
+            val id = asset.optLong("id")
+            val name = asset.optString("name", "")
+            val lower = name.lowercase(Locale.US)
+            if (!lower.endsWith(".apk") && !lower.endsWith(".zip")) continue
+            val size = asset.optLong("size", 0L)
+            val dlUrl = asset.optString("browser_download_url", "")
+            if (id > 0L && dlUrl.isNotBlank()) {
+              add(
+                GitHubArtifact(
+                  id = id,
+                  name = name,
+                  sizeInBytes = size,
+                  downloadUrl = dlUrl,
+                  createdAt = createdAt,
+                  expired = false,
+                  sourceType = "release",
+                  version = tagName,
+                  htmlUrl = htmlUrl,
+                  workflowRunStatus = "completed",
+                  workflowConclusion = "success",
+                )
+              )
+            }
+          }
+        }
+      }
+    }
+  }
 }
