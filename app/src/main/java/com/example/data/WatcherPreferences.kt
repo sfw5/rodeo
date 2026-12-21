@@ -84,13 +84,15 @@ class WatcherPreferences(context: Context) {
       putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
       putString(KEY_REPO_URL, next.repoUrl)
       putString(KEY_TRACKED_REPOS, next.trackedRepos.distinct().joinToString("\n"))
-      if (next.githubToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, next.githubToken.trim())
+      val normalizedToken = com.example.engine.GitHubArtifactFetcher.normalizeToken(next.githubToken)
+      if (normalizedToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, normalizedToken)
       else remove(KEY_GITHUB_TOKEN)
       if (next.lastScanAt != null) putLong(KEY_LAST_SCAN_AT, next.lastScanAt)
       else remove(KEY_LAST_SCAN_AT)
       apply()
     }
-    _config.value = next
+    _config.value =
+      next.copy(githubToken = com.example.engine.GitHubArtifactFetcher.normalizeToken(next.githubToken))
   }
 
   companion object {

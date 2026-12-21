@@ -262,7 +262,7 @@ private fun ArchiveListCard(
               modifier = Modifier.size(14.dp),
             )
             Text(
-              text = "${record.apkCount} APK${if (record.apkCount > 1) "s" else ""}",
+              text = "${record.apkCount} APK${if (record.apkCount > 1) "s" else ""} (Install Ready)",
               style = MaterialTheme.typography.labelMedium,
               color = statusColors.success,
             )

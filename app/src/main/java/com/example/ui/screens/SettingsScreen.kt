@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,11 +20,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Android
+import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
@@ -42,11 +49,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.data.WatcherConfig
+import com.example.engine.ApkInstaller
+import com.example.engine.GitHubArtifactFetcher
 import com.example.ui.theme.LocalStatusColors
 
 private val INTERVAL_OPTIONS = listOf(5, 15, 30, 60)
@@ -75,6 +85,7 @@ fun SettingsScreen(
   onClearLogs: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
   val statusColors = LocalStatusColors.current
   var tokenInput by remember(config.githubToken) { mutableStateOf(config.githubToken) }
   var showToken by remember { mutableStateOf(false) }
@@ -326,20 +337,39 @@ fun SettingsScreen(
         }
       }
 
-      // GitHub Auth (Optional)
+      // GitHub Auth (Required for Actions artifacts)
       item {
-        SettingsCard(title = "GitHub Auth (Optional)") {
+        SettingsCard(title = "GitHub Auth (Actions Artifacts)") {
           Text(
             text =
-              "GitHub requires a Personal Access Token (actions:read / repo) to download Actions artifacts or inspect private repositories. Stored locally on this device only.",
+              "GitHub requires a Personal Access Token (repo or actions:read) to download Actions artifacts (HTTP 403 otherwise) and raises the API limit from 60 to 5,000 req/hr. Stored locally on this device only.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          Text(
+            text = "Tip: Tap 'Create Token on GitHub' below, or run `gh auth token` in Termux and tap Paste.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          OutlinedButton(
+            onClick = {
+              runCatching {
+                context.startActivity(
+                  Intent(Intent.ACTION_VIEW, Uri.parse(GitHubArtifactFetcher.GITHUB_CREATE_TOKEN_URL))
+                )
+              }
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_create_github_token_button"),
+          ) {
+            Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Create Token on GitHub")
+          }
           OutlinedTextField(
             value = tokenInput,
             onValueChange = { tokenInput = it },
             label = { Text("Personal Access Token") },
-            placeholder = { Text("github_pat_...") },
+            placeholder = { Text("ghp_... or github_pat_...") },
             leadingIcon = { Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp)) },
             trailingIcon = {
               IconButton(onClick = { showToken = !showToken }) {
@@ -362,6 +392,21 @@ fun SettingsScreen(
             ) {
               Text("Save Token")
             }
+            OutlinedButton(
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                val cleaned = GitHubArtifactFetcher.normalizeToken(clip)
+                if (cleaned.isNotBlank()) {
+                  tokenInput = cleaned
+                }
+              },
+              modifier = Modifier.height(48.dp).testTag("settings_paste_token_button"),
+            ) {
+              Icon(Icons.Outlined.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Paste")
+            }
             if (config.githubToken.isNotBlank()) {
               TextButton(
                 onClick = {
@@ -377,9 +422,51 @@ fun SettingsScreen(
         }
       }
 
-      // Compliance Summary
+      // App Installation Permission
       item {
-        SettingsCard(title = "Creator Program Compliance") {
+        val hasInstallPermission = ApkInstaller.canRequestPackageInstalls(context)
+        SettingsCard(title = "App Installation Permission") {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Android,
+              contentDescription = null,
+              tint = if (hasInstallPermission) statusColors.success else statusColors.warning,
+              modifier = Modifier.size(24.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = if (hasInstallPermission) "Unknown App Installation Allowed" else "Install Permission Needed",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text =
+                  if (hasInstallPermission)
+                    "Archive Watcher has permission to launch Android's system package installer for staged APKs."
+                  else
+                    "Android requires permission to install apps from Archive Watcher. Tap below to enable in Settings.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          OutlinedButton(
+            onClick = { ApkInstaller.openInstallPermissionSettings(context) },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_install_permission_button"),
+          ) {
+            Icon(Icons.Outlined.Android, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(if (hasInstallPermission) "Manage Install Permission" else "Allow Installing Apps in Settings")
+          }
+        }
+      }
+
+      // Compliance & Staging Architecture
+      item {
+        SettingsCard(title = "Staged App Installation") {
           Row(
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -392,7 +479,7 @@ fun SettingsScreen(
             )
             Text(
               text =
-                "This build omits REQUEST_INSTALL_PACKAGES, PackageInstaller, ACTION_INSTALL_PACKAGE, Shizuku silent installs, and MANAGE_EXTERNAL_STORAGE. It uses SAF folder access, a dataSync foreground service, Zip Slip checks, and local completion notifications.",
+                "Staged app installation is enabled via Android's native package installer and secure FileProvider content URIs. APK files are verified, extracted to app staging, and passed with READ URI grants for user confirmation before installing.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

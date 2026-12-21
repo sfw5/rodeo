@@ -157,20 +157,21 @@ class GitHubArtifactFetcher(private val context: Context) {
     token: String,
     accept: String,
   ): Pair<String?, String?> {
+    val cleanToken = normalizeToken(token)
     val request =
       Request.Builder()
         .url(url)
         .header("Accept", accept)
         .header("User-Agent", "ArchiveWatcher-Android")
         .apply {
-          if (token.isNotBlank()) header("Authorization", "Bearer ${token.trim()}")
+          if (cleanToken.isNotBlank()) header("Authorization", "Bearer $cleanToken")
         }
         .build()
 
     return try {
       client.newCall(request).execute().use { response ->
         if (!response.isSuccessful) {
-          return null to formatHttpError(response.code, token.isNotBlank())
+          return null to formatHttpError(response.code, cleanToken.isNotBlank())
         }
         val bodyStr = response.body?.string() ?: return null to "Empty response"
         bodyStr to null
@@ -205,6 +206,12 @@ class GitHubArtifactFetcher(private val context: Context) {
       if (downloadUrl.isBlank()) {
         return@withContext DownloadFileResult(errorMessage = "Missing download URL")
       }
+      val cleanToken = normalizeToken(token)
+      if (sourceType == "artifact" && cleanToken.isBlank()) {
+        return@withContext DownloadFileResult(
+          errorMessage = "HTTP 403 — GitHub token required to download Actions artifacts. Add a token in Settings.",
+        )
+      }
       val acceptHeader =
         if (sourceType == "release") "application/octet-stream"
         else "application/vnd.github+json"
@@ -215,7 +222,7 @@ class GitHubArtifactFetcher(private val context: Context) {
           .header("Accept", acceptHeader)
           .header("User-Agent", "ArchiveWatcher-Android")
           .apply {
-            if (token.isNotBlank()) header("Authorization", "Bearer ${token.trim()}")
+            if (cleanToken.isNotBlank()) header("Authorization", "Bearer $cleanToken")
           }
           .build()
 
@@ -223,7 +230,7 @@ class GitHubArtifactFetcher(private val context: Context) {
         client.newCall(request).execute().use { response ->
           if (!response.isSuccessful) {
             return@withContext DownloadFileResult(
-              errorMessage = formatHttpError(response.code, token.isNotBlank()),
+              errorMessage = formatHttpError(response.code, cleanToken.isNotBlank()),
             )
           }
           val body = response.body ?: return@withContext DownloadFileResult(errorMessage = "Empty file body")
@@ -281,6 +288,19 @@ class GitHubArtifactFetcher(private val context: Context) {
     ).file
 
   companion object {
+    const val GITHUB_CREATE_TOKEN_URL =
+      "https://github.com/settings/tokens/new?description=Archive+Watcher&scopes=repo"
+
+    fun normalizeToken(raw: String): String =
+      raw
+        .trim()
+        .removePrefix("Bearer ")
+        .removePrefix("bearer ")
+        .removePrefix("token ")
+        .removePrefix("Token ")
+        .trim()
+        .trim('"', '\'')
+
     fun extractRepoSlug(repoUrl: String): String? {
       val trimmed = repoUrl.trim().removeSuffix("/").removeSuffix(".git")
       val slug =

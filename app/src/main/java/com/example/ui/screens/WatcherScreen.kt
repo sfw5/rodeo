@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
@@ -349,7 +350,16 @@ fun WatcherScreen(
                   text = lastSyncError,
                   style = MaterialTheme.typography.labelSmall,
                   color = statusColors.error,
+                  modifier = Modifier.weight(1f),
                 )
+                if (lastSyncError.contains("403") || lastSyncError.contains("token", ignoreCase = true)) {
+                  TextButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.height(48.dp).testTag("watcher_error_add_token_button"),
+                  ) {
+                    Text("Set Token")
+                  }
+                }
               }
             }
           }
@@ -838,6 +848,22 @@ private fun DownloadProgressCard(
           style = MaterialTheme.typography.labelSmall,
           color = statusColors.error,
         )
+      }
+
+      if (state.isComplete) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.End,
+        ) {
+          Button(
+            onClick = { onManualInstall(state) },
+            modifier = Modifier.height(48.dp).testTag("install_download_button_${state.id}"),
+          ) {
+            Icon(Icons.Outlined.Android, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Install Staged App")
+          }
+        }
       }
 
       if (state.isFailed && showManualInstallFallback) {

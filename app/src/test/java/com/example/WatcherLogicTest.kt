@@ -8,6 +8,14 @@ import com.example.data.ApprovalStatus
 import com.example.data.PendingApproval
 import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.ZipExtractionEngine
+import com.example.engine.ZipExtractionEngine
+import com.example.data.ArchiveRecord
+import com.example.data.ArchiveStatus
+import com.example.engine.ApkArtifactInfo
+import com.example.engine.ApkInstallResult
+import com.example.engine.ApkInstaller
+import com.example.engine.BuildReadyPromptState
+import java.io.File
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -39,6 +47,8 @@ class WatcherLogicTest {
       GitHubArtifactFetcher.extractRepoSlug("owner/repo"),
     )
     assertNull(GitHubArtifactFetcher.extractRepoSlug("not-a-repo"))
+    assertEquals("ghp_abc123", GitHubArtifactFetcher.normalizeToken("  Bearer \"ghp_abc123\"  "))
+    assertEquals("github_pat_xyz", GitHubArtifactFetcher.normalizeToken("token github_pat_xyz"))
   }
 
   @Test
@@ -405,5 +415,105 @@ class WatcherLogicTest {
     val remaining = db.watcherDao().getAllApprovals()
     assertEquals(1, remaining.size)
     assertEquals(newerId, remaining.first().id)
+  }
+
+  @Test
+  fun `apkInstaller resolveApkFile locates staged apks`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val tempDir = File(context.cacheDir, "test_staging_${System.currentTimeMillis()}").apply { mkdirs() }
+    val apkFile = File(tempDir, "app-debug.apk").apply { writeText("fake-apk-content") }
+
+    val record =
+      ArchiveRecord(
+        id = 10,
+        zipFileName = "archive.zip",
+        zipUri = "file://${tempDir.absolutePath}/archive.zip",
+        zipSizeBytes = 100,
+        sha256 = "abc",
+        extractedPath = tempDir.absolutePath,
+        apkCount = 1,
+        apkNamesCsv = "app-debug.apk",
+        apkDetailsJson = "[]",
+        extractedFileCount = 1,
+        totalExtractedBytes = 16,
+        status = ArchiveStatus.STAGED.name,
+        sourceLabel = "Local",
+        detectedAt = System.currentTimeMillis(),
+      )
+
+    val resolved = ApkInstaller.resolveApkFile(record)
+    assertNotNull(resolved)
+    assertEquals("app-debug.apk", resolved?.name)
+
+    val apkInfo = ApkArtifactInfo(
+      fileName = "app-debug.apk",
+      relativePath = "app-debug.apk",
+      sizeBytes = 16,
+      sha256 = "abc",
+      hasManifest = true,
+      hasDex = true,
+      abis = listOf("arm64-v8a"),
+      entryCount = 5,
+    )
+    val resolvedByInfo = ApkInstaller.resolveApkFile(record, apkInfo)
+    assertNotNull(resolvedByInfo)
+    assertEquals("app-debug.apk", resolvedByInfo?.name)
+
+    val allApks = ApkInstaller.resolveApkFiles(record)
+    assertEquals(1, allApks.size)
+    assertEquals("app-debug.apk", allApks.first().name)
+  }
+
+  @Test
+  fun `apkInstaller resolveApkFileFromPrompt handles extracted dirs and direct apk paths`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val tempDir = File(context.cacheDir, "test_prompt_${System.currentTimeMillis()}").apply { mkdirs() }
+    val apkFile = File(tempDir, "release-v1.apk").apply { writeText("fake-apk-content") }
+
+    val promptWithDir =
+      BuildReadyPromptState(
+        approvalId = 1L,
+        archiveRecordId = 10L,
+        repoTitle = "owner/repo",
+        assetName = "release-v1.apk",
+        version = "v1.0.0",
+        savedFilePath = "",
+        extractedDirPath = tempDir.absolutePath,
+        apkNamesSummary = "release-v1.apk",
+        htmlUrl = "",
+        sizeBytes = 100,
+        autoDownloaded = true,
+      )
+
+    val resolvedFromDir = ApkInstaller.resolveApkFileFromPrompt(promptWithDir)
+    assertNotNull(resolvedFromDir)
+    assertEquals("release-v1.apk", resolvedFromDir?.name)
+
+    val promptWithSavedFile =
+      BuildReadyPromptState(
+        approvalId = 2L,
+        archiveRecordId = 11L,
+        repoTitle = "owner/repo",
+        assetName = "direct.apk",
+        version = "v1.0.1",
+        savedFilePath = apkFile.absolutePath,
+        extractedDirPath = "",
+        apkNamesSummary = "",
+        htmlUrl = "",
+        sizeBytes = 100,
+        autoDownloaded = true,
+      )
+
+    val resolvedFromFile = ApkInstaller.resolveApkFileFromPrompt(promptWithSavedFile)
+    assertNotNull(resolvedFromFile)
+    assertEquals("release-v1.apk", resolvedFromFile?.name)
+  }
+
+  @Test
+  fun `apkInstaller installApkFile returns error for missing file`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val missingFile = File(context.cacheDir, "non_existent_file.apk")
+    val result = ApkInstaller.installApkFile(context, missingFile)
+    assertTrue(result is ApkInstallResult.Error)
   }
 }

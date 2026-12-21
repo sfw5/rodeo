@@ -461,8 +461,12 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
   }
 
   fun setGithubToken(token: String) {
-    repository.preferences.update { it.copy(githubToken = token.trim()) }
-    emitMessage(if (token.isBlank()) "GitHub token cleared" else "GitHub token saved locally")
+    val clean = GitHubArtifactFetcher.normalizeToken(token)
+    repository.preferences.update { it.copy(githubToken = clean) }
+    emitMessage(if (clean.isBlank()) "GitHub token cleared" else "GitHub token saved — syncing builds")
+    if (clean.isNotBlank()) {
+      refreshBuildsSilently()
+    }
   }
 
   fun refreshBuildsSilently() {
