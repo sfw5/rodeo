@@ -10,7 +10,10 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.example.data.ArchiveRepository
 import com.example.data.ArchiveStatus
+import com.example.engine.BuildPipelineBus
+import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.NotificationHelper
+import com.example.widget.WidgetStateStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -87,6 +90,19 @@ class ArchiveWatcherService : Service() {
         stopWatching()
         return START_NOT_STICKY
       }
+      ACTION_WIDGET_REFRESH -> {
+        val wasPolling = pollingJob?.isActive == true
+        promoteToForeground("Syncing widget build progress…")
+        handleWidgetRefresh(stopAfter = !wasPolling)
+      }
+      ACTION_WIDGET_DOWNLOAD_REPO -> {
+        val wasPolling = pollingJob?.isActive == true
+        val repoSlug = intent.getStringExtra(EXTRA_WIDGET_REPO_SLUG).orEmpty()
+        promoteToForeground(
+          if (repoSlug.isNotBlank()) "Fetching $repoSlug build…" else "Fetching build…",
+        )
+        handleWidgetDownload(repoSlug = repoSlug, stopAfter = !wasPolling)
+      }
       ACTION_SCAN_NOW -> {
         promoteToForeground("Scanning watch folders…")
         triggerScan(source = "manual")
@@ -102,6 +118,62 @@ class ArchiveWatcherService : Service() {
       }
     }
     return START_STICKY
+  }
+
+  private fun handleWidgetRefresh(stopAfter: Boolean) {
+    serviceScope.launch {
+      WidgetStateStore.setSyncingAndUpdateWidgets(applicationContext, true)
+      repository.syncGitHubBuilds { status ->
+        updateNotification(status)
+      }
+      WidgetStateStore.setSyncingAndUpdateWidgets(applicationContext, false)
+      WidgetStateStore.rebuildAndBroadcast(applicationContext)
+      if (stopAfter && pollingJob?.isActive != true) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      }
+    }
+  }
+
+  private fun handleWidgetDownload(repoSlug: String, stopAfter: Boolean) {
+    serviceScope.launch {
+      WidgetStateStore.setSyncingAndUpdateWidgets(applicationContext, true)
+      val cleanSlug = GitHubArtifactFetcher.extractRepoSlug(repoSlug) ?: repoSlug
+      var item = WidgetStateStore.findRepoItem(applicationContext, cleanSlug)
+      if (item == null || item.downloadUrl.isBlank()) {
+        repository.syncGitHubBuilds { status ->
+          updateNotification(status)
+        }
+        item = WidgetStateStore.findRepoItem(applicationContext, cleanSlug)
+      }
+
+      if (item != null && item.downloadUrl.isNotBlank()) {
+        val approval = item.approvalId?.let { repository.findApprovalById(it) }
+        repository.downloadAndStageBuild(
+          dlId = "widget_${item.repoSlug}_${item.assetId}",
+          repoTitle = item.repoSlug,
+          name = item.assetName.ifBlank { "build.zip" },
+          version = item.versionLabel.ifBlank { "run #${item.runNumber}" },
+          sourceType = item.sourceType,
+          downloadUrl = item.downloadUrl,
+          htmlUrl = item.htmlUrl,
+          itemId = item.assetId.toString(),
+          expectedSizeBytes = item.sizeBytes,
+          extractAfterDownload = repository.config.value.autoExtract,
+          approvalItem = approval,
+          autoTriggered = false,
+        )
+      } else {
+        repository.log("WARN", "WIDGET", "No downloadable artifact found for $cleanSlug yet")
+      }
+
+      WidgetStateStore.setSyncingAndUpdateWidgets(applicationContext, false)
+      WidgetStateStore.rebuildAndBroadcast(applicationContext)
+      if (stopAfter && pollingJob?.isActive != true) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+      }
+    }
   }
 
   private fun promoteToForeground(statusLine: String) {
@@ -227,5 +299,8 @@ class ArchiveWatcherService : Service() {
     const val ACTION_START = "com.example.action.START_WATCHER"
     const val ACTION_SCAN_NOW = "com.example.action.SCAN_NOW"
     const val ACTION_STOP = "com.example.action.STOP_WATCHER"
+    const val ACTION_WIDGET_REFRESH = "com.example.action.WIDGET_REFRESH"
+    const val ACTION_WIDGET_DOWNLOAD_REPO = "com.example.action.WIDGET_DOWNLOAD_REPO"
+    const val EXTRA_WIDGET_REPO_SLUG = "extra_widget_repo_slug"
   }
 }

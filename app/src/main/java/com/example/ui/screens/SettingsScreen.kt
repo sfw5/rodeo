@@ -54,9 +54,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material3.CircularProgressIndicator
 import com.example.data.WatcherConfig
 import com.example.engine.ApkInstaller
 import com.example.engine.GitHubArtifactFetcher
+import com.example.engine.TokenVerificationResult
 import com.example.ui.theme.LocalStatusColors
 
 private val INTERVAL_OPTIONS = listOf(5, 15, 30, 60)
@@ -68,6 +72,8 @@ fun SettingsScreen(
   centralFolderPath: String,
   watchInboxPath: String,
   hasNotificationPermission: Boolean,
+  isVerifyingToken: Boolean = false,
+  tokenCheckResult: TokenVerificationResult? = null,
   onPickWatchFolder: () -> Unit,
   onClearWatchFolder: () -> Unit,
   onPickOutputFolder: () -> Unit,
@@ -81,6 +87,7 @@ fun SettingsScreen(
   onSendTestNotification: () -> Unit,
   onSetMaxExtractSize: (Int) -> Unit,
   onSetGithubToken: (String) -> Unit,
+  onVerifyGithubToken: (String) -> Unit = {},
   onClearArchives: () -> Unit,
   onClearLogs: () -> Unit,
   modifier: Modifier = Modifier,
@@ -393,6 +400,17 @@ fun SettingsScreen(
               Text("Save Token")
             }
             OutlinedButton(
+              onClick = { onVerifyGithubToken(tokenInput.ifBlank { config.githubToken }) },
+              enabled = !isVerifyingToken && (tokenInput.isNotBlank() || config.githubToken.isNotBlank()),
+              modifier = Modifier.height(48.dp).testTag("settings_verify_token_button"),
+            ) {
+              if (isVerifyingToken) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+              }
+              Text("Verify")
+            }
+            OutlinedButton(
               onClick = {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
@@ -407,15 +425,61 @@ fun SettingsScreen(
               Spacer(modifier = Modifier.width(6.dp))
               Text("Paste")
             }
-            if (config.githubToken.isNotBlank()) {
-              TextButton(
-                onClick = {
-                  tokenInput = ""
-                  onSetGithubToken("")
-                },
-                modifier = Modifier.height(48.dp).testTag("settings_clear_token_button"),
-              ) {
-                Text("Clear")
+          }
+          if (config.githubToken.isNotBlank()) {
+            val isUnsavedEdit =
+              GitHubArtifactFetcher.normalizeToken(tokenInput) != config.githubToken
+            Text(
+              text =
+                if (isUnsavedEdit) "Unsaved token edit — tap Save Token to apply across all repos"
+                else "Active token applied to all ${config.trackedRepos.size} tracked repo(s)",
+              style = MaterialTheme.typography.labelSmall,
+              color = if (isUnsavedEdit) statusColors.warning else statusColors.success,
+            )
+            TextButton(
+              onClick = {
+                tokenInput = ""
+                onSetGithubToken("")
+              },
+              modifier = Modifier.height(48.dp).testTag("settings_clear_token_button"),
+            ) {
+              Text("Clear Saved Token")
+            }
+          }
+          if (tokenCheckResult != null) {
+            val resColor = if (tokenCheckResult.isValid) statusColors.success else statusColors.error
+            val containerColor =
+              if (tokenCheckResult.isValid) statusColors.successContainer else statusColors.errorContainer
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = containerColor,
+              modifier = Modifier.fillMaxWidth().testTag("settings_token_check_result"),
+            ) {
+              Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Icon(
+                    imageVector =
+                      if (tokenCheckResult.isValid) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
+                    contentDescription = null,
+                    tint = resColor,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Text(
+                    text = tokenCheckResult.summary,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = resColor,
+                  )
+                }
+                tokenCheckResult.repoChecks.forEach { repoCheck ->
+                  Text(
+                    text = "${repoCheck.repoSlug}: ${repoCheck.detail}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (repoCheck.ok) statusColors.success else statusColors.error,
+                  )
+                }
               }
             }
           }

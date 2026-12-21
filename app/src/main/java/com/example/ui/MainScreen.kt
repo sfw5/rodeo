@@ -96,6 +96,8 @@ fun MainScreen(
   val buildFilter by viewModel.buildFilter.collectAsStateWithLifecycle()
   val lastBuildsUpdatedAt by viewModel.lastBuildsUpdatedAt.collectAsStateWithLifecycle()
   val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
+  val isVerifyingToken by viewModel.isVerifyingToken.collectAsStateWithLifecycle()
+  val tokenCheckResult by viewModel.tokenCheckResult.collectAsStateWithLifecycle()
   val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
   val filter by viewModel.archiveFilter.collectAsStateWithLifecycle()
   val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -338,6 +340,8 @@ fun MainScreen(
                       centralFolderPath = viewModel.centralFolderPath,
                       watchInboxPath = viewModel.watchInboxPath,
                       hasNotificationPermission = hasNotifPerm,
+                      isVerifyingToken = isVerifyingToken,
+                      tokenCheckResult = tokenCheckResult,
                       onPickWatchFolder = { watchFolderLauncher.launch(null) },
                       onClearWatchFolder = viewModel::clearWatchFolder,
                       onPickOutputFolder = { outputFolderLauncher.launch(null) },
@@ -351,6 +355,7 @@ fun MainScreen(
                       onSendTestNotification = viewModel::sendTestNotification,
                       onSetMaxExtractSize = viewModel::setMaxExtractSizeMb,
                       onSetGithubToken = viewModel::setGithubToken,
+                      onVerifyGithubToken = viewModel::verifyGithubToken,
                       onClearArchives = viewModel::clearAllArchives,
                       onClearLogs = viewModel::clearLogs,
                     )

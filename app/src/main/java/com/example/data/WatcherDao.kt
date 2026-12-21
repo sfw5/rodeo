@@ -12,6 +12,9 @@ interface WatcherDao {
   @Query("SELECT * FROM archive_records ORDER BY detectedAt DESC")
   fun observeArchives(): Flow<List<ArchiveRecord>>
 
+  @Query("SELECT * FROM archive_records ORDER BY detectedAt DESC")
+  suspend fun getAllArchives(): List<ArchiveRecord>
+
   @Query("SELECT * FROM archive_records WHERE id = :id LIMIT 1")
   fun observeArchiveById(id: Long): Flow<ArchiveRecord?>
 

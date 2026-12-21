@@ -44,6 +44,13 @@ data class GitHubWorkflowRun(
   val conclusion: String, // "success", "failure", "cancelled", "timed_out", ""
   val updatedAt: String,
   val htmlUrl: String,
+  val progressPercent: Int =
+    when {
+      status == "completed" && conclusion.equals("success", ignoreCase = true) -> 100
+      status != "completed" && status != "queued" -> 15
+      else -> 0
+    },
+  val progressDetail: String = "",
 ) {
   val versionLabel: String
     get() =
@@ -82,6 +89,20 @@ data class DownloadFileResult(
   val errorMessage: String? = null,
 )
 
+data class RepoAccessCheck(
+  val repoSlug: String,
+  val ok: Boolean,
+  val detail: String,
+)
+
+data class TokenVerificationResult(
+  val isValid: Boolean,
+  val username: String? = null,
+  val scopes: String? = null,
+  val summary: String,
+  val repoChecks: List<RepoAccessCheck> = emptyList(),
+)
+
 class GitHubArtifactFetcher(private val context: Context) {
   private val client = OkHttpClient()
 
@@ -110,6 +131,18 @@ class GitHubArtifactFetcher(private val context: Context) {
       )
       if (runsRes.first != null) {
         runs.addAll(parseWorkflowRunsJson(runsRes.first!!, cleanRepo))
+        val newestRun = runs.firstOrNull()
+        if (newestRun != null && newestRun.isRunning) {
+          val jobsRes = fetchRawEndpoint(
+            url = "https://api.github.com/repos/$cleanRepo/actions/runs/${newestRun.id}/jobs?per_page=20",
+            token = token,
+            accept = "application/vnd.github+json",
+          )
+          if (jobsRes.first != null) {
+            val (pct, detail) = computeRunProgressFromJobsJson(jobsRes.first!!, newestRun.status)
+            runs[0] = newestRun.copy(progressPercent = pct, progressDetail = detail)
+          }
+        }
       } else if (runsRes.second != null) {
         errors.add("$cleanRepo runs: ${runsRes.second}")
       }
@@ -134,17 +167,110 @@ class GitHubArtifactFetcher(private val context: Context) {
       combined.addAll(releasesRes.items)
       releasesRes.errorMessage?.let { errors.add("$cleanRepo releases: $it") }
 
+      val cleanToken = normalizeToken(token)
       val errorSummary =
-        if (combined.isEmpty() && runs.isEmpty() && errors.isNotEmpty()) errors.first()
-        else if (errors.isNotEmpty() && token.isBlank()) null
-        else if (errors.isNotEmpty() && runs.isEmpty()) errors.first()
-        else null
+        when {
+          errors.isEmpty() -> null
+          cleanToken.isBlank() && (runs.isNotEmpty() || combined.isNotEmpty()) -> null
+          else -> errors.distinct().joinToString(" • ")
+        }
 
       GitHubFetchResult(
         items = combined.sortedByDescending { it.createdAt },
         runs = runs.sortedByDescending { it.updatedAt },
         errorMessage = errorSummary,
       )
+    }
+
+  suspend fun verifyTokenAndRepos(
+    token: String,
+    repos: List<String>,
+  ): TokenVerificationResult =
+    withContext(Dispatchers.IO) {
+      val cleanToken = normalizeToken(token)
+      if (cleanToken.isBlank()) {
+        return@withContext TokenVerificationResult(
+          isValid = false,
+          summary = "No GitHub token saved. Paste a token and tap Save / Verify.",
+        )
+      }
+
+      val userReq =
+        Request.Builder()
+          .url("https://api.github.com/user")
+          .header("Accept", "application/vnd.github+json")
+          .header("User-Agent", "ArchiveWatcher-Android")
+          .header("Authorization", "Bearer $cleanToken")
+          .build()
+
+      var username: String? = null
+      var scopes: String? = null
+      var authOk = false
+      var authError: String? = null
+
+      try {
+        client.newCall(userReq).execute().use { resp ->
+          scopes = resp.header("X-OAuth-Scopes")?.takeIf { it.isNotBlank() }
+          if (resp.isSuccessful) {
+            val body = resp.body?.string().orEmpty()
+            username = runCatching { JSONObject(body).optString("login") }.getOrNull()?.takeIf { it.isNotBlank() }
+            authOk = true
+          } else {
+            authError = formatHttpError(resp.code, hasToken = true)
+          }
+        }
+      } catch (e: Exception) {
+        authError = e.message ?: "Network error verifying token"
+      }
+
+      val slugs = repos.mapNotNull { extractRepoSlug(it) }.distinct()
+      val checks =
+        if (!authOk) {
+          emptyList()
+        } else {
+          slugs.map { slug ->
+            val repoReq =
+              Request.Builder()
+                .url("https://api.github.com/repos/$slug/actions/runs?per_page=1")
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "ArchiveWatcher-Android")
+                .header("Authorization", "Bearer $cleanToken")
+                .build()
+            try {
+              client.newCall(repoReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                  RepoAccessCheck(slug, true, "OK")
+                } else {
+                  RepoAccessCheck(slug, false, formatHttpError(resp.code, hasToken = true))
+                }
+              }
+            } catch (e: Exception) {
+              RepoAccessCheck(slug, false, e.message ?: "Network error")
+            }
+          }
+        }
+
+      if (!authOk) {
+        TokenVerificationResult(
+          isValid = false,
+          summary = authError ?: "Token rejected by GitHub",
+        )
+      } else {
+        val userTag = username?.let { "@$it" } ?: "authenticated user"
+        val scopeTag = scopes?.let { " · scopes: $it" } ?: " · fine-grained token"
+        val failedRepos = checks.filter { !it.ok }
+        val repoTag =
+          if (checks.isEmpty()) ""
+          else if (failedRepos.isEmpty()) " · ${checks.size} repo(s) accessible"
+          else " · ${failedRepos.size} repo error(s)"
+        TokenVerificationResult(
+          isValid = failedRepos.isEmpty(),
+          username = username,
+          scopes = scopes,
+          summary = "Valid ($userTag$scopeTag$repoTag)",
+          repoChecks = checks,
+        )
+      }
     }
 
   suspend fun fetchLatestArtifacts(
@@ -300,6 +426,7 @@ class GitHubArtifactFetcher(private val context: Context) {
         .removePrefix("Token ")
         .trim()
         .trim('"', '\'')
+        .replace(Regex("\\s+"), "")
 
     fun extractRepoSlug(repoUrl: String): String? {
       val trimmed = repoUrl.trim().removeSuffix("/").removeSuffix(".git")
@@ -448,6 +575,20 @@ class GitHubArtifactFetcher(private val context: Context) {
           val updatedAt = obj.optString("updated_at", obj.optString("created_at", ""))
           val htmlUrl =
             obj.optString("html_url", "https://github.com/$repoSlug/actions/runs/$id")
+          val initialPct =
+            when {
+              status == "completed" && conclusion.equals("success", ignoreCase = true) -> 100
+              status == "queued" -> 0
+              status != "completed" -> 15
+              else -> 0
+            }
+          val initialDetail =
+            when {
+              status == "completed" && conclusion.equals("success", ignoreCase = true) -> "Build succeeded"
+              status == "completed" -> "Build ${conclusion.ifBlank { "failed" }}"
+              status == "queued" -> "Queued"
+              else -> "Running"
+            }
 
           add(
             GitHubWorkflowRun(
@@ -462,9 +603,69 @@ class GitHubArtifactFetcher(private val context: Context) {
               conclusion = conclusion,
               updatedAt = updatedAt,
               htmlUrl = htmlUrl,
+              progressPercent = initialPct,
+              progressDetail = initialDetail,
             )
           )
         }
+      }
+    }
+
+    fun computeRunProgressFromJobsJson(bodyStr: String, runStatus: String): Pair<Int, String> {
+      return runCatching {
+        val root = JSONObject(bodyStr)
+        val jobsArr = root.optJSONArray("jobs") ?: return@runCatching (if (runStatus == "queued") 0 else 15) to runStatus
+        var totalSteps = 0
+        var completedSteps = 0
+        var activeStepName = ""
+        var completedJobs = 0
+        var activeJobName = ""
+
+        for (i in 0 until jobsArr.length()) {
+          val job = jobsArr.optJSONObject(i) ?: continue
+          val jStatus = job.optString("status", "")
+          if (jStatus == "completed") completedJobs++
+          else if (jStatus == "in_progress" && activeJobName.isBlank()) {
+            activeJobName = job.optString("name", "")
+          }
+          val stepsArr = job.optJSONArray("steps") ?: continue
+          for (j in 0 until stepsArr.length()) {
+            val step = stepsArr.optJSONObject(j) ?: continue
+            totalSteps++
+            val sStatus = step.optString("status", "")
+            if (sStatus == "completed") completedSteps++
+            else if (sStatus == "in_progress" && activeStepName.isBlank()) {
+              activeStepName = step.optString("name", "")
+            }
+          }
+        }
+
+        when {
+          totalSteps > 0 -> {
+            val floor = if (runStatus.equals("in_progress", ignoreCase = true)) 5 else 0
+            val pct = ((completedSteps * 100) / totalSteps).coerceIn(floor, 95)
+            val stepNote = activeStepName.ifBlank { activeJobName }
+            val detail =
+              if (stepNote.isNotBlank()) "$completedSteps/$totalSteps · $stepNote"
+              else "$completedSteps/$totalSteps steps"
+            pct to detail
+          }
+          jobsArr.length() > 0 -> {
+            val pct =
+              if (runStatus.equals("queued", ignoreCase = true)) 0
+              else ((completedJobs * 100) / jobsArr.length()).coerceIn(5, 95)
+            val detail =
+              if (activeJobName.isNotBlank()) "$completedJobs/${jobsArr.length()} jobs · $activeJobName"
+              else "$completedJobs/${jobsArr.length()} jobs"
+            pct to detail
+          }
+          else -> {
+            if (runStatus.equals("queued", ignoreCase = true)) 0 to "Queued"
+            else 15 to "Starting runner…"
+          }
+        }
+      }.getOrElse {
+        if (runStatus.equals("queued", ignoreCase = true)) 0 to "Queued" else 15 to "Building"
       }
     }
   }

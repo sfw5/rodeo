@@ -18,4 +18,7 @@
     <string name="cd_clear_search">Clear search query</string>
     <string name="cd_open_build_page">Open build page in browser</string>
     <string name="cd_dismiss_approval">Dismiss build notification</string>
+    <string name="widget_build_progress_label">Build Progress</string>
+    <string name="widget_build_progress_description">Live build progress percentage for all tracked GitHub repos with one-tap download and staging.</string>
+    <string name="cd_widget_refresh">Refresh repo build progress</string>
 </resources>

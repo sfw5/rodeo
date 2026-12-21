@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.HourglassTop
 import androidx.compose.material.icons.outlined.NotificationsNone
@@ -443,12 +444,42 @@ fun WatcherScreen(
         SectionHeader(
           title = "Download Progress",
           trailing = {
-            if (downloadHistory.isNotEmpty() && activeDownloadsCount == 0) {
-              TextButton(
-                onClick = onClearDownloadHistory,
-                modifier = Modifier.height(48.dp).testTag("clear_download_history_button"),
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+              OutlinedButton(
+                onClick = {
+                  val outDir = java.io.File(context.getExternalFilesDir(null) ?: context.filesDir, "downloaded_zips")
+                  if (!outDir.exists()) outDir.mkdirs()
+                  val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outDir)
+                  val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "resource/folder")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  runCatching { context.startActivity(intent) }.onFailure {
+                    val fallback = Intent(Intent.ACTION_VIEW).apply {
+                      setDataAndType(androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outDir), "*/*")
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    runCatching { context.startActivity(fallback) }.onFailure {
+                      onMessage("Downloads folder: ${outDir.absolutePath}")
+                    }
+                  }
+                },
+                modifier = Modifier.height(40.dp).testTag("open_downloads_folder_button"),
               ) {
-                Text("Clear")
+                Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Open APKs Folder")
+              }
+
+              if (downloadHistory.isNotEmpty() && activeDownloadsCount == 0) {
+                TextButton(
+                  onClick = onClearDownloadHistory,
+                  modifier = Modifier.height(40.dp).testTag("clear_download_history_button"),
+                ) {
+                  Text("Clear")
+                }
               }
             }
           },

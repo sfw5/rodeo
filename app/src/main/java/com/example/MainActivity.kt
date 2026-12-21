@@ -55,12 +55,18 @@ class MainActivity : ComponentActivity() {
     val archiveId =
       intent.getLongExtra(NotificationHelper.EXTRA_ARCHIVE_ID, -1L).takeIf { it > 0L }
 
-    if (openWatcher || approvalId != null) {
+    if (approvalId != null) {
       deepLinkOpenWatcher = true
       deepLinkApprovalId = approvalId
       deepLinkArchiveId = null
     } else if (archiveId != null) {
+      deepLinkOpenWatcher = false
+      deepLinkApprovalId = null
       deepLinkArchiveId = archiveId
+    } else if (openWatcher) {
+      deepLinkOpenWatcher = true
+      deepLinkApprovalId = null
+      deepLinkArchiveId = null
     }
   }
 }

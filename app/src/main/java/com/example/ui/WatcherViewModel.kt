@@ -19,8 +19,10 @@ import com.example.engine.FormatUtils
 import com.example.engine.GitHubArtifact
 import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.GitHubWorkflowRun
+import com.example.engine.TokenVerificationResult
 import com.example.service.ServiceRuntimeState
 import com.example.service.WatcherServiceController
+import com.example.widget.WidgetStateStore
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -55,6 +57,7 @@ data class DashboardStats(
 
 data class DownloadProgressState(
   val id: String = System.currentTimeMillis().toString(),
+  val repoSlug: String = "",
   val artifactName: String,
   val version: String = "unversioned",
   val sourceType: String = "artifact",
@@ -74,6 +77,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
   init {
     viewModelScope.launch {
       repository.cleanupDuplicateApprovals()
+      WidgetStateStore.rebuildAndBroadcast(getApplication())
     }
   }
 
@@ -127,6 +131,12 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
 
   private val _isSyncingArtifacts = MutableStateFlow(false)
   val isSyncingArtifacts: StateFlow<Boolean> = _isSyncingArtifacts.asStateFlow()
+
+  private val _isVerifyingToken = MutableStateFlow(false)
+  val isVerifyingToken: StateFlow<Boolean> = _isVerifyingToken.asStateFlow()
+
+  private val _tokenCheckResult = MutableStateFlow<TokenVerificationResult?>(null)
+  val tokenCheckResult: StateFlow<TokenVerificationResult?> = _tokenCheckResult.asStateFlow()
 
   private val _buildFilter = MutableStateFlow(BuildRunFilter.ALL)
   val buildFilter: StateFlow<BuildRunFilter> = _buildFilter.asStateFlow()
@@ -422,6 +432,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       cfg.copy(repoUrl = trimmed, trackedRepos = updatedRepos)
     }
     emitMessage("Repository URL updated")
+    viewModelScope.launch { WidgetStateStore.rebuildAndBroadcast(getApplication()) }
   }
 
   fun addTrackedRepo(input: String) {
@@ -442,6 +453,7 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       )
     }
     emitMessage("Added $slug to tracked repos")
+    viewModelScope.launch { WidgetStateStore.rebuildAndBroadcast(getApplication()) }
     refreshBuildsSilently()
   }
 
@@ -458,14 +470,31 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
       )
     }
     emitMessage("Removed repository")
+    viewModelScope.launch { WidgetStateStore.rebuildAndBroadcast(getApplication()) }
   }
 
   fun setGithubToken(token: String) {
     val clean = GitHubArtifactFetcher.normalizeToken(token)
     repository.preferences.update { it.copy(githubToken = clean) }
-    emitMessage(if (clean.isBlank()) "GitHub token cleared" else "GitHub token saved — syncing builds")
-    if (clean.isNotBlank()) {
+    if (clean.isBlank()) {
+      _tokenCheckResult.value = null
+      emitMessage("GitHub token cleared")
+    } else {
+      emitMessage("GitHub token saved — verifying & syncing builds")
+      verifyGithubToken(clean)
       refreshBuildsSilently()
+    }
+  }
+
+  fun verifyGithubToken(tokenOverride: String? = null) {
+    if (_isVerifyingToken.value) return
+    val target = tokenOverride?.let { GitHubArtifactFetcher.normalizeToken(it) }
+    viewModelScope.launch {
+      _isVerifyingToken.value = true
+      val res = repository.verifyToken(target)
+      _tokenCheckResult.value = res
+      _isVerifyingToken.value = false
+      emitMessage(res.summary)
     }
   }
 

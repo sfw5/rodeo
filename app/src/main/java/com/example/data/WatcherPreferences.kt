@@ -25,77 +25,95 @@ data class WatcherConfig(
 )
 
 class WatcherPreferences(context: Context) {
+  private val appContext = context.applicationContext
   private val prefs: SharedPreferences =
-    context.applicationContext.getSharedPreferences("watcher_prefs", Context.MODE_PRIVATE)
+    appContext.getSharedPreferences("watcher_prefs", Context.MODE_PRIVATE)
 
-  private val _config = MutableStateFlow(readConfig())
+  private val _config: MutableStateFlow<WatcherConfig> = getOrCreateFlow(prefs)
   val config: StateFlow<WatcherConfig> = _config.asStateFlow()
 
-  private fun readConfig(): WatcherConfig {
-    val lastScan = prefs.getLong(KEY_LAST_SCAN_AT, 0L).takeIf { it > 0L }
-    val primaryRepo =
-      prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher")
-        ?: "https://github.com/sfw5/gh-android-watcher"
-    val savedReposRaw = prefs.getString(KEY_TRACKED_REPOS, null)
-    val trackedRepos =
-      if (savedReposRaw != null) {
-        savedReposRaw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
-      } else {
-        listOf(primaryRepo).filter { it.isNotBlank() }
-      }
-    return WatcherConfig(
-      watchFolderUri = prefs.getString(KEY_WATCH_URI, null),
-      watchFolderLabel =
-        prefs.getString(KEY_WATCH_LABEL, "Downloaded Zips (downloaded_zips)")
-          ?: "Downloaded Zips (downloaded_zips)",
-      outputFolderUri = prefs.getString(KEY_OUTPUT_URI, null),
-      outputFolderLabel =
-        prefs.getString(KEY_OUTPUT_LABEL, "Extracted APKs (extracted_apks)")
-          ?: "Extracted APKs (extracted_apks)",
-      useAppCentralFolder = prefs.getBoolean(KEY_USE_APP_CENTRAL, true),
-      pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 15).coerceIn(5, 300),
-      autoExtract = prefs.getBoolean(KEY_AUTO_EXTRACT, true),
-      autoDownloadBuilds = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
-      manualInstallOnFailure = prefs.getBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, true),
-      notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS, true),
-      maxExtractSizeMb = prefs.getInt(KEY_MAX_EXTRACT_MB, 250).coerceIn(10, 1024),
-      repoUrl = primaryRepo,
-      trackedRepos = trackedRepos,
-      githubToken = prefs.getString(KEY_GITHUB_TOKEN, "") ?: "",
-      lastScanAt = lastScan,
-    )
-  }
-
   fun update(transform: (WatcherConfig) -> WatcherConfig) {
-    val next = transform(_config.value)
-    prefs.edit().apply {
-      if (next.watchFolderUri != null) putString(KEY_WATCH_URI, next.watchFolderUri)
-      else remove(KEY_WATCH_URI)
-      putString(KEY_WATCH_LABEL, next.watchFolderLabel)
-      if (next.outputFolderUri != null) putString(KEY_OUTPUT_URI, next.outputFolderUri)
-      else remove(KEY_OUTPUT_URI)
-      putString(KEY_OUTPUT_LABEL, next.outputFolderLabel)
-      putBoolean(KEY_USE_APP_CENTRAL, next.useAppCentralFolder)
-      putInt(KEY_POLL_INTERVAL, next.pollIntervalSeconds)
-      putBoolean(KEY_AUTO_EXTRACT, next.autoExtract)
-      putBoolean(KEY_AUTO_DOWNLOAD, next.autoDownloadBuilds)
-      putBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, next.manualInstallOnFailure)
-      putBoolean(KEY_NOTIFICATIONS, next.notificationsEnabled)
-      putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
-      putString(KEY_REPO_URL, next.repoUrl)
-      putString(KEY_TRACKED_REPOS, next.trackedRepos.distinct().joinToString("\n"))
-      val normalizedToken = com.example.engine.GitHubArtifactFetcher.normalizeToken(next.githubToken)
-      if (normalizedToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, normalizedToken)
-      else remove(KEY_GITHUB_TOKEN)
-      if (next.lastScanAt != null) putLong(KEY_LAST_SCAN_AT, next.lastScanAt)
-      else remove(KEY_LAST_SCAN_AT)
-      apply()
+    synchronized(flowLock) {
+      val nextRaw = transform(_config.value)
+      val normalizedToken =
+        com.example.engine.GitHubArtifactFetcher.normalizeToken(nextRaw.githubToken)
+      val next = nextRaw.copy(githubToken = normalizedToken)
+      prefs.edit().apply {
+        if (next.watchFolderUri != null) putString(KEY_WATCH_URI, next.watchFolderUri)
+        else remove(KEY_WATCH_URI)
+        putString(KEY_WATCH_LABEL, next.watchFolderLabel)
+        if (next.outputFolderUri != null) putString(KEY_OUTPUT_URI, next.outputFolderUri)
+        else remove(KEY_OUTPUT_URI)
+        putString(KEY_OUTPUT_LABEL, next.outputFolderLabel)
+        putBoolean(KEY_USE_APP_CENTRAL, next.useAppCentralFolder)
+        putInt(KEY_POLL_INTERVAL, next.pollIntervalSeconds)
+        putBoolean(KEY_AUTO_EXTRACT, next.autoExtract)
+        putBoolean(KEY_AUTO_DOWNLOAD, next.autoDownloadBuilds)
+        putBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, next.manualInstallOnFailure)
+        putBoolean(KEY_NOTIFICATIONS, next.notificationsEnabled)
+        putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
+        putString(KEY_REPO_URL, next.repoUrl)
+        putString(KEY_TRACKED_REPOS, next.trackedRepos.distinct().joinToString("\n"))
+        if (normalizedToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, normalizedToken)
+        else remove(KEY_GITHUB_TOKEN)
+        if (next.lastScanAt != null) putLong(KEY_LAST_SCAN_AT, next.lastScanAt)
+        else remove(KEY_LAST_SCAN_AT)
+        apply()
+      }
+      _config.value = next
     }
-    _config.value =
-      next.copy(githubToken = com.example.engine.GitHubArtifactFetcher.normalizeToken(next.githubToken))
   }
 
   companion object {
+    private val flowLock = Any()
+
+    @Volatile
+    private var sharedFlow: MutableStateFlow<WatcherConfig>? = null
+
+    private fun getOrCreateFlow(prefs: SharedPreferences): MutableStateFlow<WatcherConfig> {
+      return sharedFlow ?: synchronized(flowLock) {
+        sharedFlow ?: MutableStateFlow(readConfigFromPrefs(prefs)).also { sharedFlow = it }
+      }
+    }
+
+    private fun readConfigFromPrefs(prefs: SharedPreferences): WatcherConfig {
+      val lastScan = prefs.getLong(KEY_LAST_SCAN_AT, 0L).takeIf { it > 0L }
+      val primaryRepo =
+        prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher")
+          ?: "https://github.com/sfw5/gh-android-watcher"
+      val savedReposRaw = prefs.getString(KEY_TRACKED_REPOS, null)
+      val trackedRepos =
+        if (savedReposRaw != null) {
+          savedReposRaw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        } else {
+          listOf(primaryRepo).filter { it.isNotBlank() }
+        }
+      return WatcherConfig(
+        watchFolderUri = prefs.getString(KEY_WATCH_URI, null),
+        watchFolderLabel =
+          prefs.getString(KEY_WATCH_LABEL, "Downloaded Zips (downloaded_zips)")
+            ?: "Downloaded Zips (downloaded_zips)",
+        outputFolderUri = prefs.getString(KEY_OUTPUT_URI, null),
+        outputFolderLabel =
+          prefs.getString(KEY_OUTPUT_LABEL, "Extracted APKs (extracted_apks)")
+            ?: "Extracted APKs (extracted_apks)",
+        useAppCentralFolder = prefs.getBoolean(KEY_USE_APP_CENTRAL, true),
+        pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 15).coerceIn(5, 300),
+        autoExtract = prefs.getBoolean(KEY_AUTO_EXTRACT, true),
+        autoDownloadBuilds = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
+        manualInstallOnFailure = prefs.getBoolean(KEY_MANUAL_INSTALL_ON_FAILURE, true),
+        notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS, true),
+        maxExtractSizeMb = prefs.getInt(KEY_MAX_EXTRACT_MB, 250).coerceIn(10, 1024),
+        repoUrl = primaryRepo,
+        trackedRepos = trackedRepos,
+        githubToken =
+          com.example.engine.GitHubArtifactFetcher.normalizeToken(
+            prefs.getString(KEY_GITHUB_TOKEN, "") ?: ""
+          ),
+        lastScanAt = lastScan,
+      )
+    }
+
     private const val KEY_WATCH_URI = "watch_uri"
     private const val KEY_WATCH_LABEL = "watch_label"
     private const val KEY_OUTPUT_URI = "output_uri"

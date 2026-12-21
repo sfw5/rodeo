@@ -12,6 +12,7 @@ import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.NotificationHelper
 import com.example.engine.ZipExtractionEngine
 import com.example.ui.DownloadProgressState
+import com.example.widget.WidgetStateStore
 import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -50,6 +51,17 @@ class ArchiveRepository(private val context: Context) {
   fun observeArchiveById(id: Long): Flow<ArchiveRecord?> = dao.observeArchiveById(id)
 
   suspend fun findApprovalById(id: Long): PendingApproval? = dao.findApprovalById(id)
+
+  suspend fun verifyToken(tokenOverride: String? = null): com.example.engine.TokenVerificationResult {
+    val cfg = preferences.config.value
+    val targetToken = tokenOverride ?: cfg.githubToken
+    val repos =
+      (cfg.trackedRepos + listOf(cfg.repoUrl))
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
+    return artifactFetcher.verifyTokenAndRepos(targetToken, repos)
+  }
 
   suspend fun log(level: String, tag: String, message: String) {
     dao.insertLog(WatcherLog(level = level, tag = tag, message = message))
@@ -155,19 +167,16 @@ class ArchiveRepository(private val context: Context) {
     val sortedArtifacts = allArtifacts.sortedByDescending { it.createdAt }
     val sortedRuns = allRuns.sortedByDescending { it.updatedAt }
     val errorSummary =
-      if (sortedArtifacts.isEmpty() && sortedRuns.isEmpty() && errors.isNotEmpty()) {
-        errors.joinToString(" • ")
-      } else if (errors.isNotEmpty() && sortedRuns.isEmpty()) {
-        errors.first()
-      } else {
-        null
-      }
+      if (errors.isNotEmpty()) errors.distinct().joinToString(" • ") else null
 
     BuildPipelineBus.updateGitHubSync(sortedArtifacts, sortedRuns, errorSummary)
+    WidgetStateStore.rebuildAndBroadcast(context)
 
     if (sortedArtifacts.isEmpty() && sortedRuns.isEmpty()) {
       errorSummary?.let { log("ERROR", "SYNC", it) }
       return GitHubSyncSummary(0, 0, 0, errorSummary)
+    } else if (errorSummary != null) {
+      log("WARN", "SYNC", errorSummary)
     }
 
     val newlyAdded = mutableListOf<PendingApproval>()
@@ -227,24 +236,25 @@ class ArchiveRepository(private val context: Context) {
 
     var autoDownloaded = 0
     if (cfg.autoDownloadBuilds && newlyAdded.isNotEmpty()) {
-      val newest = newlyAdded.first()
-      onStatus("Auto-downloading ${newest.assetName}…")
-      val ok =
-        downloadAndStageBuild(
-          dlId = "auto_${newest.id}",
-          repoTitle = newest.title,
-          name = newest.assetName,
-          version = newest.version,
-          sourceType = newest.sourceType,
-          downloadUrl = newest.downloadUrl,
-          htmlUrl = newest.htmlUrl,
-          itemId = newest.id.toString(),
-          expectedSizeBytes = newest.sizeBytes,
-          extractAfterDownload = cfg.autoExtract,
-          approvalItem = newest,
-          autoTriggered = true,
-        )
-      if (ok) autoDownloaded++
+      for (newest in newlyAdded) {
+        onStatus("Auto-downloading ${newest.assetName}…")
+        val ok =
+          downloadAndStageBuild(
+            dlId = "auto_${newest.id}",
+            repoTitle = newest.title,
+            name = newest.assetName,
+            version = newest.version,
+            sourceType = newest.sourceType,
+            downloadUrl = newest.downloadUrl,
+            htmlUrl = newest.htmlUrl,
+            itemId = newest.id.toString(),
+            expectedSizeBytes = newest.sizeBytes,
+            extractAfterDownload = cfg.autoExtract,
+            approvalItem = newest,
+            autoTriggered = true,
+          )
+        if (ok) autoDownloaded++
+      }
     }
 
     if (newlyAdded.isNotEmpty()) {
@@ -254,6 +264,8 @@ class ArchiveRepository(private val context: Context) {
         "Detected ${newlyAdded.size} successful build(s) across ${repos.size} repo(s), auto-downloaded $autoDownloaded",
       )
     }
+
+    WidgetStateStore.rebuildAndBroadcast(context)
 
     return GitHubSyncSummary(
       totalFound = sortedArtifacts.size + sortedRuns.size,
@@ -278,9 +290,11 @@ class ArchiveRepository(private val context: Context) {
     autoTriggered: Boolean,
   ): Boolean {
     val cfg = preferences.config.value
+    val resolvedSlug = GitHubArtifactFetcher.extractRepoSlug(repoTitle) ?: repoTitle
     val initial =
       DownloadProgressState(
         id = dlId,
+        repoSlug = resolvedSlug,
         artifactName = name,
         version = version,
         sourceType = sourceType,
@@ -294,6 +308,7 @@ class ArchiveRepository(private val context: Context) {
           else "Downloading zip…",
       )
     BuildPipelineBus.reportDownload(initial)
+    WidgetStateStore.rebuildAndBroadcast(context)
 
     val dlResult =
       artifactFetcher.downloadArtifactWithProgress(
@@ -315,6 +330,7 @@ class ArchiveRepository(private val context: Context) {
             updatedAt = System.currentTimeMillis(),
           )
         )
+        WidgetStateStore.requestThrottledDownloadBroadcast(context)
       }
 
     val file = dlResult.file
@@ -329,6 +345,7 @@ class ArchiveRepository(private val context: Context) {
           updatedAt = System.currentTimeMillis(),
         )
       )
+      WidgetStateStore.rebuildAndBroadcast(context)
       if (approvalItem != null) {
         updateApprovalStatus(approvalItem, ApprovalStatus.FAILED, err)
       }
@@ -437,6 +454,7 @@ class ArchiveRepository(private val context: Context) {
             statusSummary = "Downloaded & staged (${stagedRecord.apkCount} APK) — tap to review",
           )
         }
+        WidgetStateStore.rebuildAndBroadcast(context)
         return true
       } else {
         val err = "Downloaded, but extraction failed — check logs"
@@ -531,6 +549,7 @@ class ArchiveRepository(private val context: Context) {
           statusSummary = "Downloaded to downloaded_zips — tap to review",
         )
       }
+      WidgetStateStore.rebuildAndBroadcast(context)
       return true
     }
   }
@@ -693,12 +712,14 @@ class ArchiveRepository(private val context: Context) {
     }
     dao.deleteArchiveById(record.id)
     log("INFO", "CLEAN", "Removed record for ${record.zipFileName}")
+    WidgetStateStore.rebuildAndBroadcast(context)
   }
 
   suspend fun clearAllArchives() {
     runCatching { extractionEngine.getCentralOutputDir().deleteRecursively() }
     dao.clearArchives()
     log("INFO", "CLEAN", "Cleared all archive history and staged outputs")
+    WidgetStateStore.rebuildAndBroadcast(context)
   }
 
   suspend fun clearAllLogs() {

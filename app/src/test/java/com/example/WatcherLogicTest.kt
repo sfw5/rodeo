@@ -515,4 +515,134 @@ class WatcherLogicTest {
     val result = ApkInstaller.installApkFile(context, missingFile)
     assertTrue(result is ApkInstallResult.Error)
   }
+
+  @Test
+  fun `watcherPreferences shares live token and repo updates across instances`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val uiPrefs = com.example.data.WatcherPreferences(context)
+    val servicePrefs = com.example.data.WatcherPreferences(context)
+
+    uiPrefs.update {
+      it.copy(
+        githubToken = "Bearer ghp_shared123\n",
+        trackedRepos = listOf("https://github.com/sfw5/gh-android-watcher", "https://github.com/sfw5/Rodeo"),
+      )
+    }
+
+    assertEquals("ghp_shared123", servicePrefs.config.value.githubToken)
+    assertEquals(2, servicePrefs.config.value.trackedRepos.size)
+    assertTrue(servicePrefs.config.value.trackedRepos.any { it.endsWith("Rodeo") })
+  }
+
+  @Test
+  fun `computeRunProgressFromJobsJson calculates live step percentage`() {
+    val jobsJson =
+      """
+      {
+        "jobs": [
+          {
+            "id": 1,
+            "name": "build-apk",
+            "status": "in_progress",
+            "steps": [
+              { "name": "Checkout", "status": "completed" },
+              { "name": "Setup JDK", "status": "completed" },
+              { "name": "Assemble Debug", "status": "in_progress" },
+              { "name": "Upload APK", "status": "queued" }
+            ]
+          }
+        ]
+      }
+      """.trimIndent()
+
+    val (pct, detail) = GitHubArtifactFetcher.computeRunProgressFromJobsJson(jobsJson, "in_progress")
+    assertEquals(50, pct)
+    assertTrue(detail.contains("2/4"))
+    assertTrue(detail.contains("Assemble Debug"))
+  }
+
+  @Test
+  fun `widgetStateStore buildSnapshot tracks all chosen repos and stages`() {
+    val runs =
+      listOf(
+        com.example.engine.GitHubWorkflowRun(
+          id = 1L,
+          repoSlug = "sfw5/alpha",
+          workflowName = "CI",
+          displayTitle = "CI",
+          runNumber = 10,
+          headBranch = "main",
+          headSha = "111",
+          status = "in_progress",
+          conclusion = "",
+          updatedAt = "2026-12-21T10:00:00Z",
+          htmlUrl = "https://github.com/sfw5/alpha/actions/runs/1",
+          progressPercent = 66,
+          progressDetail = "4/6 · Gradle build",
+        ),
+        com.example.engine.GitHubWorkflowRun(
+          id = 2L,
+          repoSlug = "sfw5/beta",
+          workflowName = "CI",
+          displayTitle = "CI",
+          runNumber = 20,
+          headBranch = "main",
+          headSha = "222",
+          status = "completed",
+          conclusion = "success",
+          updatedAt = "2026-12-21T10:05:00Z",
+          htmlUrl = "https://github.com/sfw5/beta/actions/runs/2",
+          progressPercent = 100,
+          progressDetail = "Build succeeded",
+        ),
+        com.example.engine.GitHubWorkflowRun(
+          id = 3L,
+          repoSlug = "sfw5/gamma",
+          workflowName = "CI",
+          displayTitle = "CI",
+          runNumber = 5,
+          headBranch = "main",
+          headSha = "333",
+          status = "completed",
+          conclusion = "failure",
+          updatedAt = "2026-12-21T09:50:00Z",
+          htmlUrl = "https://github.com/sfw5/gamma/actions/runs/3",
+        ),
+      )
+
+    val artifacts =
+      listOf(
+        com.example.engine.GitHubArtifact(
+          id = 55L,
+          name = "beta-debug.zip",
+          sizeInBytes = 2048L,
+          downloadUrl = "https://api.github.com/repos/sfw5/beta/actions/artifacts/55/zip",
+          createdAt = "2026-12-21T10:05:00Z",
+          expired = false,
+          repoSlug = "sfw5/beta",
+          runNumber = 20,
+          version = "run #20",
+        )
+      )
+
+    val snapshot =
+      com.example.widget.WidgetStateStore.buildSnapshot(
+        trackedSlugs = listOf("sfw5/alpha", "sfw5/beta", "sfw5/gamma"),
+        runs = runs,
+        artifacts = artifacts,
+        downloads = emptyList(),
+        archives = emptyList(),
+        approvals = emptyList(),
+        previousSnapshot = null,
+        isSyncing = false,
+      )
+
+    assertEquals(3, snapshot.repos.size)
+    assertEquals(com.example.widget.WidgetRepoStage.BUILDING, snapshot.repos[0].stage)
+    assertEquals(66, snapshot.repos[0].progressPercent)
+    assertEquals(com.example.widget.WidgetRepoStage.READY, snapshot.repos[1].stage)
+    assertEquals(100, snapshot.repos[1].progressPercent)
+    assertTrue(snapshot.repos[1].downloadUrl.isNotBlank())
+    assertEquals(com.example.widget.WidgetRepoStage.FAILED, snapshot.repos[2].stage)
+  }
 }
