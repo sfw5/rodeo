@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -58,7 +57,6 @@ import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.CircularProgressIndicator
 import com.example.data.WatcherConfig
-import com.example.engine.ApkInstaller
 import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.TokenVerificationResult
 import com.example.ui.theme.LocalStatusColors
@@ -486,51 +484,9 @@ fun SettingsScreen(
         }
       }
 
-      // App Installation Permission
-      item {
-        val hasInstallPermission = ApkInstaller.canRequestPackageInstalls(context)
-        SettingsCard(title = "App Installation Permission") {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.Android,
-              contentDescription = null,
-              tint = if (hasInstallPermission) statusColors.success else statusColors.warning,
-              modifier = Modifier.size(24.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = if (hasInstallPermission) "Unknown App Installation Allowed" else "Install Permission Needed",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              Text(
-                text =
-                  if (hasInstallPermission)
-                    "Archive Watcher has permission to launch Android's system package installer for staged APKs."
-                  else
-                    "Android requires permission to install apps from Archive Watcher. Tap below to enable in Settings.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-          }
-          OutlinedButton(
-            onClick = { ApkInstaller.openInstallPermissionSettings(context) },
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_install_permission_button"),
-          ) {
-            Icon(Icons.Outlined.Android, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(if (hasInstallPermission) "Manage Install Permission" else "Allow Installing Apps in Settings")
-          }
-        }
-      }
-
       // Compliance & Staging Architecture
       item {
-        SettingsCard(title = "Staged App Installation") {
+        SettingsCard(title = "Staging & Termux Handoff") {
           Row(
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -543,7 +499,7 @@ fun SettingsScreen(
             )
             Text(
               text =
-                "Staged app installation is enabled via Android's native package installer and secure FileProvider content URIs. APK files are verified, extracted to app staging, and passed with READ URI grants for user confirmation before installing.",
+                "APKs are downloaded, extracted, and inspected read-only inside app staging. Direct in-app APK installation (REQUEST_INSTALL_PACKAGES / PackageInstaller) is omitted for Google Play Creator Program compliance — use the Termux handoff command to install staged APKs.",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
