@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Archive Watcher</string>
+    <string name="notif_channel_watcher_name">Watcher Service</string>
+    <string name="notif_channel_watcher_desc">Persistent status for the background ZIP folder monitor</string>
+    <string name="notif_channel_alerts_name">Archive Alerts</string>
+    <string name="notif_channel_alerts_desc">Notifications when ZIP archives are extracted and APKs are staged</string>
+    <string name="action_scan_now">Scan Now</string>
+    <string name="action_stop_watcher">Stop</string>
+    <string name="action_start_watcher">Start Watcher</string>
+    <string name="cd_app_status_icon">Watcher service status indicator</string>
+    <string name="cd_empty_archives">Illustration of watched archive folders</string>
+    <string name="cd_copy_hash">Copy SHA-256 checksum</string>
+    <string name="cd_delete_record">Delete archive record</string>
+    <string name="cd_share_report">Share archive report</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_add_script">Add watcher script</string>
+    <string name="cd_delete_script">Delete script</string>
+    <string name="cd_clear_search">Clear search query</string>
+</resources>

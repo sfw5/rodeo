@@ -1,0 +1,341 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.example.data.WatcherConfig
+import com.example.ui.theme.LocalStatusColors
+
+private val INTERVAL_OPTIONS = listOf(5, 15, 30, 60)
+private val MAX_SIZE_OPTIONS = listOf(100, 250, 500)
+
+@Composable
+fun SettingsScreen(
+  config: WatcherConfig,
+  centralFolderPath: String,
+  watchInboxPath: String,
+  hasNotificationPermission: Boolean,
+  onPickWatchFolder: () -> Unit,
+  onClearWatchFolder: () -> Unit,
+  onPickOutputFolder: () -> Unit,
+  onSetUseAppCentral: (Boolean) -> Unit,
+  onSetPollInterval: (Int) -> Unit,
+  onSetAutoExtract: (Boolean) -> Unit,
+  onSetNotificationsEnabled: (Boolean) -> Unit,
+  onRequestNotificationPermission: () -> Unit,
+  onSendTestNotification: () -> Unit,
+  onSetMaxExtractSize: (Int) -> Unit,
+  onClearArchives: () -> Unit,
+  onClearLogs: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val statusColors = LocalStatusColors.current
+
+  Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    LazyColumn(
+      modifier = Modifier.widthIn(max = 760.dp).fillMaxSize(),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      item {
+        Column {
+          Text(
+            text = "CONFIGURATION",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          Spacer(modifier = Modifier.height(2.dp))
+          Text(
+            text = "Settings",
+            style = MaterialTheme.typography.displaySmall,
+            color = MaterialTheme.colorScheme.onBackground,
+          )
+        }
+      }
+
+      // Folders section
+      item {
+        SettingsCard(title = "Folders (Storage Access Framework)") {
+          Text(
+            text = "WATCH FOLDER",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Text(
+            text = config.watchFolderLabel,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+          Text(
+            text = "Default inbox: $watchInboxPath",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+              onClick = onPickWatchFolder,
+              modifier = Modifier.height(48.dp).testTag("settings_pick_watch_folder"),
+            ) {
+              Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Choose Folder")
+            }
+            if (config.watchFolderUri != null) {
+              TextButton(
+                onClick = onClearWatchFolder,
+                modifier = Modifier.height(48.dp).testTag("settings_clear_watch_folder"),
+              ) {
+                Text("Use Default")
+              }
+            }
+          }
+
+          Spacer(modifier = Modifier.height(6.dp))
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Centralized App Storage",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Keep extracted files inside app-specific storage (no extra permissions)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = config.useAppCentralFolder,
+              onCheckedChange = onSetUseAppCentral,
+              modifier = Modifier.testTag("toggle_app_central_storage"),
+            )
+          }
+          Text(
+            text = centralFolderPath,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          if (!config.useAppCentralFolder) {
+            OutlinedButton(
+              onClick = onPickOutputFolder,
+              modifier = Modifier.height(48.dp).testTag("settings_pick_output_folder"),
+            ) {
+              Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Choose Mirror Folder")
+            }
+          }
+        }
+      }
+
+      // Watcher behavior
+      item {
+        SettingsCard(title = "Background Watcher") {
+          Text(
+            text = "POLL INTERVAL",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            INTERVAL_OPTIONS.forEach { sec ->
+              FilterChip(
+                selected = config.pollIntervalSeconds == sec,
+                onClick = { onSetPollInterval(sec) },
+                label = { Text("${sec}s") },
+                modifier = Modifier.testTag("interval_chip_$sec"),
+              )
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Auto-Extract .zip Files", style = MaterialTheme.typography.titleSmall)
+              Text(
+                text = "Extract immediately when detected during background scans",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = config.autoExtract,
+              onCheckedChange = onSetAutoExtract,
+              modifier = Modifier.testTag("toggle_auto_extract"),
+            )
+          }
+
+          Text(
+            text = "MAX UNCOMPRESSED SIZE CAP",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            MAX_SIZE_OPTIONS.forEach { mb ->
+              FilterChip(
+                selected = config.maxExtractSizeMb == mb,
+                onClick = { onSetMaxExtractSize(mb) },
+                label = { Text("${mb} MB") },
+                modifier = Modifier.testTag("max_size_chip_$mb"),
+              )
+            }
+          }
+        }
+      }
+
+      // Notifications
+      item {
+        SettingsCard(title = "Notifications") {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Stage Completion Alerts", style = MaterialTheme.typography.titleSmall)
+              Text(
+                text = "Pop up notification when archives finish extracting",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = config.notificationsEnabled,
+              onCheckedChange = onSetNotificationsEnabled,
+              modifier = Modifier.testTag("toggle_notifications"),
+            )
+          }
+
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!hasNotificationPermission) {
+              OutlinedButton(
+                onClick = onRequestNotificationPermission,
+                modifier = Modifier.height(48.dp).testTag("grant_notifications_button"),
+              ) {
+                Text("Allow Alerts")
+              }
+            }
+            OutlinedButton(
+              onClick = onSendTestNotification,
+              modifier = Modifier.height(48.dp).testTag("send_test_notification_button"),
+            ) {
+              Icon(
+                Icons.Outlined.NotificationsActive,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+              )
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Test Alert")
+            }
+          }
+        }
+      }
+
+      // Compliance Summary
+      item {
+        SettingsCard(title = "Creator Program Compliance") {
+          Row(
+            verticalAlignment = Alignment.Top,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Shield,
+              contentDescription = null,
+              tint = statusColors.success,
+              modifier = Modifier.size(20.dp),
+            )
+            Text(
+              text =
+                "This build omits REQUEST_INSTALL_PACKAGES, PackageInstaller, ACTION_INSTALL_PACKAGE, Shizuku silent installs, and MANAGE_EXTERNAL_STORAGE. It uses SAF folder access, a dataSync foreground service, Zip Slip checks, and local completion notifications.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+
+      // Cleanup actions
+      item {
+        SettingsCard(title = "Storage & Logs") {
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+              onClick = onClearLogs,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("clear_logs_button"),
+            ) {
+              Text("Clear Logs")
+            }
+            OutlinedButton(
+              onClick = onClearArchives,
+              colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("clear_archives_button"),
+            ) {
+              Icon(Icons.Outlined.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Clear Staged")
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsCard(
+  title: String,
+  content: @Composable () -> Unit,
+) {
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.onSurface,
+      )
+      content()
+    }
+  }
+}

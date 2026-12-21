@@ -1,0 +1,216 @@
+package com.example.service
+
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.content.ContextCompat
+import com.example.data.ArchiveRepository
+import com.example.data.ArchiveStatus
+import com.example.engine.NotificationHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class ServiceRuntimeState(
+  val isRunning: Boolean = false,
+  val isScanning: Boolean = false,
+  val statusText: String = "Stopped",
+  val lastScanSummary: String? = null,
+)
+
+object WatcherServiceController {
+  private val _state = MutableStateFlow(ServiceRuntimeState())
+  val state: StateFlow<ServiceRuntimeState> = _state.asStateFlow()
+
+  internal fun update(transform: (ServiceRuntimeState) -> ServiceRuntimeState) {
+    _state.value = transform(_state.value)
+  }
+
+  fun start(context: Context) {
+    val intent =
+      Intent(context, ArchiveWatcherService::class.java).apply {
+        action = ArchiveWatcherService.ACTION_START
+      }
+    ContextCompat.startForegroundService(context, intent)
+  }
+
+  fun scanNow(context: Context) {
+    val intent =
+      Intent(context, ArchiveWatcherService::class.java).apply {
+        action = ArchiveWatcherService.ACTION_SCAN_NOW
+      }
+    if (_state.value.isRunning) {
+      context.startService(intent)
+    } else {
+      ContextCompat.startForegroundService(context, intent)
+    }
+  }
+
+  fun stop(context: Context) {
+    val intent =
+      Intent(context, ArchiveWatcherService::class.java).apply {
+        action = ArchiveWatcherService.ACTION_STOP
+      }
+    context.startService(intent)
+  }
+}
+
+class ArchiveWatcherService : Service() {
+  private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private lateinit var repository: ArchiveRepository
+  private lateinit var notificationHelper: NotificationHelper
+  private var pollingJob: Job? = null
+  private var activeScanJob: Job? = null
+
+  override fun onCreate() {
+    super.onCreate()
+    repository = ArchiveRepository(applicationContext)
+    notificationHelper = NotificationHelper(applicationContext)
+  }
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    when (intent?.action) {
+      ACTION_STOP -> {
+        stopWatching()
+        return START_NOT_STICKY
+      }
+      ACTION_SCAN_NOW -> {
+        promoteToForeground("Scanning watch folders…")
+        triggerScan(source = "manual")
+        ensurePollingLoop()
+      }
+      else -> {
+        promoteToForeground("Monitoring .zip archives")
+        WatcherServiceController.update {
+          it.copy(isRunning = true, statusText = "Watching for .zip files")
+        }
+        serviceScope.launch { repository.log("INFO", "SERVICE", "Background watcher started") }
+        ensurePollingLoop()
+      }
+    }
+    return START_STICKY
+  }
+
+  private fun promoteToForeground(statusLine: String) {
+    val notification = notificationHelper.buildServiceNotification(statusLine, 0)
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        startForeground(
+          NotificationHelper.SERVICE_NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(NotificationHelper.SERVICE_NOTIFICATION_ID, notification)
+      }
+    }
+  }
+
+  private fun ensurePollingLoop() {
+    if (pollingJob?.isActive == true) return
+    pollingJob =
+      serviceScope.launch {
+        while (isActive) {
+          triggerScan(source = "scheduled")
+          val intervalSec = repository.config.value.pollIntervalSeconds.coerceAtLeast(5)
+          delay(intervalSec * 1000L)
+        }
+      }
+  }
+
+  private fun triggerScan(source: String) {
+    if (activeScanJob?.isActive == true) return
+    activeScanJob =
+      serviceScope.launch {
+        WatcherServiceController.update {
+          it.copy(isRunning = true, isScanning = true, statusText = "Scanning watch folders…")
+        }
+        updateNotification("Scanning watch folders…")
+
+        val summary =
+          repository.scanAndProcess { progress ->
+            WatcherServiceController.update { it.copy(statusText = progress) }
+            updateNotification(progress)
+          }
+
+        val summaryLine =
+          when {
+            summary.extractedCount > 0 ->
+              "Staged ${summary.extractedCount} archive${if (summary.extractedCount > 1) "s" else ""}"
+            summary.errorCount > 0 -> "${summary.errorCount} extraction error(s)"
+            summary.discoveredCount == 0 -> "No new .zip files"
+            else -> "All ${summary.discoveredCount} archive(s) up to date"
+          }
+
+        val finalStatus =
+          if (source == "manual") "Scan complete · $summaryLine" else "Watching · $summaryLine"
+        WatcherServiceController.update {
+          it.copy(
+            isRunning = true,
+            isScanning = false,
+            statusText = finalStatus,
+            lastScanSummary = summaryLine,
+          )
+        }
+        updateNotification(summaryLine)
+      }
+  }
+
+  private fun updateNotification(statusLine: String) {
+    serviceScope.launch {
+      val stagedCount =
+        runCatching {
+          repository.archives.first().count { it.status == ArchiveStatus.STAGED.name }
+        }.getOrDefault(0)
+      val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      runCatching {
+        mgr.notify(
+          NotificationHelper.SERVICE_NOTIFICATION_ID,
+          notificationHelper.buildServiceNotification(statusLine, stagedCount),
+        )
+      }
+    }
+  }
+
+  private fun stopWatching() {
+    pollingJob?.cancel()
+    activeScanJob?.cancel()
+    WatcherServiceController.update {
+      it.copy(isRunning = false, isScanning = false, statusText = "Stopped")
+    }
+    serviceScope.launch { repository.log("INFO", "SERVICE", "Background watcher stopped") }
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf()
+  }
+
+  override fun onDestroy() {
+    pollingJob?.cancel()
+    activeScanJob?.cancel()
+    serviceScope.cancel()
+    WatcherServiceController.update {
+      it.copy(isRunning = false, isScanning = false, statusText = "Stopped")
+    }
+    super.onDestroy()
+  }
+
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  companion object {
+    const val ACTION_START = "com.example.action.START_WATCHER"
+    const val ACTION_SCAN_NOW = "com.example.action.SCAN_NOW"
+    const val ACTION_STOP = "com.example.action.STOP_WATCHER"
+  }
+}

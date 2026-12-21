@@ -1,0 +1,6 @@
+{
+  "name": "Archive Watcher",
+  "description": "Background ZIP watcher service that extracts archives into a centralized folder, inspects APK metadata, tracks history locally, and posts completion notifications.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
