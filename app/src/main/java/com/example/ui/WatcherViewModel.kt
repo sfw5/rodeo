@@ -71,6 +71,12 @@ data class DownloadProgressState(
 class WatcherViewModel(application: Application) : AndroidViewModel(application) {
   private val repository = ArchiveRepository(application.applicationContext)
 
+  init {
+    viewModelScope.launch {
+      repository.cleanupDuplicateApprovals()
+    }
+  }
+
   val config: StateFlow<WatcherConfig> = repository.config
   val serviceState: StateFlow<ServiceRuntimeState> = WatcherServiceController.state
 

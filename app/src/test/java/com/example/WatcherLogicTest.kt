@@ -270,4 +270,140 @@ class WatcherLogicTest {
     prefs.update { it.copy(manualInstallOnFailure = true) }
     assertTrue(prefs.config.value.manualInstallOnFailure)
   }
+
+  @Test
+  fun `findDuplicateApprovalIds removes exact duplicates and superseded older pending builds`() {
+    val rows =
+      listOf(
+        // Exact duplicate via legacy vs new dedupKey (same downloadUrl)
+        PendingApproval(
+          id = 1L,
+          dedupKey = "artifact:101:run #40 (main@aaa1111)",
+          title = "https://github.com/sfw5/app",
+          assetName = "debug-apk",
+          version = "run #40 (main@aaa1111)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/101/zip",
+          status = ApprovalStatus.PENDING.name,
+          detectedAt = 1000L,
+        ),
+        PendingApproval(
+          id = 2L,
+          dedupKey = "sfw5/app:artifact:101:run #40 (main@aaa1111)",
+          title = "sfw5/app",
+          assetName = "debug-apk",
+          version = "run #40 (main@aaa1111)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/101/zip",
+          status = ApprovalStatus.PENDING.name,
+          detectedAt = 1500L,
+        ),
+        // Newer PENDING build of the same artifact (should supersede id=1 and id=2)
+        PendingApproval(
+          id = 3L,
+          dedupKey = "sfw5/app:artifact:102:run #41 (main@bbb2222)",
+          title = "sfw5/app",
+          assetName = "debug-apk",
+          version = "run #41 (main@bbb2222)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/102/zip",
+          status = ApprovalStatus.PENDING.name,
+          detectedAt = 2000L,
+        ),
+        // Distinct artifact name in the same repo (must be kept!)
+        PendingApproval(
+          id = 4L,
+          dedupKey = "sfw5/app:artifact:103:run #41 (main@bbb2222)",
+          title = "sfw5/app",
+          assetName = "release-apk",
+          version = "run #41 (main@bbb2222)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/103/zip",
+          status = ApprovalStatus.PENDING.name,
+          detectedAt = 2000L,
+        ),
+        // Already APPROVED duplicate vs PENDING duplicate -> keep APPROVED (id=5), delete PENDING (id=6)
+        PendingApproval(
+          id = 5L,
+          dedupKey = "sfw5/other:release:500:v1.0.0",
+          title = "sfw5/other",
+          assetName = "app-release.apk",
+          version = "v1.0.0",
+          sourceType = "release",
+          downloadUrl = "https://github.com/sfw5/other/releases/download/v1.0.0/app-release.apk",
+          status = ApprovalStatus.APPROVED.name,
+          detectedAt = 900L,
+        ),
+        PendingApproval(
+          id = 6L,
+          dedupKey = "release:500:v1.0.0",
+          title = "sfw5/other",
+          assetName = "app-release.apk",
+          version = "v1.0.0",
+          sourceType = "release",
+          downloadUrl = "https://github.com/sfw5/other/releases/download/v1.0.0/app-release.apk",
+          status = ApprovalStatus.PENDING.name,
+          detectedAt = 2500L,
+        ),
+      )
+
+    val toDelete = com.example.data.ArchiveRepository.findDuplicateApprovalIds(rows).toSet()
+    assertEquals(setOf(1L, 2L, 6L), toDelete)
+  }
+
+  @Test
+  fun `enqueuePendingApprovalReturningId blocks duplicates and supersedes older pending builds`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val repo = com.example.data.ArchiveRepository(context)
+    val db = AppDatabase.getInstance(context)
+    db.watcherDao().clearResolvedApprovals(keepStatus = "__none__")
+
+    val firstId =
+      repo.enqueuePendingApprovalReturningId(
+        PendingApproval(
+          dedupKey = "sfw5/app:artifact:201:run #10 (main@1111111)",
+          title = "sfw5/app",
+          assetName = "debug-apk",
+          version = "run #10 (main@1111111)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/201/zip",
+          detectedAt = 1000L,
+        )
+      )
+    assertNotNull(firstId)
+
+    // Duplicate with different dedupKey format but same downloadUrl must be ignored
+    val dupId =
+      repo.enqueuePendingApprovalReturningId(
+        PendingApproval(
+          dedupKey = "artifact:201:run #10 (main@1111111)",
+          title = "https://github.com/sfw5/app",
+          assetName = "debug-apk",
+          version = "run #10 (main@1111111)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/201/zip",
+          detectedAt = 1100L,
+        )
+      )
+    assertNull(dupId)
+
+    // Newer run for the same artifact track should supersede the old PENDING entry
+    val newerId =
+      repo.enqueuePendingApprovalReturningId(
+        PendingApproval(
+          dedupKey = "sfw5/app:artifact:202:run #11 (main@2222222)",
+          title = "sfw5/app",
+          assetName = "debug-apk",
+          version = "run #11 (main@2222222)",
+          sourceType = "artifact",
+          downloadUrl = "https://api.github.com/repos/sfw5/app/actions/artifacts/202/zip",
+          detectedAt = 2000L,
+        )
+      )
+    assertNotNull(newerId)
+
+    val remaining = db.watcherDao().getAllApprovals()
+    assertEquals(1, remaining.size)
+    assertEquals(newerId, remaining.first().id)
+  }
 }

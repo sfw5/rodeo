@@ -15,6 +15,8 @@ import com.example.ui.DownloadProgressState
 import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class ScanSummary(
   val discoveredCount: Int,
@@ -126,6 +128,7 @@ class ArchiveRepository(private val context: Context) {
   }
 
   suspend fun syncGitHubBuilds(onStatus: (String) -> Unit = {}): GitHubSyncSummary {
+    cleanupDuplicateApprovals()
     val cfg = preferences.config.value
     val repos =
       (cfg.trackedRepos + listOf(cfg.repoUrl))
@@ -169,13 +172,24 @@ class ArchiveRepository(private val context: Context) {
 
     val newlyAdded = mutableListOf<PendingApproval>()
 
-    for (art in sortedArtifacts) {
-      val isBuildSuccess =
-        art.sourceType == "release" ||
-          art.workflowConclusion.equals("success", ignoreCase = true) ||
-          art.workflowConclusion.isBlank()
-      if (!isBuildSuccess) continue
+    // Keep only the newest successful build per (repo, sourceType, artifactName)
+    // so historical CI runs don't flood the Waiting on Approval queue with duplicate artifacts.
+    val latestSuccessfulArtifacts =
+      sortedArtifacts
+        .filter { art ->
+          art.sourceType == "release" ||
+            art.workflowConclusion.equals("success", ignoreCase = true) ||
+            art.workflowConclusion.isBlank()
+        }
+        .distinctBy { art ->
+          val repoKey =
+            (art.repoSlug.ifBlank { GitHubArtifactFetcher.extractRepoSlug(cfg.repoUrl) ?: cfg.repoUrl })
+              .trim()
+              .lowercase()
+          "$repoKey|${art.sourceType.trim().lowercase()}|${art.name.trim().lowercase()}"
+        }
 
+    for (art in latestSuccessfulArtifacts) {
       val repoLabel = art.repoSlug.ifBlank { GitHubArtifactFetcher.extractRepoSlug(cfg.repoUrl) ?: cfg.repoUrl }
       val candidate =
         PendingApproval(
@@ -709,11 +723,40 @@ class ArchiveRepository(private val context: Context) {
   suspend fun enqueuePendingApprovalIfNew(item: PendingApproval): Boolean =
     enqueuePendingApprovalReturningId(item) != null
 
-  suspend fun enqueuePendingApprovalReturningId(item: PendingApproval): Long? {
-    val existing = dao.findApprovalByDedupKey(item.dedupKey)
-    if (existing != null) return null
-    return dao.insertApproval(item)
-  }
+  suspend fun enqueuePendingApprovalReturningId(item: PendingApproval): Long? =
+    approvalMutex.withLock {
+      val existingAll = dao.getAllApprovals()
+      val alreadyExists =
+        existingAll.any { existing -> isSameApprovalBuild(existing, item) }
+      if (alreadyExists) return@withLock null
+
+      // When a newer GitHub artifact or release arrives for the same (repo, assetName, sourceType),
+      // supersede older PENDING entries so only the newest build waits on approval.
+      if (item.sourceType == "artifact" || item.sourceType == "release") {
+        val supersededPendingIds =
+          existingAll
+            .filter { existing ->
+              existing.status == ApprovalStatus.PENDING.name &&
+                isSameArtifactTrack(existing, item)
+            }
+            .map { it.id }
+        if (supersededPendingIds.isNotEmpty()) {
+          supersededPendingIds.chunked(500).forEach { dao.deleteApprovalsByIds(it) }
+        }
+      }
+
+      dao.insertApproval(item)
+    }
+
+  suspend fun cleanupDuplicateApprovals(): Int =
+    approvalMutex.withLock {
+      val all = dao.getAllApprovals()
+      val duplicateIds = findDuplicateApprovalIds(all)
+      if (duplicateIds.isNotEmpty()) {
+        duplicateIds.chunked(500).forEach { dao.deleteApprovalsByIds(it) }
+      }
+      duplicateIds.size
+    }
 
   suspend fun updateApprovalStatus(
     item: PendingApproval,
@@ -771,5 +814,85 @@ class ArchiveRepository(private val context: Context) {
           if (cursor.moveToFirst()) cursor.getString(0) else null
         }
     }.getOrNull()
+  }
+
+  companion object {
+    private val approvalMutex = Mutex()
+
+    private fun normalizeRepoKey(title: String): String =
+      (GitHubArtifactFetcher.extractRepoSlug(title) ?: title).trim().lowercase()
+
+    internal fun isSameApprovalBuild(a: PendingApproval, b: PendingApproval): Boolean {
+      if (a.dedupKey.equals(b.dedupKey, ignoreCase = true)) return true
+      if (a.downloadUrl.isNotBlank() && b.downloadUrl.isNotBlank() &&
+        a.downloadUrl.trim().equals(b.downloadUrl.trim(), ignoreCase = true)
+      ) {
+        return true
+      }
+      return normalizeRepoKey(a.title) == normalizeRepoKey(b.title) &&
+        a.assetName.trim().equals(b.assetName.trim(), ignoreCase = true) &&
+        a.version.trim().equals(b.version.trim(), ignoreCase = true) &&
+        a.sourceType.trim().equals(b.sourceType.trim(), ignoreCase = true)
+    }
+
+    internal fun isSameArtifactTrack(a: PendingApproval, b: PendingApproval): Boolean {
+      return normalizeRepoKey(a.title) == normalizeRepoKey(b.title) &&
+        a.assetName.trim().equals(b.assetName.trim(), ignoreCase = true) &&
+        a.sourceType.trim().equals(b.sourceType.trim(), ignoreCase = true)
+    }
+
+    /**
+     * Identifies duplicate approval row IDs to remove:
+     * 1. Exact duplicates sharing the same dedupKey, downloadUrl, or (title, assetName, version, sourceType),
+     *    keeping a resolved entry over PENDING or the newest entry otherwise.
+     * 2. Older superseded PENDING entries for the same GitHub (repo, assetName, sourceType),
+     *    keeping only the single newest PENDING entry per artifact track.
+     */
+    internal fun findDuplicateApprovalIds(all: List<PendingApproval>): List<Long> {
+      if (all.size <= 1) return emptyList()
+
+      // Prioritize resolved rows first, then newest detectedAt, then highest id.
+      val prioritized =
+        all.sortedWith(
+          compareByDescending<PendingApproval> { it.status != ApprovalStatus.PENDING.name }
+            .thenByDescending { it.detectedAt }
+            .thenByDescending { it.id }
+        )
+
+      val keptExact = mutableListOf<PendingApproval>()
+      val toDelete = linkedSetOf<Long>()
+
+      for (item in prioritized) {
+        val dupOfKept = keptExact.any { kept -> isSameApprovalBuild(kept, item) }
+        if (dupOfKept) {
+          toDelete.add(item.id)
+        } else {
+          keptExact.add(item)
+        }
+      }
+
+      // Among surviving PENDING GitHub artifacts/releases, keep only the newest per (repo, assetName, sourceType).
+      val pendingNewestFirst =
+        keptExact
+          .filter {
+            it.status == ApprovalStatus.PENDING.name &&
+              (it.sourceType == "artifact" || it.sourceType == "release")
+          }
+          .sortedWith(
+            compareByDescending<PendingApproval> { it.detectedAt }
+              .thenByDescending { it.id }
+          )
+
+      val seenTracks = mutableSetOf<String>()
+      for (item in pendingNewestFirst) {
+        val trackKey =
+          "${normalizeRepoKey(item.title)}|${item.assetName.trim().lowercase()}|${item.sourceType.trim().lowercase()}"
+        if (!seenTracks.add(trackKey)) {
+          toDelete.add(item.id)
+        }
+      }
+
+      return toDelete.toList()
+    }
   }
 }

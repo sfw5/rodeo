@@ -72,8 +72,14 @@ interface WatcherDao {
   @Update
   suspend fun updateApproval(item: PendingApproval)
 
+  @Query("SELECT * FROM pending_approvals ORDER BY detectedAt DESC, id DESC")
+  suspend fun getAllApprovals(): List<PendingApproval>
+
   @Query("DELETE FROM pending_approvals WHERE id = :id")
   suspend fun deleteApprovalById(id: Long)
+
+  @Query("DELETE FROM pending_approvals WHERE id IN (:ids)")
+  suspend fun deleteApprovalsByIds(ids: List<Long>)
 
   @Query("DELETE FROM pending_approvals WHERE status != :keepStatus")
   suspend fun clearResolvedApprovals(keepStatus: String = ApprovalStatus.PENDING.name)
