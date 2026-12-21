@@ -16,7 +16,7 @@ POLL_INTERVAL="${AI_DROP_INTERVAL:-30}"
 mkdir -p "$PROJECTS_DIR"
 touch "$SEEN_ZIPS_DB"
 
-# Auto-link Downloads / Builds folders if links don't exist yet
+# Auto-link Downloads / Builds folders and Termux:Boot symlink if running in Termux
 setup_links() {
   if is_termux; then
     if [ ! -e "$HOME/ai-exports" ] && [ -d "/storage/emulated/0/Download" ]; then
@@ -25,6 +25,23 @@ setup_links() {
     if [ ! -e "$HOME/builds" ] && [ -d "/storage/emulated/0/Builds" ]; then
       ln -sfn "/storage/emulated/0/Builds" "$HOME/builds"
     fi
+    if [ -L "$HOME/.termux" ] && [ ! -d "$HOME/.termux" ]; then
+      rm -f "$HOME/.termux"
+    elif [ -e "$HOME/.termux" ] && [ ! -d "$HOME/.termux" ]; then
+      mv "$HOME/.termux" "$HOME/.termux.bak"
+    fi
+    mkdir -p "$HOME/.termux/boot"
+    local boot_runner="$SCRIPT_DIR/boot-gh-watcher.sh"
+    if [ ! -f "$boot_runner" ]; then
+      cat > "$boot_runner" <<BOOTEOF
+#!/data/data/com.termux/files/usr/bin/env bash
+termux-wake-lock || true
+"$SCRIPT_DIR/gh-android-watcher.sh" --daemon --wake-lock >/dev/null 2>&1 &
+"$SCRIPT_DIR/gh-zip-watcher.sh" --daemon >/dev/null 2>&1 &
+BOOTEOF
+      chmod +x "$boot_runner"
+    fi
+    ln -sfn "$boot_runner" "$HOME/.termux/boot/start-gh-watcher.sh"
   else
     if [ ! -e "$HOME/ai-exports" ] && [ -d "$HOME/Downloads" ]; then
       ln -sfn "$HOME/Downloads" "$HOME/ai-exports"
@@ -60,14 +77,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Restore persistent debug keystore
         env:
@@ -76,6 +100,8 @@ jobs:
           mkdir -p ~/.android
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -noprompt -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
@@ -95,12 +121,12 @@ jobs:
       - name: Build Debug APK
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew assembleDebug --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
+          name: debug-apk
           path: app/build/outputs/apk/debug/*.apk
 EOF
 }

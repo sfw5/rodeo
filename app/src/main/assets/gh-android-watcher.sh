@@ -79,8 +79,6 @@ trigger_notify() {
     return 0
   fi
 
-  mark_seen "${repo}|${src_type}|${asset_id}"
-
   local notify_args=(
     --repo "$repo"
     --type "$src_type"
@@ -96,9 +94,14 @@ trigger_notify() {
 
   local env_type
   env_type="$(detect_notify_env)"
-  if [ "$env_type" = "cli" ]; then
-    "$SCRIPT_DIR/gh-notify.sh" "${notify_args[@]}"
+  if [ "$env_type" = "cli" ] || [ "$env_type" = "termux" ]; then
+    if "$SCRIPT_DIR/gh-notify.sh" "${notify_args[@]}"; then
+      mark_seen "${repo}|${src_type}|${asset_id}"
+    else
+      log_error "Notification failed for $repo ($asset_name); will retry on next poll"
+    fi
   else
+    mark_seen "${repo}|${src_type}|${asset_id}"
     "$SCRIPT_DIR/gh-notify.sh" "${notify_args[@]}" &
   fi
 }
@@ -109,6 +112,12 @@ check_artifacts() {
   if [ -z "${GITHUB_TOKEN:-}" ]; then
     log_warn "Skipping artifacts for $repo (GITHUB_TOKEN or 'gh auth login' required to download Actions artifacts)"
     return 0
+  fi
+
+  # GitHub Actions artifact names (e.g. debug-apk, release-apk, app-debug) rarely end in .apk
+  local effective_regex="$asset_regex"
+  if [ -z "$effective_regex" ] || [ "$effective_regex" = '.*\.apk$' ]; then
+    effective_regex='(apk|debug|release)'
   fi
 
   local query="/repos/${repo}/actions/runs?status=completed&conclusion=success&per_page=5"
@@ -129,7 +138,7 @@ check_artifacts() {
     while IFS=$'\t' read -r art_id art_name art_size dl_url; do
       [ -n "$art_id" ] || continue
 
-      if ! printf '%s' "$art_name" | grep -Eiq "$asset_regex"; then
+      if ! printf '%s' "$art_name" | grep -Eiq "$effective_regex"; then
         continue
       fi
 
@@ -187,7 +196,6 @@ check_releases() {
   while IFS=$'\t' read -r asset_id asset_name asset_size api_asset_url; do
     [ -n "$asset_id" ] || continue
 
-    # Always enforce APK matching for releases unless custom regex explicitly targets something else
     if ! printf '%s' "$asset_name" | grep -Eiq "$asset_regex"; then
       continue
     fi
@@ -203,7 +211,7 @@ check_releases() {
 
   done < <(printf '%s' "$rel_json" | jq -r '
     .assets[]?
-    | select(.name | test("\\.apk$"; "i"))
+    | select(.name | test("\\.(apk|zip)$"; "i"))
     | [.id, .name, .size, .url]
     | @tsv
   ')
@@ -221,7 +229,7 @@ poll_all_repos() {
     src_type="$(trim "${src_type:-release}")"
     branch_or_tag="$(trim "${branch_or_tag:-*}")"
     asset_regex="$(trim "${asset_regex:-.*\.apk$}")"
-    install_mode="$(trim "${install_mode:-auto}")"
+    install_mode="$(trim "${install_mode:-termux}")"
 
     [ -n "$repo" ] || continue
 

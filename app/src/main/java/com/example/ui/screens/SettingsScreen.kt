@@ -64,6 +64,7 @@ fun SettingsScreen(
   onSetUseAppCentral: (Boolean) -> Unit,
   onSetPollInterval: (Int) -> Unit,
   onSetAutoExtract: (Boolean) -> Unit,
+  onSetAutoDownloadBuilds: (Boolean) -> Unit,
   onSetNotificationsEnabled: (Boolean) -> Unit,
   onRequestNotificationPermission: () -> Unit,
   onSendTestNotification: () -> Unit,
@@ -215,6 +216,26 @@ fun SettingsScreen(
               checked = config.autoExtract,
               onCheckedChange = onSetAutoExtract,
               modifier = Modifier.testTag("toggle_auto_extract"),
+            )
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Auto-Download Successful Builds", style = MaterialTheme.typography.titleSmall)
+              Text(
+                text = "Notify on build success, download automatically, and show the Review prompt",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = config.autoDownloadBuilds,
+              onCheckedChange = onSetAutoDownloadBuilds,
+              modifier = Modifier.testTag("toggle_auto_download_builds"),
             )
           }
 

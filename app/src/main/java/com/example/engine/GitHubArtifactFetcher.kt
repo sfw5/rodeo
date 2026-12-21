@@ -18,6 +18,7 @@ data class GitHubArtifact(
   val downloadUrl: String,
   val createdAt: String,
   val expired: Boolean,
+  val repoSlug: String = "",
   val sourceType: String = "artifact", // "artifact" or "release"
   val version: String = "unversioned",
   val branch: String = "",
@@ -28,11 +29,51 @@ data class GitHubArtifact(
   val workflowConclusion: String = "success",
 ) {
   val dedupKey: String
-    get() = "${sourceType}:${id}:${version}"
+    get() = "${repoSlug}:${sourceType}:${id}:${version}"
+}
+
+data class GitHubWorkflowRun(
+  val id: Long,
+  val repoSlug: String,
+  val workflowName: String,
+  val displayTitle: String,
+  val runNumber: Int,
+  val headBranch: String,
+  val headSha: String,
+  val status: String, // "completed", "in_progress", "queued"
+  val conclusion: String, // "success", "failure", "cancelled", "timed_out", ""
+  val updatedAt: String,
+  val htmlUrl: String,
+) {
+  val versionLabel: String
+    get() =
+      buildString {
+        if (runNumber > 0) append("run #$runNumber") else append("run $id")
+        if (headBranch.isNotBlank() || headSha.isNotBlank()) {
+          append(" (")
+          append(listOf(headBranch, headSha).filter { it.isNotBlank() }.joinToString("@"))
+          append(")")
+        }
+      }
+
+  val isSucceeded: Boolean
+    get() = status == "completed" && conclusion.equals("success", ignoreCase = true)
+
+  val isFailed: Boolean
+    get() =
+      status == "completed" &&
+        (conclusion.equals("failure", ignoreCase = true) ||
+          conclusion.equals("cancelled", ignoreCase = true) ||
+          conclusion.equals("timed_out", ignoreCase = true) ||
+          conclusion.equals("action_required", ignoreCase = true))
+
+  val isRunning: Boolean
+    get() = status != "completed"
 }
 
 data class GitHubFetchResult(
   val items: List<GitHubArtifact>,
+  val runs: List<GitHubWorkflowRun> = emptyList(),
   val errorMessage: String? = null,
 )
 
@@ -53,12 +94,25 @@ class GitHubArtifactFetcher(private val context: Context) {
       if (cleanRepo == null) {
         return@withContext GitHubFetchResult(
           items = emptyList(),
+          runs = emptyList(),
           errorMessage = "Enter a valid GitHub URL (e.g., https://github.com/owner/repo)",
         )
       }
 
       val combined = mutableListOf<GitHubArtifact>()
+      val runs = mutableListOf<GitHubWorkflowRun>()
       val errors = mutableListOf<String>()
+
+      val runsRes = fetchRawEndpoint(
+        url = "https://api.github.com/repos/$cleanRepo/actions/runs?per_page=12",
+        token = token,
+        accept = "application/vnd.github+json",
+      )
+      if (runsRes.first != null) {
+        runs.addAll(parseWorkflowRunsJson(runsRes.first!!, cleanRepo))
+      } else if (runsRes.second != null) {
+        errors.add("$cleanRepo runs: ${runsRes.second}")
+      }
 
       val artifactsRes = fetchEndpoint(
         url = "https://api.github.com/repos/$cleanRepo/actions/artifacts?per_page=15",
@@ -68,26 +122,27 @@ class GitHubArtifactFetcher(private val context: Context) {
         parseArtifactsJson(bodyStr, cleanRepo)
       }
       combined.addAll(artifactsRes.items)
-      artifactsRes.errorMessage?.let { errors.add("Artifacts: $it") }
+      artifactsRes.errorMessage?.let { errors.add("$cleanRepo artifacts: $it") }
 
       val releasesRes = fetchEndpoint(
         url = "https://api.github.com/repos/$cleanRepo/releases?per_page=10",
         token = token,
         accept = "application/vnd.github+json",
       ) { bodyStr ->
-        parseReleasesJson(bodyStr)
+        parseReleasesJson(bodyStr, cleanRepo)
       }
       combined.addAll(releasesRes.items)
-      releasesRes.errorMessage?.let { errors.add("Releases: $it") }
+      releasesRes.errorMessage?.let { errors.add("$cleanRepo releases: $it") }
 
       val errorSummary =
-        if (combined.isEmpty() && errors.isNotEmpty()) errors.joinToString(" • ")
+        if (combined.isEmpty() && runs.isEmpty() && errors.isNotEmpty()) errors.first()
         else if (errors.isNotEmpty() && token.isBlank()) null
-        else if (errors.isNotEmpty()) errors.first()
+        else if (errors.isNotEmpty() && runs.isEmpty()) errors.first()
         else null
 
       GitHubFetchResult(
         items = combined.sortedByDescending { it.createdAt },
+        runs = runs.sortedByDescending { it.updatedAt },
         errorMessage = errorSummary,
       )
     }
@@ -97,12 +152,11 @@ class GitHubArtifactFetcher(private val context: Context) {
     token: String = "",
   ): List<GitHubArtifact> = fetchLatestBuilds(repoUrl, token).items
 
-  private fun fetchEndpoint(
+  private fun fetchRawEndpoint(
     url: String,
     token: String,
     accept: String,
-    parser: (String) -> List<GitHubArtifact>,
-  ): GitHubFetchResult {
+  ): Pair<String?, String?> {
     val request =
       Request.Builder()
         .url(url)
@@ -116,15 +170,25 @@ class GitHubArtifactFetcher(private val context: Context) {
     return try {
       client.newCall(request).execute().use { response ->
         if (!response.isSuccessful) {
-          val msg = formatHttpError(response.code, token.isNotBlank())
-          return GitHubFetchResult(emptyList(), msg)
+          return null to formatHttpError(response.code, token.isNotBlank())
         }
-        val bodyStr = response.body?.string() ?: return GitHubFetchResult(emptyList(), "Empty response")
-        GitHubFetchResult(items = parser(bodyStr))
+        val bodyStr = response.body?.string() ?: return null to "Empty response"
+        bodyStr to null
       }
     } catch (e: Exception) {
-      GitHubFetchResult(emptyList(), e.message ?: "Network error")
+      null to (e.message ?: "Network error")
     }
+  }
+
+  private fun fetchEndpoint(
+    url: String,
+    token: String,
+    accept: String,
+    parser: (String) -> List<GitHubArtifact>,
+  ): GitHubFetchResult {
+    val (bodyStr, err) = fetchRawEndpoint(url, token, accept)
+    if (bodyStr == null) return GitHubFetchResult(emptyList(), emptyList(), err)
+    return GitHubFetchResult(items = runCatching { parser(bodyStr) }.getOrDefault(emptyList()))
   }
 
   suspend fun downloadArtifactWithProgress(
@@ -288,6 +352,7 @@ class GitHubArtifactFetcher(private val context: Context) {
                 downloadUrl = downloadUrl,
                 createdAt = createdAt,
                 expired = expired,
+                repoSlug = repoSlug,
                 sourceType = "artifact",
                 version = versionLabel,
                 branch = headBranch,
@@ -303,7 +368,7 @@ class GitHubArtifactFetcher(private val context: Context) {
       }
     }
 
-    fun parseReleasesJson(bodyStr: String): List<GitHubArtifact> {
+    fun parseReleasesJson(bodyStr: String, repoSlug: String = ""): List<GitHubArtifact> {
       val releasesArr = JSONArray(bodyStr)
       return buildList {
         for (i in 0 until releasesArr.length()) {
@@ -330,6 +395,7 @@ class GitHubArtifactFetcher(private val context: Context) {
                   downloadUrl = dlUrl,
                   createdAt = createdAt,
                   expired = false,
+                  repoSlug = repoSlug,
                   sourceType = "release",
                   version = tagName,
                   htmlUrl = htmlUrl,
@@ -339,6 +405,45 @@ class GitHubArtifactFetcher(private val context: Context) {
               )
             }
           }
+        }
+      }
+    }
+
+    fun parseWorkflowRunsJson(bodyStr: String, repoSlug: String): List<GitHubWorkflowRun> {
+      val root = JSONObject(bodyStr)
+      val runsArr = root.optJSONArray("workflow_runs") ?: return emptyList()
+      return buildList {
+        for (i in 0 until runsArr.length()) {
+          val obj = runsArr.optJSONObject(i) ?: continue
+          val id = obj.optLong("id")
+          if (id <= 0L) continue
+          val workflowName = obj.optString("name", "Workflow").ifBlank { "Workflow" }
+          val displayTitle = obj.optString("display_title", workflowName).ifBlank { workflowName }
+          val runNumber = obj.optInt("run_number", 0)
+          val headBranch = obj.optString("head_branch", "")
+          val headSha = obj.optString("head_sha", "").take(7)
+          val status = obj.optString("status", "completed")
+          val conclusion =
+            if (obj.isNull("conclusion")) "" else obj.optString("conclusion", "")
+          val updatedAt = obj.optString("updated_at", obj.optString("created_at", ""))
+          val htmlUrl =
+            obj.optString("html_url", "https://github.com/$repoSlug/actions/runs/$id")
+
+          add(
+            GitHubWorkflowRun(
+              id = id,
+              repoSlug = repoSlug,
+              workflowName = workflowName,
+              displayTitle = displayTitle,
+              runNumber = runNumber,
+              headBranch = headBranch,
+              headSha = headSha,
+              status = status,
+              conclusion = conclusion,
+              updatedAt = updatedAt,
+              htmlUrl = htmlUrl,
+            )
+          )
         }
       }
     }

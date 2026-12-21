@@ -146,12 +146,27 @@ class ArchiveWatcherService : Service() {
             updateNotification(progress)
           }
 
+        val cfg = repository.config.value
+        val ghSummary =
+          if (cfg.trackedRepos.isNotEmpty() || cfg.repoUrl.isNotBlank()) {
+            repository.syncGitHubBuilds { status ->
+              WatcherServiceController.update { it.copy(statusText = status) }
+              updateNotification(status)
+            }
+          } else {
+            null
+          }
+
         val summaryLine =
           when {
+            ghSummary != null && ghSummary.autoDownloadedCount > 0 ->
+              "Build succeeded · auto-downloaded ${ghSummary.autoDownloadedCount}"
+            ghSummary != null && ghSummary.newlyDetected > 0 ->
+              "${ghSummary.newlyDetected} new build(s) ready"
             summary.extractedCount > 0 ->
               "Staged ${summary.extractedCount} archive${if (summary.extractedCount > 1) "s" else ""}"
             summary.errorCount > 0 -> "${summary.errorCount} extraction error(s)"
-            summary.discoveredCount == 0 -> "No new .zip files"
+            summary.discoveredCount == 0 -> "No new builds or .zip files"
             else -> "All ${summary.discoveredCount} archive(s) up to date"
           }
 

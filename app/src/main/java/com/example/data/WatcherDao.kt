@@ -60,6 +60,12 @@ interface WatcherDao {
   @Query("SELECT * FROM pending_approvals WHERE dedupKey = :dedupKey LIMIT 1")
   suspend fun findApprovalByDedupKey(dedupKey: String): PendingApproval?
 
+  @Query("SELECT * FROM pending_approvals WHERE id = :id LIMIT 1")
+  suspend fun findApprovalById(id: Long): PendingApproval?
+
+  @Query("SELECT * FROM archive_records WHERE id = :id LIMIT 1")
+  suspend fun findArchiveById(id: Long): ArchiveRecord?
+
   @Insert(onConflict = OnConflictStrategy.REPLACE)
   suspend fun insertApproval(item: PendingApproval): Long
 

@@ -17,15 +17,26 @@ import com.example.ui.theme.ArchiveWatcherTheme
 class MainActivity : ComponentActivity() {
   private val viewModel: WatcherViewModel by viewModels()
   private var deepLinkArchiveId by mutableStateOf<Long?>(null)
+  private var deepLinkOpenWatcher by mutableStateOf(false)
+  private var deepLinkApprovalId by mutableStateOf<Long?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    deepLinkArchiveId = extractArchiveId(intent)
+    consumeIntent(intent)
 
     setContent {
       ArchiveWatcherTheme {
-        MainScreen(viewModel = viewModel, initialArchiveId = deepLinkArchiveId)
+        MainScreen(
+          viewModel = viewModel,
+          initialArchiveId = deepLinkArchiveId,
+          openWatcherTab = deepLinkOpenWatcher,
+          promptApprovalId = deepLinkApprovalId,
+          onDeepLinkConsumed = {
+            deepLinkOpenWatcher = false
+            deepLinkApprovalId = null
+          },
+        )
       }
     }
   }
@@ -33,11 +44,23 @@ class MainActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
-    deepLinkArchiveId = extractArchiveId(intent)
+    consumeIntent(intent)
   }
 
-  private fun extractArchiveId(intent: Intent?): Long? {
-    val id = intent?.getLongExtra(NotificationHelper.EXTRA_ARCHIVE_ID, -1L) ?: -1L
-    return id.takeIf { it > 0L }
+  private fun consumeIntent(intent: Intent?) {
+    if (intent == null) return
+    val openWatcher = intent.getBooleanExtra(NotificationHelper.EXTRA_OPEN_WATCHER, false)
+    val approvalId =
+      intent.getLongExtra(NotificationHelper.EXTRA_PROMPT_APPROVAL_ID, -1L).takeIf { it > 0L }
+    val archiveId =
+      intent.getLongExtra(NotificationHelper.EXTRA_ARCHIVE_ID, -1L).takeIf { it > 0L }
+
+    if (openWatcher || approvalId != null) {
+      deepLinkOpenWatcher = true
+      deepLinkApprovalId = approvalId
+      deepLinkArchiveId = null
+    } else if (archiveId != null) {
+      deepLinkArchiveId = archiveId
+    }
   }
 }

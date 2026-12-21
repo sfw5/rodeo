@@ -3,11 +3,15 @@ package com.example.data
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.engine.BuildPipelineBus
+import com.example.engine.BuildReadyPromptState
 import com.example.engine.DiscoveredZip
 import com.example.engine.FolderScanner
 import com.example.engine.FormatUtils
+import com.example.engine.GitHubArtifactFetcher
 import com.example.engine.NotificationHelper
 import com.example.engine.ZipExtractionEngine
+import com.example.ui.DownloadProgressState
 import java.io.File
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -19,6 +23,13 @@ data class ScanSummary(
   val errorCount: Int,
 )
 
+data class GitHubSyncSummary(
+  val totalFound: Int,
+  val newlyDetected: Int,
+  val autoDownloadedCount: Int,
+  val errorMessage: String? = null,
+)
+
 class ArchiveRepository(private val context: Context) {
   private val db = AppDatabase.getInstance(context)
   private val dao = db.watcherDao()
@@ -26,6 +37,7 @@ class ArchiveRepository(private val context: Context) {
   val extractionEngine = ZipExtractionEngine(context)
   val scanner = FolderScanner(context, extractionEngine)
   val notifications = NotificationHelper(context)
+  val artifactFetcher = GitHubArtifactFetcher(context)
 
   val archives: Flow<List<ArchiveRecord>> = dao.observeArchives()
   val logs: Flow<List<WatcherLog>> = dao.observeLogs()
@@ -34,6 +46,8 @@ class ArchiveRepository(private val context: Context) {
   val config: StateFlow<WatcherConfig> = preferences.config
 
   fun observeArchiveById(id: Long): Flow<ArchiveRecord?> = dao.observeArchiveById(id)
+
+  suspend fun findApprovalById(id: Long): PendingApproval? = dao.findApprovalById(id)
 
   suspend fun log(level: String, tag: String, message: String) {
     dao.insertLog(WatcherLog(level = level, tag = tag, message = message))
@@ -104,11 +118,349 @@ class ArchiveRepository(private val context: Context) {
         continue
       }
 
-      val ok = processSingleZip(zip, safOutUri, cfg, onProgress)
-      if (ok) extracted++ else errors++
+      val staged = processSingleZip(zip, safOutUri, cfg, onProgress)
+      if (staged != null) extracted++ else errors++
     }
 
     return ScanSummary(discovered.size, extracted, skipped, errors)
+  }
+
+  suspend fun syncGitHubBuilds(onStatus: (String) -> Unit = {}): GitHubSyncSummary {
+    val cfg = preferences.config.value
+    val repos =
+      (cfg.trackedRepos + listOf(cfg.repoUrl))
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+        .distinctBy { GitHubArtifactFetcher.extractRepoSlug(it)?.lowercase() ?: it.lowercase() }
+
+    if (repos.isEmpty()) {
+      return GitHubSyncSummary(0, 0, 0, "Add at least one GitHub repository first")
+    }
+
+    onStatus("Checking ${repos.size} GitHub repo(s)…")
+    val allArtifacts = mutableListOf<com.example.engine.GitHubArtifact>()
+    val allRuns = mutableListOf<com.example.engine.GitHubWorkflowRun>()
+    val errors = mutableListOf<String>()
+
+    for (repoUrl in repos) {
+      val result = artifactFetcher.fetchLatestBuilds(repoUrl, cfg.githubToken)
+      allArtifacts.addAll(result.items)
+      allRuns.addAll(result.runs)
+      result.errorMessage?.let { errors.add(it) }
+    }
+
+    val sortedArtifacts = allArtifacts.sortedByDescending { it.createdAt }
+    val sortedRuns = allRuns.sortedByDescending { it.updatedAt }
+    val errorSummary =
+      if (sortedArtifacts.isEmpty() && sortedRuns.isEmpty() && errors.isNotEmpty()) {
+        errors.joinToString(" • ")
+      } else if (errors.isNotEmpty() && sortedRuns.isEmpty()) {
+        errors.first()
+      } else {
+        null
+      }
+
+    BuildPipelineBus.updateGitHubSync(sortedArtifacts, sortedRuns, errorSummary)
+
+    if (sortedArtifacts.isEmpty() && sortedRuns.isEmpty()) {
+      errorSummary?.let { log("ERROR", "SYNC", it) }
+      return GitHubSyncSummary(0, 0, 0, errorSummary)
+    }
+
+    val newlyAdded = mutableListOf<PendingApproval>()
+
+    for (art in sortedArtifacts) {
+      val isBuildSuccess =
+        art.sourceType == "release" ||
+          art.workflowConclusion.equals("success", ignoreCase = true) ||
+          art.workflowConclusion.isBlank()
+      if (!isBuildSuccess) continue
+
+      val repoLabel = art.repoSlug.ifBlank { GitHubArtifactFetcher.extractRepoSlug(cfg.repoUrl) ?: cfg.repoUrl }
+      val candidate =
+        PendingApproval(
+          dedupKey = art.dedupKey,
+          title = repoLabel,
+          assetName = art.name,
+          version = art.version,
+          sourceType = art.sourceType,
+          downloadUrl = art.downloadUrl,
+          sizeBytes = art.sizeInBytes,
+          branch = art.branch,
+          commitSha = art.commitSha,
+          htmlUrl = art.htmlUrl,
+        )
+      val insertedId = enqueuePendingApprovalReturningId(candidate)
+      if (insertedId != null) {
+        val savedItem = candidate.copy(id = insertedId)
+        newlyAdded.add(savedItem)
+        log("SUCCESS", "BUILD", "Build successful [$repoLabel]: ${art.name} (${art.version})")
+        if (cfg.notificationsEnabled) {
+          notifications.showBuildSuccessfulNotification(
+            approvalId = insertedId,
+            archiveRecordId = null,
+            repoTitle = repoLabel,
+            assetName = art.name,
+            version = art.version,
+            sizeBytes = art.sizeInBytes,
+            statusSummary =
+              if (cfg.autoDownloadBuilds) "Auto-downloading into downloaded_zips…"
+              else "Waiting on approval in Watcher",
+          )
+        }
+      }
+    }
+
+    var autoDownloaded = 0
+    if (cfg.autoDownloadBuilds && newlyAdded.isNotEmpty()) {
+      val newest = newlyAdded.first()
+      onStatus("Auto-downloading ${newest.assetName}…")
+      val ok =
+        downloadAndStageBuild(
+          dlId = "auto_${newest.id}",
+          repoTitle = newest.title,
+          name = newest.assetName,
+          version = newest.version,
+          sourceType = newest.sourceType,
+          downloadUrl = newest.downloadUrl,
+          htmlUrl = newest.htmlUrl,
+          itemId = newest.id.toString(),
+          expectedSizeBytes = newest.sizeBytes,
+          extractAfterDownload = cfg.autoExtract,
+          approvalItem = newest,
+          autoTriggered = true,
+        )
+      if (ok) autoDownloaded++
+    }
+
+    if (newlyAdded.isNotEmpty()) {
+      log(
+        "INFO",
+        "SYNC",
+        "Detected ${newlyAdded.size} successful build(s) across ${repos.size} repo(s), auto-downloaded $autoDownloaded",
+      )
+    }
+
+    return GitHubSyncSummary(
+      totalFound = sortedArtifacts.size + sortedRuns.size,
+      newlyDetected = newlyAdded.size,
+      autoDownloadedCount = autoDownloaded,
+      errorMessage = errorSummary,
+    )
+  }
+
+  suspend fun downloadAndStageBuild(
+    dlId: String,
+    repoTitle: String,
+    name: String,
+    version: String,
+    sourceType: String,
+    downloadUrl: String,
+    htmlUrl: String,
+    itemId: String,
+    expectedSizeBytes: Long,
+    extractAfterDownload: Boolean,
+    approvalItem: PendingApproval?,
+    autoTriggered: Boolean,
+  ): Boolean {
+    val cfg = preferences.config.value
+    val initial =
+      DownloadProgressState(
+        id = dlId,
+        artifactName = name,
+        version = version,
+        sourceType = sourceType,
+        progress = 0f,
+        downloadedBytes = 0L,
+        totalBytes = expectedSizeBytes.coerceAtLeast(1L),
+        isComplete = false,
+        statusLabel =
+          if (autoTriggered) "Auto-downloading build…"
+          else if (extractAfterDownload) "Downloading to stage…"
+          else "Downloading zip…",
+      )
+    BuildPipelineBus.reportDownload(initial)
+
+    val dlResult =
+      artifactFetcher.downloadArtifactWithProgress(
+        downloadUrl = downloadUrl,
+        assetName = name,
+        sourceType = sourceType,
+        itemId = itemId,
+        fallbackSizeBytes = expectedSizeBytes,
+        token = cfg.githubToken,
+        extractionEngine = extractionEngine,
+      ) { progress, downloaded, total ->
+        BuildPipelineBus.reportDownload(
+          initial.copy(
+            progress = progress,
+            downloadedBytes = downloaded,
+            totalBytes = total,
+            isComplete = false,
+            statusLabel = if (progress >= 1f) "Saved to downloaded_zips" else "Downloading…",
+            updatedAt = System.currentTimeMillis(),
+          )
+        )
+      }
+
+    val file = dlResult.file
+    if (file == null) {
+      val err = dlResult.errorMessage ?: "Download failed"
+      BuildPipelineBus.reportDownload(
+        initial.copy(
+          isComplete = false,
+          isFailed = true,
+          statusLabel = "Failed",
+          errorMessage = err,
+          updatedAt = System.currentTimeMillis(),
+        )
+      )
+      if (approvalItem != null) {
+        updateApprovalStatus(approvalItem, ApprovalStatus.FAILED, err)
+      }
+      log("ERROR", "DOWNLOAD", "$name ($version): $err")
+      return false
+    }
+
+    val savedPath = file.absolutePath
+    val isZip = file.name.lowercase().endsWith(".zip")
+    if (extractAfterDownload && isZip) {
+      BuildPipelineBus.reportDownload(
+        initial.copy(
+          progress = 1f,
+          downloadedBytes = file.length(),
+          totalBytes = maxOf(file.length(), 1L),
+          isComplete = false,
+          statusLabel = "Extracting to extracted_apks…",
+          updatedAt = System.currentTimeMillis(),
+        )
+      )
+
+      val safOutUri =
+        if (!cfg.useAppCentralFolder) cfg.outputFolderUri?.let { Uri.parse(it) } else null
+      val stagedRecord =
+        processSingleZip(
+          zip =
+            DiscoveredZip(
+              uri = Uri.fromFile(file),
+              fileName = file.name,
+              sizeBytes = file.length(),
+              lastModified = file.lastModified(),
+              sourceLabel = "$repoTitle ($version)",
+            ),
+          safOutUri = safOutUri,
+          cfg = cfg,
+          onProgress = {},
+        )
+
+      if (stagedRecord != null) {
+        BuildPipelineBus.reportDownload(
+          initial.copy(
+            progress = 1f,
+            downloadedBytes = file.length(),
+            totalBytes = maxOf(file.length(), 1L),
+            isComplete = true,
+            statusLabel = "Ready · Extracted & Staged",
+            updatedAt = System.currentTimeMillis(),
+          )
+        )
+        if (approvalItem != null) {
+          updateApprovalStatus(approvalItem.copy(localUri = savedPath), ApprovalStatus.APPROVED)
+        }
+        val prompt =
+          BuildReadyPromptState(
+            approvalId = approvalItem?.id,
+            archiveRecordId = stagedRecord.id,
+            repoTitle = repoTitle,
+            assetName = name,
+            version = version,
+            savedFilePath = savedPath,
+            extractedDirPath = stagedRecord.extractedPath,
+            apkNamesSummary = stagedRecord.apkNamesCsv,
+            htmlUrl = htmlUrl,
+            sizeBytes = file.length(),
+            autoDownloaded = autoTriggered,
+          )
+        BuildPipelineBus.showBuildReadyPrompt(prompt)
+
+        if (cfg.notificationsEnabled) {
+          notifications.showBuildSuccessfulNotification(
+            approvalId = approvalItem?.id ?: stagedRecord.id,
+            archiveRecordId = stagedRecord.id,
+            repoTitle = repoTitle,
+            assetName = name,
+            version = version,
+            sizeBytes = file.length(),
+            statusSummary = "Downloaded & staged (${stagedRecord.apkCount} APK) — tap to review",
+          )
+        }
+        return true
+      } else {
+        val err = "Downloaded, but extraction failed — check logs"
+        BuildPipelineBus.reportDownload(
+          initial.copy(
+            progress = 1f,
+            downloadedBytes = file.length(),
+            totalBytes = maxOf(file.length(), 1L),
+            isFailed = true,
+            statusLabel = "Extract Failed",
+            errorMessage = err,
+            updatedAt = System.currentTimeMillis(),
+          )
+        )
+        if (approvalItem != null) {
+          updateApprovalStatus(approvalItem.copy(localUri = savedPath), ApprovalStatus.FAILED, err)
+        }
+        return false
+      }
+    } else {
+      BuildPipelineBus.reportDownload(
+        initial.copy(
+          progress = 1f,
+          downloadedBytes = file.length(),
+          totalBytes = maxOf(file.length(), 1L),
+          isComplete = true,
+          statusLabel = "Saved in downloaded_zips",
+          updatedAt = System.currentTimeMillis(),
+        )
+      )
+      if (approvalItem != null) {
+        updateApprovalStatus(
+          approvalItem.copy(localUri = savedPath),
+          if (extractAfterDownload) ApprovalStatus.APPROVED else ApprovalStatus.DOWNLOAD_ONLY,
+        )
+      }
+      log("SUCCESS", "DOWNLOAD", "Saved ${file.name} ($version) to downloaded_zips")
+
+      val prompt =
+        BuildReadyPromptState(
+          approvalId = approvalItem?.id,
+          archiveRecordId = null,
+          repoTitle = repoTitle,
+          assetName = name,
+          version = version,
+          savedFilePath = savedPath,
+          extractedDirPath = "",
+          apkNamesSummary = if (file.name.lowercase().endsWith(".apk")) file.name else "",
+          htmlUrl = htmlUrl,
+          sizeBytes = file.length(),
+          autoDownloaded = autoTriggered,
+        )
+      BuildPipelineBus.showBuildReadyPrompt(prompt)
+
+      if (cfg.notificationsEnabled) {
+        notifications.showBuildSuccessfulNotification(
+          approvalId = approvalItem?.id ?: System.currentTimeMillis(),
+          archiveRecordId = null,
+          repoTitle = repoTitle,
+          assetName = name,
+          version = version,
+          sizeBytes = file.length(),
+          statusSummary = "Downloaded to downloaded_zips — tap to review",
+        )
+      }
+      return true
+    }
   }
 
   private suspend fun processSingleZip(
@@ -116,7 +468,7 @@ class ArchiveRepository(private val context: Context) {
     safOutUri: Uri?,
     cfg: WatcherConfig,
     onProgress: (String) -> Unit,
-  ): Boolean {
+  ): ArchiveRecord? {
     onProgress("Extracting ${zip.fileName}…")
     val now = System.currentTimeMillis()
     val recordId =
@@ -163,7 +515,7 @@ class ArchiveRepository(private val context: Context) {
           false
         }
 
-      dao.updateArchive(
+      val completed =
         ArchiveRecord(
           id = recordId,
           zipFileName = zip.fileName,
@@ -182,13 +534,13 @@ class ArchiveRepository(private val context: Context) {
           completedAt = System.currentTimeMillis(),
           notificationSent = notifSent,
         )
-      )
+      dao.updateArchive(completed)
       log(
         "SUCCESS",
         "STAGE",
         "Extracted ${zip.fileName} (${result.extractedFileCount} files, ${result.apkArtifacts.size} APK(s))",
       )
-      true
+      completed
     } catch (e: Exception) {
       val message = e.message ?: "Extraction failed"
       dao.updateArchive(
@@ -212,7 +564,7 @@ class ArchiveRepository(private val context: Context) {
         )
       )
       log("ERROR", "EXTRACT", "${zip.fileName}: $message")
-      false
+      null
     }
   }
 
@@ -233,14 +585,14 @@ class ArchiveRepository(private val context: Context) {
       safOutUri = safOutUri,
       cfg = cfg,
       onProgress = {},
-    )
+    ) != null
   }
 
   suspend fun importZipFromUri(uri: Uri): Boolean {
     return try {
       val displayName = queryDisplayName(uri) ?: "imported_${System.currentTimeMillis()}.zip"
       val copied = extractionEngine.copyImportedZipToInbox(uri, displayName)
-      log("INFO", "IMPORT", "Added ${copied.name} to Watch Inbox")
+      log("INFO", "IMPORT", "Added ${copied.name} to downloaded_zips")
       val cfg = preferences.config.value
       val safOutUri =
         if (!cfg.useAppCentralFolder) cfg.outputFolderUri?.let { Uri.parse(it) } else null
@@ -256,7 +608,7 @@ class ArchiveRepository(private val context: Context) {
         safOutUri = safOutUri,
         cfg = cfg,
         onProgress = {},
-      )
+      ) != null
     } catch (e: Exception) {
       log("ERROR", "IMPORT", e.message ?: "Failed to import archive")
       false
@@ -296,11 +648,13 @@ class ArchiveRepository(private val context: Context) {
     log("INFO", "SCRIPT", "Deleted script configuration")
   }
 
-  suspend fun enqueuePendingApprovalIfNew(item: PendingApproval): Boolean {
+  suspend fun enqueuePendingApprovalIfNew(item: PendingApproval): Boolean =
+    enqueuePendingApprovalReturningId(item) != null
+
+  suspend fun enqueuePendingApprovalReturningId(item: PendingApproval): Long? {
     val existing = dao.findApprovalByDedupKey(item.dedupKey)
-    if (existing != null) return false
-    dao.insertApproval(item)
-    return true
+    if (existing != null) return null
+    return dao.insertApproval(item)
   }
 
   suspend fun updateApprovalStatus(

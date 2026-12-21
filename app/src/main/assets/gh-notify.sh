@@ -56,22 +56,47 @@ log_info "Notifying [$ENV_TYPE]: $TITLE -> $SUMMARY"
 case "$ENV_TYPE" in
   termux)
     BASH_BIN="$(command -v bash)"
+    PREFIX_BIN="${PREFIX:-/data/data/com.termux/files/usr}/bin"
     NOTIF_ID="gh_apk_${JOB_ID}"
 
-    # Native Android notification with 3 direct actions
+    if ! command -v termux-notification >/dev/null 2>&1; then
+      log_error "termux-notification not found. Run: pkg install termux-api (and install the Termux:API app)"
+      exit 1
+    fi
+
+    # 1. Fire immediate Build Successful notification
     termux-notification \
       --id "$NOTIF_ID" \
-      --title "$TITLE" \
-      --content "$SUMMARY" \
+      --title "Build Successful: $REPO" \
+      --content "${ASSET_NAME} (${VERSION}) • ${HUMAN_SZ} • Downloading..." \
+      --priority high \
+      --sound \
+      --vibrate 200,100,200 || true
+
+    # 2. Auto-download by default (set GH_AUTO_DOWNLOAD=0 to skip)
+    if [ "${GH_AUTO_DOWNLOAD:-1}" -eq 1 ] && [ -x "$SCRIPT_DIR/gh-install.sh" ]; then
+      "$BASH_BIN" "$SCRIPT_DIR/gh-install.sh" --job "$JOB_FILE" --download-only || true
+    fi
+
+    # 3. Update notification with Install Prompt (tap body or button1) and explicit Termux PATH
+    INSTALL_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
+    DOWNLOAD_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE' --download-only; termux-notification-remove '$NOTIF_ID'"
+    DISMISS_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
+
+    termux-notification \
+      --id "$NOTIF_ID" \
+      --title "Build Successful • Ready to Install" \
+      --content "$REPO • ${ASSET_NAME} (${VERSION}) • ${HUMAN_SZ}" \
       --priority high \
       --sound \
       --vibrate 200,100,200 \
+      --action "$INSTALL_CMD" \
       --button1 "Install APK" \
-      --button1-action "$BASH_BIN '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'" \
+      --button1-action "$INSTALL_CMD" \
       --button2 "Download Only" \
-      --button2-action "$BASH_BIN '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE' --download-only; termux-notification-remove '$NOTIF_ID'" \
+      --button2-action "$DOWNLOAD_CMD" \
       --button3 "Dismiss" \
-      --button3-action "rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
+      --button3-action "$DISMISS_CMD"
     ;;
 
   macos-adb)

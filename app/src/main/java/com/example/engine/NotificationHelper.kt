@@ -159,6 +159,60 @@ class NotificationHelper(private val context: Context) {
     return true
   }
 
+  fun showBuildSuccessfulNotification(
+    approvalId: Long,
+    archiveRecordId: Long?,
+    repoTitle: String,
+    assetName: String,
+    version: String,
+    sizeBytes: Long,
+    statusSummary: String,
+  ): Boolean {
+    ensureChannels()
+    if (!hasNotificationPermission()) return false
+
+    val openIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_WATCHER, true)
+        putExtra(EXTRA_PROMPT_APPROVAL_ID, approvalId)
+        if (archiveRecordId != null && archiveRecordId > 0L) {
+          putExtra(EXTRA_ARCHIVE_ID, archiveRecordId)
+        }
+      }
+    val reqCode = (BUILD_NOTIF_BASE + (approvalId % 10_000)).toInt()
+    val pending =
+      PendingIntent.getActivity(
+        context,
+        reqCode,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val sizeLabel = FormatUtils.formatBytes(sizeBytes)
+    val body =
+      buildString {
+        append("$repoTitle · $assetName ($sizeLabel)")
+        append("\nVersion: $version")
+        append("\n$statusSummary")
+      }
+
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_ALERTS)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("Build Successful · $version")
+        .setContentText("$assetName · $statusSummary")
+        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setContentIntent(pending)
+        .addAction(0, "Review Build", pending)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(reqCode, notification)
+    return true
+  }
+
   fun showTestNotification(): Boolean {
     ensureChannels()
     if (!hasNotificationPermission()) return false
@@ -178,8 +232,8 @@ class NotificationHelper(private val context: Context) {
     val notification =
       NotificationCompat.Builder(context, CHANNEL_ALERTS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Archive Watcher Alert Test")
-        .setContentText("Notifications are configured and ready for staged ZIP archives.")
+        .setContentTitle("Build Successful · Test Alert")
+        .setContentText("Notifications are active for successful builds and staged ZIP archives.")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setContentIntent(pending)
@@ -194,7 +248,10 @@ class NotificationHelper(private val context: Context) {
     const val CHANNEL_ALERTS = "archive_alerts"
     const val SERVICE_NOTIFICATION_ID = 1001
     private const val ALERT_ID_BASE = 2000
+    private const val BUILD_NOTIF_BASE = 4000
     private const val TEST_NOTIFICATION_ID = 9001
     const val EXTRA_ARCHIVE_ID = "extra_archive_id"
+    const val EXTRA_OPEN_WATCHER = "extra_open_watcher"
+    const val EXTRA_PROMPT_APPROVAL_ID = "extra_prompt_approval_id"
   }
 }

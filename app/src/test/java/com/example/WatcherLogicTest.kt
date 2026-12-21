@@ -175,4 +175,72 @@ class WatcherLogicTest {
       db.close()
     }
   }
+
+  @Test
+  fun `parseWorkflowRunsJson classifies completed, failed, and in-progress builds`() {
+    val json =
+      """
+      {
+        "workflow_runs": [
+          {
+            "id": 2001,
+            "name": "Build APK",
+            "display_title": "Add Watcher tab",
+            "run_number": 12,
+            "head_branch": "main",
+            "head_sha": "112233445566",
+            "status": "completed",
+            "conclusion": "success",
+            "updated_at": "2026-12-21T07:40:00Z",
+            "html_url": "https://github.com/sfw5/app-one/actions/runs/2001"
+          },
+          {
+            "id": 2002,
+            "name": "Build APK",
+            "display_title": "Broken keystore",
+            "run_number": 11,
+            "head_branch": "main",
+            "head_sha": "998877665544",
+            "status": "completed",
+            "conclusion": "failure",
+            "updated_at": "2026-12-21T07:30:00Z",
+            "html_url": "https://github.com/sfw5/app-one/actions/runs/2002"
+          },
+          {
+            "id": 2003,
+            "name": "Build APK",
+            "display_title": "Running now",
+            "run_number": 13,
+            "head_branch": "dev",
+            "head_sha": "aabbccddeeff",
+            "status": "in_progress",
+            "conclusion": null,
+            "updated_at": "2026-12-21T07:45:00Z",
+            "html_url": "https://github.com/sfw5/app-one/actions/runs/2003"
+          }
+        ]
+      }
+      """.trimIndent()
+
+    val runs = GitHubArtifactFetcher.parseWorkflowRunsJson(json, "sfw5/app-one")
+    assertEquals(3, runs.size)
+    assertTrue(runs[0].isSucceeded)
+    assertEquals("run #12 (main@1122334)", runs[0].versionLabel)
+    assertTrue(runs[1].isFailed)
+    assertTrue(runs[2].isRunning)
+    assertFalse(runs[2].isFailed)
+  }
+
+  @Test
+  fun `BuildReadyPromptState formats termux handoff command`() {
+    val prompt =
+      com.example.engine.BuildReadyPromptState(
+        repoTitle = "sfw5/gh-android-watcher",
+        assetName = "debug-apk.zip",
+        version = "run #42 (main@abcdef1)",
+        savedFilePath = "/storage/downloaded_zips/debug-apk.zip",
+        extractedDirPath = "/storage/extracted_apks/debug-apk",
+      )
+    assertEquals("termux-open \"/storage/extracted_apks/debug-apk/*.apk\"", prompt.buildTermuxCommand())
+  }
 }

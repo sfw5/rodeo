@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,14 +20,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.HourglassTop
 import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Sync
@@ -34,16 +40,23 @@ import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,6 +73,9 @@ import com.example.data.PendingApproval
 import com.example.data.WatcherConfig
 import com.example.data.WatcherLog
 import com.example.engine.FormatUtils
+import com.example.engine.GitHubArtifactFetcher
+import com.example.engine.GitHubWorkflowRun
+import com.example.ui.BuildRunFilter
 import com.example.ui.DownloadProgressState
 import com.example.ui.components.ComplianceNoticeStrip
 import com.example.ui.components.MetricCard
@@ -72,14 +88,23 @@ fun WatcherScreen(
   config: WatcherConfig,
   approvals: List<PendingApproval>,
   downloadHistory: List<DownloadProgressState>,
+  allWorkflowRuns: List<GitHubWorkflowRun>,
+  filteredWorkflowRuns: List<GitHubWorkflowRun>,
+  selectedBuildFilter: BuildRunFilter,
+  lastBuildsUpdatedAt: Long?,
   archives: List<ArchiveRecord>,
   logs: List<WatcherLog>,
   isSyncingArtifacts: Boolean,
   lastSyncError: String?,
   onSyncNow: () -> Unit,
+  onSetBuildFilter: (BuildRunFilter) -> Unit,
+  onAddTrackedRepo: (String) -> Unit,
+  onRemoveTrackedRepo: (String) -> Unit,
+  onToggleAutoDownload: (Boolean) -> Unit,
   onApproveAndStage: (PendingApproval) -> Unit,
   onDownloadOnly: (PendingApproval) -> Unit,
   onDismissApproval: (PendingApproval) -> Unit,
+  onReviewApproval: (PendingApproval) -> Unit,
   onClearResolvedApprovals: () -> Unit,
   onClearDownloadHistory: () -> Unit,
   onOpenArchive: (Long) -> Unit,
@@ -89,6 +114,7 @@ fun WatcherScreen(
 ) {
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
+  var newRepoInput by remember { mutableStateOf("") }
 
   val pendingItems = remember(approvals) {
     approvals.filter { it.status == ApprovalStatus.PENDING.name }
@@ -96,8 +122,16 @@ fun WatcherScreen(
   val resolvedItems = remember(approvals) {
     approvals.filter { it.status != ApprovalStatus.PENDING.name }
   }
+  val succeededRunsCount = remember(allWorkflowRuns) { allWorkflowRuns.count { it.isSucceeded } }
+  val failedRunsCount = remember(allWorkflowRuns) { allWorkflowRuns.count { it.isFailed } }
   val activeDownloadsCount = remember(downloadHistory) {
     downloadHistory.count { !it.isComplete && !it.isFailed }
+  }
+
+  val openBrowser: (String) -> Unit = { url ->
+    runCatching {
+      context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }.onFailure { onMessage("No browser available to open link") }
   }
 
   Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -113,11 +147,23 @@ fun WatcherScreen(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "BUILD & APPROVAL WATCHER",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Box(
+                modifier =
+                  Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (isSyncingArtifacts) statusColors.active else statusColors.success)
+              )
+              Text(
+                text = "LIVE WATCHER · EVERY ${config.pollIntervalSeconds}S",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
               text = "Watcher",
@@ -136,11 +182,12 @@ fun WatcherScreen(
               Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
             }
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Check Builds", maxLines = 1)
+            Text("Refresh", maxLines = 1)
           }
         }
       }
 
+      // Live summary metrics
       item {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -154,22 +201,23 @@ fun WatcherScreen(
             modifier = Modifier.weight(1f),
           )
           MetricCard(
-            title = "ACTIVE DL",
-            value = activeDownloadsCount.toString(),
-            subtitle = if (downloadHistory.isEmpty()) "Idle" else "${downloadHistory.size} tracked",
-            accent = statusColors.active,
+            title = "PASSED",
+            value = succeededRunsCount.toString(),
+            subtitle = "Builds",
+            accent = statusColors.success,
             modifier = Modifier.weight(1f),
           )
           MetricCard(
-            title = "STAGED",
-            value = archives.count { it.status == "STAGED" }.toString(),
-            subtitle = "Ready",
-            accent = statusColors.success,
+            title = "FAILED",
+            value = failedRunsCount.toString(),
+            subtitle = if (failedRunsCount == 0) "Clean" else "Check logs",
+            accent = if (failedRunsCount == 0) statusColors.active else statusColors.error,
             modifier = Modifier.weight(1f),
           )
         }
       }
 
+      // Tracked Repos & Auto-Download Controls
       item {
         Surface(
           modifier = Modifier.fillMaxWidth(),
@@ -177,7 +225,7 @@ fun WatcherScreen(
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
@@ -185,16 +233,14 @@ fun WatcherScreen(
             ) {
               Column(modifier = Modifier.weight(1f)) {
                 Text(
-                  text = "TRACKED SOURCE",
+                  text = "TRACKED REPOS (${config.trackedRepos.size})",
                   style = MaterialTheme.typography.labelSmall,
                   color = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                  text = config.repoUrl.ifBlank { "No GitHub repo configured" },
+                  text = "Last live update: ${FormatUtils.formatRelativeTime(lastBuildsUpdatedAt)}",
                   style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurface,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
               }
               TextButton(
@@ -203,6 +249,81 @@ fun WatcherScreen(
               ) {
                 Text(if (config.githubToken.isBlank()) "Add Token" else "Token Set", maxLines = 1)
               }
+            }
+
+            if (config.trackedRepos.isNotEmpty()) {
+              Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                config.trackedRepos.forEach { repo ->
+                  val label = GitHubArtifactFetcher.extractRepoSlug(repo) ?: repo
+                  InputChip(
+                    selected = true,
+                    onClick = { onRemoveTrackedRepo(repo) },
+                    label = { Text(label, maxLines = 1) },
+                    trailingIcon = {
+                      Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Remove $label",
+                        modifier = Modifier.size(16.dp),
+                      )
+                    },
+                    modifier = Modifier.testTag("tracked_repo_chip_$label"),
+                  )
+                }
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              OutlinedTextField(
+                value = newRepoInput,
+                onValueChange = { newRepoInput = it },
+                placeholder = { Text("Add repo (owner/repo)") },
+                singleLine = true,
+                modifier = Modifier.weight(1f).testTag("watcher_add_repo_input"),
+              )
+              FilledTonalButton(
+                onClick = {
+                  if (newRepoInput.isNotBlank()) {
+                    onAddTrackedRepo(newRepoInput)
+                    newRepoInput = ""
+                  }
+                },
+                modifier = Modifier.height(52.dp).testTag("watcher_add_repo_button"),
+              ) {
+                Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Add")
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Auto-Download Successful Builds",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Notify Build Successful, download to downloaded_zips, and open Review prompt",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = config.autoDownloadBuilds,
+                onCheckedChange = onToggleAutoDownload,
+                modifier = Modifier.testTag("watcher_auto_download_switch"),
+              )
             }
 
             if (!lastSyncError.isNullOrBlank()) {
@@ -230,6 +351,78 @@ fun WatcherScreen(
               }
             }
           }
+        }
+      }
+
+      // Live All-Repos Completed / Failed Builds Feed
+      item {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          SectionHeader(
+            title = "All Repos Builds (${allWorkflowRuns.size})",
+            trailing = {
+              Text(
+                text = if (isSyncingArtifacts) "Updating…" else "Live",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isSyncingArtifacts) statusColors.active else statusColors.success,
+              )
+            },
+          )
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            BuildRunFilter.entries.forEach { filter ->
+              val count =
+                when (filter) {
+                  BuildRunFilter.ALL -> allWorkflowRuns.size
+                  BuildRunFilter.COMPLETED -> succeededRunsCount
+                  BuildRunFilter.FAILED -> failedRunsCount
+                  BuildRunFilter.RUNNING -> allWorkflowRuns.count { it.isRunning }
+                }
+              FilterChip(
+                selected = selectedBuildFilter == filter,
+                onClick = { onSetBuildFilter(filter) },
+                label = { Text("${filter.label} ($count)", maxLines = 1) },
+                modifier = Modifier.testTag("build_filter_${filter.name.lowercase()}"),
+              )
+            }
+          }
+        }
+      }
+
+      if (filteredWorkflowRuns.isEmpty()) {
+        item {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          ) {
+            Column(
+              modifier = Modifier.padding(16.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Text(
+                text =
+                  if (allWorkflowRuns.isEmpty()) "No workflow runs fetched yet"
+                  else "No builds match '${selectedBuildFilter.label}'",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text =
+                  if (allWorkflowRuns.isEmpty())
+                    "Add your GitHub repositories above (and a token in Settings for private repos) to stream live completed and failed builds."
+                  else "Switch filter above to view all recent builds across your tracked repos.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+      } else {
+        items(filteredWorkflowRuns.take(25), key = { "run_${it.repoSlug}_${it.id}" }) { run ->
+          WorkflowRunCard(run = run, onOpenUrl = openBrowser)
         }
       }
 
@@ -276,7 +469,7 @@ fun WatcherScreen(
                   color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                  text = "Approve a build notification below to track version, bytes, and extraction progress here.",
+                  text = "Successful builds auto-download here or start when you approve a notification below.",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -323,7 +516,7 @@ fun WatcherScreen(
                   color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                  text = "Tap Check Builds to pull GitHub Releases and Actions artifacts, or turn off Auto-Extract in Settings to hold local ZIPs here.",
+                  text = "New GitHub builds and paused local ZIPs appear here for approval.",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -338,11 +531,7 @@ fun WatcherScreen(
             onApprove = { onApproveAndStage(item) },
             onDownloadOnly = { onDownloadOnly(item) },
             onDismiss = { onDismissApproval(item) },
-            onOpenUrl = { url ->
-              runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-              }.onFailure { onMessage("No browser available to open link") }
-            },
+            onOpenUrl = openBrowser,
           )
         }
       }
@@ -371,7 +560,10 @@ fun WatcherScreen(
           )
         }
         items(resolvedItems.take(8), key = { "resolved_${it.id}" }) { item ->
-          ResolvedApprovalRow(item = item)
+          ResolvedApprovalRow(
+            item = item,
+            onReview = { onReviewApproval(item) },
+          )
         }
       }
 
@@ -419,7 +611,7 @@ fun WatcherScreen(
         item {
           SectionHeader(title = "Watcher Log Stream")
         }
-        items(logs.take(12), key = { "log_${it.id}" }) { log ->
+        items(logs.take(10), key = { "log_${it.id}" }) { log ->
           val tagColor =
             when (log.level) {
               "SUCCESS" -> statusColors.success
@@ -463,6 +655,86 @@ fun WatcherScreen(
             }
           }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun WorkflowRunCard(
+  run: GitHubWorkflowRun,
+  onOpenUrl: (String) -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  val (accent, badgeLabel, icon) =
+    when {
+      run.isSucceeded -> Triple(statusColors.success, "COMPLETED", Icons.Outlined.CheckCircle)
+      run.isFailed ->
+        Triple(
+          statusColors.error,
+          run.conclusion.ifBlank { "FAILED" }.uppercase(),
+          Icons.Outlined.Cancel,
+        )
+      else -> Triple(statusColors.active, run.status.replace("_", " ").uppercase(), Icons.Outlined.HourglassTop)
+    }
+
+  Surface(
+    onClick = { if (run.htmlUrl.startsWith("https://")) onOpenUrl(run.htmlUrl) },
+    modifier = Modifier.fillMaxWidth().testTag("workflow_run_card_${run.id}"),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, accent.copy(alpha = 0.35f)),
+  ) {
+    Row(
+      modifier = Modifier.padding(14.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Icon(
+        imageVector = icon,
+        contentDescription = badgeLabel,
+        tint = accent,
+        modifier = Modifier.size(22.dp),
+      )
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = run.repoSlug,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          VersionBadge(label = run.versionLabel, color = accent)
+        }
+        Text(
+          text = run.displayTitle,
+          style = MaterialTheme.typography.titleSmall,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = "${run.workflowName} · ${run.updatedAt.take(16).replace("T", " ")}",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = accent.copy(alpha = 0.15f),
+      ) {
+        Text(
+          text = badgeLabel,
+          style = MaterialTheme.typography.labelSmall,
+          color = accent,
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        )
       }
     }
   }
@@ -682,7 +954,10 @@ private fun PendingApprovalCard(
 }
 
 @Composable
-private fun ResolvedApprovalRow(item: PendingApproval) {
+private fun ResolvedApprovalRow(
+  item: PendingApproval,
+  onReview: () -> Unit,
+) {
   val statusColors = LocalStatusColors.current
   val statusColor =
     when (item.status) {
@@ -691,8 +966,12 @@ private fun ResolvedApprovalRow(item: PendingApproval) {
       ApprovalStatus.FAILED.name -> statusColors.error
       else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
+  val canReview =
+    item.status == ApprovalStatus.APPROVED.name || item.status == ApprovalStatus.DOWNLOAD_ONLY.name
 
   Surface(
+    onClick = { if (canReview) onReview() },
+    enabled = canReview,
     modifier = Modifier.fillMaxWidth().testTag("resolved_approval_${item.id}"),
     shape = MaterialTheme.shapes.small,
     color = MaterialTheme.colorScheme.surface,
@@ -714,6 +993,7 @@ private fun ResolvedApprovalRow(item: PendingApproval) {
         Text(
           text = buildString {
             append(item.version)
+            if (canReview) append(" · Tap for Termux / review prompt")
             item.errorMessage?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
           },
           style = MaterialTheme.typography.labelSmall,

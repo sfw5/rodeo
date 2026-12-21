@@ -46,6 +46,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import com.example.ui.components.BuildReadyPromptDialog
 import com.example.ui.components.DownloadProgressBarOverlay
 import com.example.ui.screens.ArchiveDetailScreen
 import com.example.ui.screens.ArchivesScreen
@@ -70,6 +73,9 @@ enum class AppTab(
 fun MainScreen(
   viewModel: WatcherViewModel,
   initialArchiveId: Long? = null,
+  openWatcherTab: Boolean = false,
+  promptApprovalId: Long? = null,
+  onDeepLinkConsumed: () -> Unit = {},
 ) {
   var currentTab by remember { mutableStateOf(AppTab.MONITOR) }
   var hasNotifPerm by remember { mutableStateOf(viewModel.hasNotificationPermission()) }
@@ -85,6 +91,10 @@ fun MainScreen(
   val approvals by viewModel.approvals.collectAsStateWithLifecycle()
   val pendingCount by viewModel.pendingApprovalCount.collectAsStateWithLifecycle()
   val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
+  val allWorkflowRuns by viewModel.workflowRuns.collectAsStateWithLifecycle()
+  val filteredWorkflowRuns by viewModel.filteredWorkflowRuns.collectAsStateWithLifecycle()
+  val buildFilter by viewModel.buildFilter.collectAsStateWithLifecycle()
+  val lastBuildsUpdatedAt by viewModel.lastBuildsUpdatedAt.collectAsStateWithLifecycle()
   val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
   val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
   val filter by viewModel.archiveFilter.collectAsStateWithLifecycle()
@@ -92,11 +102,33 @@ fun MainScreen(
   val selectedArchiveId by viewModel.selectedArchiveId.collectAsStateWithLifecycle()
   val isBusyImporting by viewModel.isBusyImporting.collectAsStateWithLifecycle()
   val activeDownload by viewModel.activeDownload.collectAsStateWithLifecycle()
+  val buildReadyPrompt by viewModel.buildReadyPrompt.collectAsStateWithLifecycle()
+
+  // Live-update all tracked repos' completed/failed builds while viewing Watcher
+  LaunchedEffect(currentTab, config.trackedRepos, config.pollIntervalSeconds) {
+    if (currentTab == AppTab.WATCHER && config.trackedRepos.isNotEmpty()) {
+      while (isActive) {
+        viewModel.refreshBuildsSilently()
+        delay(config.pollIntervalSeconds.coerceAtLeast(10) * 1000L)
+      }
+    }
+  }
 
   LaunchedEffect(initialArchiveId) {
     if (initialArchiveId != null && initialArchiveId > 0L) {
       viewModel.selectArchive(initialArchiveId)
       currentTab = AppTab.ARCHIVES
+    }
+  }
+
+  LaunchedEffect(openWatcherTab, promptApprovalId) {
+    if (openWatcherTab || promptApprovalId != null) {
+      viewModel.selectArchive(null)
+      currentTab = AppTab.WATCHER
+      if (promptApprovalId != null && promptApprovalId > 0L) {
+        viewModel.openPromptForApproval(promptApprovalId)
+      }
+      onDeepLinkConsumed()
     }
   }
 
@@ -243,14 +275,23 @@ fun MainScreen(
                       config = config,
                       approvals = approvals,
                       downloadHistory = downloadHistory,
+                      allWorkflowRuns = allWorkflowRuns,
+                      filteredWorkflowRuns = filteredWorkflowRuns,
+                      selectedBuildFilter = buildFilter,
+                      lastBuildsUpdatedAt = lastBuildsUpdatedAt,
                       archives = archives,
                       logs = logs,
                       isSyncingArtifacts = syncingArtifacts,
                       lastSyncError = lastSyncError,
                       onSyncNow = viewModel::syncGitHubArtifacts,
+                      onSetBuildFilter = viewModel::setBuildFilter,
+                      onAddTrackedRepo = viewModel::addTrackedRepo,
+                      onRemoveTrackedRepo = viewModel::removeTrackedRepo,
+                      onToggleAutoDownload = viewModel::setAutoDownloadBuilds,
                       onApproveAndStage = viewModel::approveAndStage,
                       onDownloadOnly = viewModel::downloadOnlyApproval,
                       onDismissApproval = viewModel::dismissApproval,
+                      onReviewApproval = { item -> viewModel.openPromptForApproval(item.id) },
                       onClearResolvedApprovals = viewModel::clearResolvedApprovals,
                       onClearDownloadHistory = viewModel::clearDownloadHistory,
                       onOpenArchive = { id ->
@@ -302,6 +343,7 @@ fun MainScreen(
                       onSetUseAppCentral = viewModel::setUseAppCentralFolder,
                       onSetPollInterval = viewModel::setPollInterval,
                       onSetAutoExtract = viewModel::setAutoExtract,
+                      onSetAutoDownloadBuilds = viewModel::setAutoDownloadBuilds,
                       onSetNotificationsEnabled = viewModel::setNotificationsEnabled,
                       onRequestNotificationPermission = requestNotifPermission,
                       onSendTestNotification = viewModel::sendTestNotification,
@@ -330,6 +372,19 @@ fun MainScreen(
               if (wasComplete) currentTab = AppTab.ARCHIVES
             },
             modifier = Modifier.align(Alignment.BottomCenter),
+          )
+        }
+
+        // Build Successful & Ready Handoff Prompt dialog
+        buildReadyPrompt?.let { prompt ->
+          BuildReadyPromptDialog(
+            prompt = prompt,
+            onInspectArchive = { archiveId ->
+              viewModel.selectArchive(archiveId)
+              currentTab = AppTab.ARCHIVES
+            },
+            onDismiss = viewModel::dismissBuildReadyPrompt,
+            onMessage = viewModel::emitMessage,
           )
         }
       }

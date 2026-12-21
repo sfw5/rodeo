@@ -14,9 +14,11 @@ data class WatcherConfig(
   val useAppCentralFolder: Boolean = true,
   val pollIntervalSeconds: Int = 15,
   val autoExtract: Boolean = true,
+  val autoDownloadBuilds: Boolean = true,
   val notificationsEnabled: Boolean = true,
   val maxExtractSizeMb: Int = 250,
   val repoUrl: String = "https://github.com/sfw5/gh-android-watcher",
+  val trackedRepos: List<String> = listOf("https://github.com/sfw5/gh-android-watcher"),
   val githubToken: String = "",
   val lastScanAt: Long? = null,
 )
@@ -30,6 +32,16 @@ class WatcherPreferences(context: Context) {
 
   private fun readConfig(): WatcherConfig {
     val lastScan = prefs.getLong(KEY_LAST_SCAN_AT, 0L).takeIf { it > 0L }
+    val primaryRepo =
+      prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher")
+        ?: "https://github.com/sfw5/gh-android-watcher"
+    val savedReposRaw = prefs.getString(KEY_TRACKED_REPOS, null)
+    val trackedRepos =
+      if (savedReposRaw != null) {
+        savedReposRaw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+      } else {
+        listOf(primaryRepo).filter { it.isNotBlank() }
+      }
     return WatcherConfig(
       watchFolderUri = prefs.getString(KEY_WATCH_URI, null),
       watchFolderLabel =
@@ -42,11 +54,11 @@ class WatcherPreferences(context: Context) {
       useAppCentralFolder = prefs.getBoolean(KEY_USE_APP_CENTRAL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 15).coerceIn(5, 300),
       autoExtract = prefs.getBoolean(KEY_AUTO_EXTRACT, true),
+      autoDownloadBuilds = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFICATIONS, true),
       maxExtractSizeMb = prefs.getInt(KEY_MAX_EXTRACT_MB, 250).coerceIn(10, 1024),
-      repoUrl =
-        prefs.getString(KEY_REPO_URL, "https://github.com/sfw5/gh-android-watcher")
-          ?: "https://github.com/sfw5/gh-android-watcher",
+      repoUrl = primaryRepo,
+      trackedRepos = trackedRepos,
       githubToken = prefs.getString(KEY_GITHUB_TOKEN, "") ?: "",
       lastScanAt = lastScan,
     )
@@ -64,9 +76,11 @@ class WatcherPreferences(context: Context) {
       putBoolean(KEY_USE_APP_CENTRAL, next.useAppCentralFolder)
       putInt(KEY_POLL_INTERVAL, next.pollIntervalSeconds)
       putBoolean(KEY_AUTO_EXTRACT, next.autoExtract)
+      putBoolean(KEY_AUTO_DOWNLOAD, next.autoDownloadBuilds)
       putBoolean(KEY_NOTIFICATIONS, next.notificationsEnabled)
       putInt(KEY_MAX_EXTRACT_MB, next.maxExtractSizeMb)
       putString(KEY_REPO_URL, next.repoUrl)
+      putString(KEY_TRACKED_REPOS, next.trackedRepos.distinct().joinToString("\n"))
       if (next.githubToken.isNotBlank()) putString(KEY_GITHUB_TOKEN, next.githubToken.trim())
       else remove(KEY_GITHUB_TOKEN)
       if (next.lastScanAt != null) putLong(KEY_LAST_SCAN_AT, next.lastScanAt)
@@ -84,9 +98,11 @@ class WatcherPreferences(context: Context) {
     private const val KEY_USE_APP_CENTRAL = "use_app_central"
     private const val KEY_POLL_INTERVAL = "poll_interval"
     private const val KEY_AUTO_EXTRACT = "auto_extract"
+    private const val KEY_AUTO_DOWNLOAD = "auto_download_builds"
     private const val KEY_NOTIFICATIONS = "notifications_enabled"
     private const val KEY_MAX_EXTRACT_MB = "max_extract_mb"
     private const val KEY_REPO_URL = "repo_url"
+    private const val KEY_TRACKED_REPOS = "tracked_repos"
     private const val KEY_GITHUB_TOKEN = "github_token"
     private const val KEY_LAST_SCAN_AT = "last_scan_at"
   }
