@@ -40,6 +40,14 @@ data class DashboardStats(
   val totalExtractedBytes: Long = 0L,
 )
 
+data class DownloadProgressState(
+  val artifactName: String,
+  val progress: Float, // 0f to 1f
+  val downloadedBytes: Long,
+  val totalBytes: Long,
+  val isComplete: Boolean,
+)
+
 class WatcherViewModel(application: Application) : AndroidViewModel(application) {
   private val repository = ArchiveRepository(application.applicationContext)
   private val artifactFetcher = GitHubArtifactFetcher(application.applicationContext)
@@ -73,6 +81,9 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
 
   private val _isSyncingArtifacts = MutableStateFlow(false)
   val isSyncingArtifacts: StateFlow<Boolean> = _isSyncingArtifacts.asStateFlow()
+
+  private val _activeDownload = MutableStateFlow<DownloadProgressState?>(null)
+  val activeDownload: StateFlow<DownloadProgressState?> = _activeDownload.asStateFlow()
 
   private val _archiveFilter = MutableStateFlow(ArchiveFilter.ALL)
   val archiveFilter: StateFlow<ArchiveFilter> = _archiveFilter.asStateFlow()
@@ -146,6 +157,10 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
 
   fun selectArchive(id: Long?) {
     _selectedArchiveId.value = id
+  }
+
+  fun dismissDownloadPopup() {
+    _activeDownload.value = null
   }
 
   fun toggleWatcher() {
@@ -250,23 +265,41 @@ class WatcherViewModel(application: Application) : AndroidViewModel(application)
     }
     viewModelScope.launch {
       _isSyncingArtifacts.value = true
-      emitMessage("Fetching GitHub Actions artifacts…")
+      emitMessage("Checking GitHub Actions builds & artifacts…")
       val arts = artifactFetcher.fetchLatestArtifacts(url)
       _githubArtifacts.value = arts
       _isSyncingArtifacts.value = false
-      emitMessage(if (arts.isNotEmpty()) "Found ${arts.size} online artifact(s)" else "No active artifacts found")
+      emitMessage(if (arts.isNotEmpty()) "Found ${arts.size} online build(s)" else "No active builds found")
     }
   }
 
   fun downloadAndImportArtifact(artifact: GitHubArtifact) {
     val url = config.value.repoUrl
     viewModelScope.launch {
-      emitMessage("Downloading ${artifact.name}…")
-      val file = artifactFetcher.downloadAndImportArtifact(artifact, url, repository.extractionEngine)
+      _activeDownload.value = DownloadProgressState(
+        artifactName = artifact.name,
+        progress = 0f,
+        downloadedBytes = 0L,
+        totalBytes = artifact.sizeInBytes.coerceAtLeast(1L),
+        isComplete = false,
+      )
+
+      val file =
+        artifactFetcher.downloadAndImportArtifactWithProgress(artifact, url, repository.extractionEngine) { progress, downloaded, total ->
+          _activeDownload.value = DownloadProgressState(
+            artifactName = artifact.name,
+            progress = progress,
+            downloadedBytes = downloaded,
+            totalBytes = total,
+            isComplete = progress >= 1f,
+          )
+        }
+
       if (file != null) {
-        emitMessage("Downloaded artifact — extracting & staging…")
+        emitMessage("Download finished — extracting & staging…")
         repository.importZipFromUri(Uri.fromFile(file))
       } else {
+        _activeDownload.value = null
         emitMessage("Failed to download artifact")
       }
     }

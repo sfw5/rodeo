@@ -38,11 +38,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ui.components.DownloadProgressBarOverlay
 import com.example.ui.screens.ArchiveDetailScreen
 import com.example.ui.screens.ArchivesScreen
 import com.example.ui.screens.MonitorScreen
@@ -81,6 +83,7 @@ fun MainScreen(
   val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
   val selectedArchiveId by viewModel.selectedArchiveId.collectAsStateWithLifecycle()
   val isBusyImporting by viewModel.isBusyImporting.collectAsStateWithLifecycle()
+  val activeDownload by viewModel.activeDownload.collectAsStateWithLifecycle()
 
   LaunchedEffect(initialArchiveId) {
     if (initialArchiveId != null && initialArchiveId > 0L) {
@@ -163,126 +166,138 @@ fun MainScreen(
         }
       },
     ) { innerPadding ->
-      Row(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-        if (useRail) {
-          NavigationRail {
-            AppTab.entries.forEach { tab ->
-              val selected = currentTab == tab
-              NavigationRailItem(
-                selected = selected,
-                onClick = {
-                  viewModel.selectArchive(null)
-                  currentTab = tab
-                },
-                icon = {
-                  Icon(
-                    imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
-                    contentDescription = tab.label,
-                  )
-                },
-                label = { Text(tab.label, maxLines = 1) },
-                modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
-              )
+      Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+        Row(modifier = Modifier.fillMaxSize()) {
+          if (useRail) {
+            NavigationRail {
+              AppTab.entries.forEach { tab ->
+                val selected = currentTab == tab
+                NavigationRailItem(
+                  selected = selected,
+                  onClick = {
+                    viewModel.selectArchive(null)
+                    currentTab = tab
+                  },
+                  icon = {
+                    Icon(
+                      imageVector = if (selected) tab.activeIcon else tab.inactiveIcon,
+                      contentDescription = tab.label,
+                    )
+                  },
+                  label = { Text(tab.label, maxLines = 1) },
+                  modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
+                )
+              }
             }
           }
-        }
 
-        Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-          if (selectedArchive != null) {
-            ArchiveDetailScreen(
-              record = selectedArchive,
-              onBack = { viewModel.selectArchive(null) },
-              onRetry = { viewModel.retryArchive(selectedArchive) },
-              onDelete = { viewModel.deleteArchive(selectedArchive) },
-              onMessage = viewModel::emitMessage,
-            )
-          } else {
-            Crossfade(targetState = currentTab, label = "tab_crossfade") { tab ->
-              when (tab) {
-                AppTab.MONITOR ->
-                  MonitorScreen(
-                    config = config,
-                    serviceState = serviceState,
-                    stats = stats,
-                    recentArchives = archives,
-                    recentLogs = logs,
-                    isBusyImporting = isBusyImporting,
-                    onToggleWatcher = {
-                      if (!serviceState.isRunning && !hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        requestNotifPermission()
-                      }
-                      viewModel.toggleWatcher()
-                    },
-                    onScanNow = viewModel::scanNow,
-                    onImportZip = launchImportZip,
-                    onPickWatchFolder = { watchFolderLauncher.launch(null) },
-                    onOpenArchive = { id ->
-                      viewModel.selectArchive(id)
-                      currentTab = AppTab.ARCHIVES
-                    },
-                    onViewAllArchives = { currentTab = AppTab.ARCHIVES },
-                    onOpenSettings = { currentTab = AppTab.SETTINGS },
-                  )
+          Box(modifier = Modifier.weight(1f).fillMaxSize()) {
+            if (selectedArchive != null) {
+              ArchiveDetailScreen(
+                record = selectedArchive,
+                onBack = { viewModel.selectArchive(null) },
+                onRetry = { viewModel.retryArchive(selectedArchive) },
+                onDelete = { viewModel.deleteArchive(selectedArchive) },
+                onMessage = viewModel::emitMessage,
+              )
+            } else {
+              Crossfade(targetState = currentTab, label = "tab_crossfade") { tab ->
+                when (tab) {
+                  AppTab.MONITOR ->
+                    MonitorScreen(
+                      config = config,
+                      serviceState = serviceState,
+                      stats = stats,
+                      recentArchives = archives,
+                      recentLogs = logs,
+                      isBusyImporting = isBusyImporting,
+                      onToggleWatcher = {
+                        if (!serviceState.isRunning && !hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                          requestNotifPermission()
+                        }
+                        viewModel.toggleWatcher()
+                      },
+                      onScanNow = viewModel::scanNow,
+                      onImportZip = launchImportZip,
+                      onPickWatchFolder = { watchFolderLauncher.launch(null) },
+                      onOpenArchive = { id ->
+                        viewModel.selectArchive(id)
+                        currentTab = AppTab.ARCHIVES
+                      },
+                      onViewAllArchives = { currentTab = AppTab.ARCHIVES },
+                      onOpenSettings = { currentTab = AppTab.SETTINGS },
+                    )
 
-                AppTab.TRAFFIC ->
-                  com.example.ui.screens.TrafficScreen(
-                    archives = archives,
-                    logs = logs,
-                  )
+                  AppTab.TRAFFIC ->
+                    com.example.ui.screens.TrafficScreen(
+                      archives = archives,
+                      logs = logs,
+                    )
 
-                AppTab.ARCHIVES ->
-                  ArchivesScreen(
-                    archives = filteredArchives,
-                    selectedFilter = filter,
-                    searchQuery = searchQuery,
-                    onSelectFilter = viewModel::setFilter,
-                    onSearchQueryChange = viewModel::setSearchQuery,
-                    onOpenArchive = { id -> viewModel.selectArchive(id) },
-                    onImportZip = launchImportZip,
-                  )
+                  AppTab.ARCHIVES ->
+                    ArchivesScreen(
+                      archives = filteredArchives,
+                      selectedFilter = filter,
+                      searchQuery = searchQuery,
+                      onSelectFilter = viewModel::setFilter,
+                      onSearchQueryChange = viewModel::setSearchQuery,
+                      onOpenArchive = { id -> viewModel.selectArchive(id) },
+                      onImportZip = launchImportZip,
+                    )
 
-                AppTab.SCRIPTS -> {
-                  val ghArtifacts by viewModel.githubArtifacts.collectAsStateWithLifecycle()
-                  val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
-                  ScriptsScreen(
-                    repoUrl = config.repoUrl,
-                    scripts = scripts,
-                    githubArtifacts = ghArtifacts,
-                    isSyncingArtifacts = syncingArtifacts,
-                    onSaveRepoUrl = viewModel::setRepoUrl,
-                    onSyncGitHubArtifacts = viewModel::syncGitHubArtifacts,
-                    onDownloadAndImportArtifact = viewModel::downloadAndImportArtifact,
-                    onSaveScript = viewModel::saveScript,
-                    onToggleScript = viewModel::toggleScriptEnabled,
-                    onDeleteScript = viewModel::deleteScript,
-                    onLoadStarterTemplate = viewModel::loadStarterScriptTemplate,
-                    onMessage = viewModel::emitMessage,
-                  )
+                  AppTab.SCRIPTS -> {
+                    val ghArtifacts by viewModel.githubArtifacts.collectAsStateWithLifecycle()
+                    val syncingArtifacts by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
+                    ScriptsScreen(
+                      repoUrl = config.repoUrl,
+                      scripts = scripts,
+                      githubArtifacts = ghArtifacts,
+                      isSyncingArtifacts = syncingArtifacts,
+                      onSaveRepoUrl = viewModel::setRepoUrl,
+                      onSyncGitHubArtifacts = viewModel::syncGitHubArtifacts,
+                      onDownloadAndImportArtifact = viewModel::downloadAndImportArtifact,
+                      onSaveScript = viewModel::saveScript,
+                      onToggleScript = viewModel::toggleScriptEnabled,
+                      onDeleteScript = viewModel::deleteScript,
+                      onLoadStarterTemplate = viewModel::loadStarterScriptTemplate,
+                      onMessage = viewModel::emitMessage,
+                    )
+                  }
+
+                  AppTab.SETTINGS ->
+                    SettingsScreen(
+                      config = config,
+                      centralFolderPath = viewModel.centralFolderPath,
+                      watchInboxPath = viewModel.watchInboxPath,
+                      hasNotificationPermission = hasNotifPerm,
+                      onPickWatchFolder = { watchFolderLauncher.launch(null) },
+                      onClearWatchFolder = viewModel::clearWatchFolder,
+                      onPickOutputFolder = { outputFolderLauncher.launch(null) },
+                      onSetUseAppCentral = viewModel::setUseAppCentralFolder,
+                      onSetPollInterval = viewModel::setPollInterval,
+                      onSetAutoExtract = viewModel::setAutoExtract,
+                      onSetNotificationsEnabled = viewModel::setNotificationsEnabled,
+                      onRequestNotificationPermission = requestNotifPermission,
+                      onSendTestNotification = viewModel::sendTestNotification,
+                      onSetMaxExtractSize = viewModel::setMaxExtractSizeMb,
+                      onClearArchives = viewModel::clearAllArchives,
+                      onClearLogs = viewModel::clearLogs,
+                    )
                 }
-
-                AppTab.SETTINGS ->
-                  SettingsScreen(
-                    config = config,
-                    centralFolderPath = viewModel.centralFolderPath,
-                    watchInboxPath = viewModel.watchInboxPath,
-                    hasNotificationPermission = hasNotifPerm,
-                    onPickWatchFolder = { watchFolderLauncher.launch(null) },
-                    onClearWatchFolder = viewModel::clearWatchFolder,
-                    onPickOutputFolder = { outputFolderLauncher.launch(null) },
-                    onSetUseAppCentral = viewModel::setUseAppCentralFolder,
-                    onSetPollInterval = viewModel::setPollInterval,
-                    onSetAutoExtract = viewModel::setAutoExtract,
-                    onSetNotificationsEnabled = viewModel::setNotificationsEnabled,
-                    onRequestNotificationPermission = requestNotifPermission,
-                    onSendTestNotification = viewModel::sendTestNotification,
-                    onSetMaxExtractSize = viewModel::setMaxExtractSizeMb,
-                    onClearArchives = viewModel::clearAllArchives,
-                    onClearLogs = viewModel::clearLogs,
-                  )
               }
             }
           }
         }
+
+        // In-app floating Download Progress & Build Finished Install Confirmation popup
+        DownloadProgressBarOverlay(
+          downloadState = activeDownload,
+          onDismiss = {
+            viewModel.dismissDownloadPopup()
+            currentTab = AppTab.ARCHIVES
+          },
+          modifier = Modifier.align(Alignment.BottomCenter),
+        )
       }
     }
   }
