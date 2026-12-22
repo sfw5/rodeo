@@ -200,22 +200,9 @@ install_extracted_apks() {
     fi
 
     if [ "$install_failed" -eq 1 ] && [ "${AI_MANUAL_INSTALL_ON_FAIL:-1}" -eq 1 ]; then
-      log_warn "Automatic install failed. Providing manual install fallback for $(basename "$apk")..."
-      if is_termux && command -v termux-notification >/dev/null 2>&1; then
-        local manual_cmd="termux-open '$dest'"
-        termux-notification \
-          --id "gh_manual_apk_$(basename "$apk" | tr -cd 'A-Za-z0-9_')" \
-          --title "Auto-Install Failed • Manual Install" \
-          --content "Run or tap: $manual_cmd" \
-          --priority high \
-          --button1 "Manual Install" \
-          --button1-action "$manual_cmd" || true
-      fi
-      send_android_toast "Auto-Install Failed" "Manual install ready: termux-open $(basename "$apk")"
+      log_warn "Automatic install failed. Run manually: termux-open '$dest'"
     fi
   done <<< "$kept"
-
-  send_android_toast "APK Ready" "Extracted from $zip_name"
 }
 
 sync_source_zip_to_github() {
@@ -285,7 +272,6 @@ sync_source_zip_to_github() {
   git -C "$repo_dir" commit -m "Sync AI Studio export: $zip_name"
   git -C "$repo_dir" push
   log_info "Pushed $zip_name -> $repo (GitHub Actions building APK...)"
-  send_android_toast "Building APK on GitHub" "Pushed $zip_name to $repo"
 }
 
 process_zip_file() {

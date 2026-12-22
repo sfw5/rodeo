@@ -64,10 +64,8 @@ file_sha() {
 }
 
 send_notif() {
-  local nid="$1" title="$2" body="$3"
-  if command -v termux-notification >/dev/null 2>&1; then
-    termux-notification --id "$nid" --title "$title" --content "$body" --priority high >/dev/null 2>&1 || true
-  fi
+  # Termux notifications disabled
+  return 0
 }
 
 notified_has() { grep -Fxq "${1}${SEP}${2}" "$NOTIFIED_DB" 2>/dev/null; }

@@ -74,6 +74,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingInstallAfterPermission: File? = null
 
   init {
+    WidgetNotificationHelper.cancelAllNotifications(appContext)
     refreshLocalStorage()
     viewModelScope.launch {
       WidgetSyncEngine.liveSnapshot.collect { snap ->
@@ -119,6 +120,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun onAppResumed() {
+    WidgetNotificationHelper.cancelAllNotifications(appContext)
     val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
     _uiState.update {
       it.copy(
@@ -263,20 +265,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       _uiState.update { it.copy(isVerifyingToken = false, tokenStatusMessage = msg, tokenStatusValid = ok) }
       emitMessage(msg)
     }
-  }
-
-  fun setNotificationsEnabled(enabled: Boolean) {
-    WidgetSyncEngine.saveNotificationsEnabled(appContext, enabled)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-  }
-
-  fun sendTestNotification() {
-    if (!WidgetNotificationHelper.hasPermission(appContext)) {
-      emitMessage("Allow notifications first")
-      return
-    }
-    WidgetNotificationHelper.showTestNotification(appContext)
-    emitMessage("Test alert sent")
   }
 
   fun refreshBuilds() {

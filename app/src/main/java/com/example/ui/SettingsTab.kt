@@ -1,13 +1,10 @@
 package com.example.ui
 
-import android.Manifest
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -28,7 +25,6 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Visibility
@@ -43,7 +39,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,7 +57,6 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.ui.theme.LocalStatusColors
 import com.example.widget.BuildProgressGlanceWidgetReceiver
-import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetSyncEngine
 
 private const val GITHUB_CREATE_TOKEN_URL =
@@ -72,8 +66,6 @@ private const val GITHUB_CREATE_TOKEN_URL =
 fun SettingsTab(
   state: ZipUiState,
   onSaveToken: (String) -> Unit,
-  onToggleNotifications: (Boolean) -> Unit,
-  onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
   onClearUsedZips: () -> Unit,
   onMessage: (String) -> Unit,
@@ -85,16 +77,6 @@ fun SettingsTab(
     mutableStateOf(state.widgetConfig.githubToken)
   }
   var showToken by remember { mutableStateOf(false) }
-  var hasNotifPerm by remember { mutableStateOf(WidgetNotificationHelper.hasPermission(context)) }
-
-  val notifLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      hasNotifPerm = granted || WidgetNotificationHelper.hasPermission(context)
-      onMessage(
-        if (granted) "Notifications enabled"
-        else "Notifications denied — enable in Android Settings",
-      )
-    }
 
   val pinWidget: () -> Unit = {
     WidgetSyncEngine.registerGeneratedPreview(context)
@@ -279,76 +261,6 @@ fun SettingsTab(
             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_install_permission_button"),
           ) {
             Text(if (state.canInstallPackages) "Manage Install Permission" else "Allow Unknown App Installs")
-          }
-        }
-      }
-    }
-
-    // Notifications Card
-    item {
-      Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-      ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.NotificationsActive,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(20.dp),
-            )
-            Text(
-              text = "Notifications",
-              style = MaterialTheme.typography.titleMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-            )
-          }
-
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-              Text(
-                text = "Build Successful, Ready & Installed",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              Text(
-                text = "Includes one-tap Install Now actions when downloads finish.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            Switch(
-              checked = state.widgetConfig.notificationsEnabled,
-              onCheckedChange = onToggleNotifications,
-              modifier = Modifier.testTag("notifications_toggle"),
-            )
-          }
-
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-              Button(
-                onClick = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
-                modifier = Modifier.weight(1f).height(48.dp).testTag("allow_notifications_button"),
-              ) {
-                Text("Allow Alerts", maxLines = 1)
-              }
-            }
-            OutlinedButton(
-              onClick = onSendTestNotification,
-              modifier = Modifier.weight(1f).height(48.dp).testTag("test_notification_button"),
-            ) {
-              Text("Test Alert", maxLines = 1)
-            }
           }
         }
       }

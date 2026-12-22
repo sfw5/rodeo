@@ -111,17 +111,7 @@ fi
 
 if [ "$install_failed" -eq 1 ]; then
   if [ "$MANUAL_FALLBACK" -eq 1 ]; then
-    log_warn "Automatic installation failed. Manual fallback enabled."
-    if is_termux && command -v termux-notification >/dev/null 2>&1; then
-      MANUAL_CMD="termux-open '$DEST_APK'"
-      termux-notification \
-        --id "fail_$(basename "$DEST_APK" | tr -cd 'A-Za-z0-9_')" \
-        --title "Auto-Install Failed • Manual Install" \
-        --content "Tap or run: $MANUAL_CMD" \
-        --priority high \
-        --button1 "Manual Install" \
-        --button1-action "$MANUAL_CMD" || true
-    fi
+    log_warn "Automatic installation failed. Run manually: termux-open '$DEST_APK'"
   fi
   exit 1
 fi

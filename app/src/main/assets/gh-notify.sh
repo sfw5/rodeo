@@ -56,76 +56,24 @@ log_info "Notifying [$ENV_TYPE]: $TITLE -> $SUMMARY"
 case "$ENV_TYPE" in
   termux)
     BASH_BIN="$(command -v bash)"
-    PREFIX_BIN="${PREFIX:-/data/data/com.termux/files/usr}/bin"
-    NOTIF_ID="gh_apk_${JOB_ID}"
 
-    if ! command -v termux-notification >/dev/null 2>&1; then
-      log_error "termux-notification not found. Run: pkg install termux-api (and install the Termux:API app)"
-      exit 1
-    fi
-
-    # 1. Fire immediate Build Successful notification
-    termux-notification \
-      --id "$NOTIF_ID" \
-      --title "Build Successful: $REPO" \
-      --content "${ASSET_NAME} (${VERSION}) • ${HUMAN_SZ} • Downloading..." \
-      --priority high \
-      --sound \
-      --vibrate 200,100,200 || true
-
-    # 2. Auto-download by default (set GH_AUTO_DOWNLOAD=0 to skip)
+    # Notifications disabled — proceed directly with auto-download / auto-install
     if [ "${GH_AUTO_DOWNLOAD:-1}" -eq 1 ] && [ -x "$SCRIPT_DIR/gh-install.sh" ]; then
       "$BASH_BIN" "$SCRIPT_DIR/gh-install.sh" --job "$JOB_FILE" --download-only || true
     fi
 
-    # 3. If INSTALL_MODE=auto, attempt automatic install immediately, with manual install fallback
     if [ "$INSTALL_MODE" = "auto" ] && [ -x "$SCRIPT_DIR/gh-install.sh" ]; then
       log_info "Auto-install mode enabled. Executing automatic install..."
       if ! "$BASH_BIN" "$SCRIPT_DIR/gh-install.sh" --job "$JOB_FILE"; then
-        log_warn "Automatic install failed. Prompting for manual install..."
-        MANUAL_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
-        DISMISS_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
-        termux-notification \
-          --id "$NOTIF_ID" \
-          --title "Auto-Install Failed • Manual Install" \
-          --content "$REPO • Automatic install failed. Tap for manual install." \
-          --priority high \
-          --sound \
-          --vibrate 300,150,300 \
-          --action "$MANUAL_CMD" \
-          --button1 "Manual Install" \
-          --button1-action "$MANUAL_CMD" \
-          --button2 "Dismiss" \
-          --button2-action "$DISMISS_CMD"
-        exit 0
+        log_warn "Automatic install failed. Run manually: $SCRIPT_DIR/gh-install.sh --job '$JOB_FILE'"
       fi
-      exit 0
+    else
+      log_info "Build ready (notifications disabled). Run manually: $SCRIPT_DIR/gh-install.sh --job '$JOB_FILE'"
     fi
-
-    # 4. Standard notification with Install Prompt (tap body or button1) and explicit Termux PATH
-    INSTALL_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
-    DOWNLOAD_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; '$BASH_BIN' '$SCRIPT_DIR/gh-install.sh' --job '$JOB_FILE' --download-only; termux-notification-remove '$NOTIF_ID'"
-    DISMISS_CMD="export PATH='${PREFIX_BIN}':\"\$PATH\"; rm -f '$JOB_FILE'; termux-notification-remove '$NOTIF_ID'"
-
-    termux-notification \
-      --id "$NOTIF_ID" \
-      --title "Build Successful • Ready to Install" \
-      --content "$REPO • ${ASSET_NAME} (${VERSION}) • ${HUMAN_SZ}" \
-      --priority high \
-      --sound \
-      --vibrate 200,100,200 \
-      --action "$INSTALL_CMD" \
-      --button1 "Install APK" \
-      --button1-action "$INSTALL_CMD" \
-      --button2 "Download Only" \
-      --button2-action "$DOWNLOAD_CMD" \
-      --button3 "Dismiss" \
-      --button3-action "$DISMISS_CMD"
     ;;
 
   macos-adb)
     ADB_DEV="$(get_adb_device || echo "No ADB device detected")"
-    osascript -e "display notification \"${SUMMARY//\"/\\\"}\" with title \"${TITLE//\"/\\\"}\"" || true
     CHOICE="$(osascript -e "
       display dialog \"New Android APK build is ready!\n\nRepo: ${REPO}\nFile: ${ASSET_NAME}\nVersion: ${VERSION}\nSize: ${HUMAN_SZ}\nTarget ADB Device: ${ADB_DEV}\" \
         with title \"Android Build Ready\" \
@@ -143,9 +91,6 @@ case "$ENV_TYPE" in
 
   linux-adb)
     ADB_DEV="$(get_adb_device || echo "No ADB device connected")"
-    if command -v notify-send >/dev/null 2>&1; then
-      notify-send -u normal -a "Android Build Watcher" "$TITLE" "$SUMMARY (ADB: $ADB_DEV)" || true
-    fi
 
     PROMPT_TEXT="New Android APK build is ready!\n\nRepo: $REPO\nBuild: $VERSION\nArtifact: $ASSET_NAME\nSize: $HUMAN_SZ\nADB Device: $ADB_DEV\n\nDownload and install onto Android device?"
 
