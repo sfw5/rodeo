@@ -75,6 +75,8 @@ function Load-JsonMap([string]$Path) {
 }
 
 function Save-JsonMap([string]$Path, [hashtable]$Map) {
+  $dir = Split-Path -Parent $Path
+  if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   ($Map | ConvertTo-Json -Depth 6) | Set-Content -Path $Path -Encoding UTF8
 }
 
@@ -100,6 +102,10 @@ function Extract-RepoSlug([string]$Raw) {
 }
 
 function Read-SavedToken {
+  if (Test-Path $TokenFile) {
+    $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
+    if (-not [string]::IsNullOrWhiteSpace($fTok)) { return $fTok }
+  }
   $t = Normalize-Token $env:GITHUB_TOKEN
   if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
@@ -108,16 +114,13 @@ function Read-SavedToken {
       if (-not [string]::IsNullOrWhiteSpace($ghTok)) { return $ghTok }
     } catch {}
   }
-  if (Test-Path $TokenFile) {
-    $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
-    if (-not [string]::IsNullOrWhiteSpace($fTok)) { return $fTok }
-  }
   return ""
 }
 
 function Save-TokenValue([string]$Raw) {
   $clean = Normalize-Token $Raw
   if (-not [string]::IsNullOrWhiteSpace($clean)) {
+    if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null }
     Set-Content -Path $TokenFile -Value $clean -Encoding ASCII -NoNewline
   } elseif (Test-Path $TokenFile) {
     Remove-Item -Path $TokenFile -Force -ErrorAction SilentlyContinue
@@ -1103,7 +1106,7 @@ function Show-PairDeviceDialog {
 function Show-SettingsDialog {
   $dlg = New-Object System.Windows.Forms.Form
   $dlg.Text = "Settings - GitHub & Shared Repo"
-  $dlg.Size = New-Object System.Drawing.Size(440, 260)
+  $dlg.Size = New-Object System.Drawing.Size(440, 290)
   $dlg.StartPosition = "CenterParent"
   $dlg.FormBorderStyle = "FixedDialog"
   $dlg.MaximizeBox = $false
@@ -1142,21 +1145,47 @@ function Show-SettingsDialog {
   $txtPath.Text = $script:SyncPath
   $txtPath.BackColor = $CardDark; $txtPath.ForeColor = $TextMain
 
+  $lblErr = New-Object System.Windows.Forms.Label
+  $lblErr.Text = ""
+  $lblErr.ForeColor = [System.Drawing.Color]::FromArgb(245, 108, 108)
+  $lblErr.Location = New-Object System.Drawing.Point(16, 184)
+  $lblErr.Size = New-Object System.Drawing.Size(392, 22)
+
   $btnSave = New-DarkButton "Save" 100 ([System.Drawing.Color]::FromArgb(36, 98, 178))
-  $btnSave.Location = New-Object System.Drawing.Point(200, 186)
+  $btnSave.Location = New-Object System.Drawing.Point(200, 212)
   $btnSave.Add_Click({
-    $script:Token = Save-TokenValue $txtTok.Text
-    $script:SyncRepo = $txtRepo.Text.Trim()
-    $script:SyncPath = if ($txtPath.Text.Trim()) { $txtPath.Text.Trim() } else { "repos.conf" }
-    Save-JsonMap $SyncCfgFile @{ repo = $script:SyncRepo; path = $script:SyncPath }
-    $dlg.Close()
+    $lblErr.Text = ""
+    try {
+      $rawRepo = $txtRepo.Text.Trim()
+      $cleanRepo = ""
+      if ($rawRepo) {
+        $cleanRepo = Extract-RepoSlug $rawRepo
+        if (-not $cleanRepo) {
+          $lblErr.Text = "Enter a valid Shared Sync Repository (owner/repo)."
+          return
+        }
+      }
+      $cleanPath = $txtPath.Text.Trim().Replace('\', '/').TrimStart('/')
+      if (-not $cleanPath) { $cleanPath = "repos.conf" }
+      $script:Token = Save-TokenValue $txtTok.Text
+      $script:SyncRepo = $cleanRepo
+      $script:SyncPath = $cleanPath
+      Save-JsonMap $SyncCfgFile @{ repo = $script:SyncRepo; path = $script:SyncPath }
+      Set-Status "Settings saved."
+      $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+      $dlg.Close()
+    } catch {
+      $lblErr.Text = "Save failed: $($_.Exception.Message)"
+    }
   })
 
   $btnCancel = New-DarkButton "Cancel" 100
-  $btnCancel.Location = New-Object System.Drawing.Point(308, 186)
+  $btnCancel.Location = New-Object System.Drawing.Point(308, 212)
   $btnCancel.Add_Click({ $dlg.Close() })
 
-  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblRepo, $txtRepo, $lblPath, $txtPath, $btnSave, $btnCancel))
+  $dlg.AcceptButton = $btnSave
+  $dlg.CancelButton = $btnCancel
+  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblRepo, $txtRepo, $lblPath, $txtPath, $lblErr, $btnSave, $btnCancel))
   [void]$dlg.ShowDialog($Form)
 }
 

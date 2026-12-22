@@ -405,6 +405,7 @@
         <label for="cfgPath">Shared Config Path</label>
         <input id="cfgPath" type="text" value="repos.conf" />
       </div>
+      <p id="settingsError" style="color:var(--danger);display:none"></p>
       <div class="modal-actions">
         <button id="btnSaveSettings" class="primary">Save</button>
         <button id="btnCloseSettings">Cancel</button>
@@ -709,6 +710,8 @@
       $("cfgToken").value = "";
       $("cfgRepo").value = state.syncRepo;
       $("cfgPath").value = state.syncPath || "repos.conf";
+      $("settingsError").textContent = "";
+      $("settingsError").style.display = "none";
       $("tokenHint").textContent = state.hasToken
         ? "A GitHub token is already saved locally. Leave blank to keep it."
         : "Enter a GitHub Personal Access Token (repo scope) to sync builds.";
@@ -719,16 +722,28 @@
     $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.remove("open"));
 
     $("btnSaveSettings").addEventListener("click", async () => {
+      const btn = $("btnSaveSettings");
+      const errEl = $("settingsError");
+      errEl.textContent = "";
+      errEl.style.display = "none";
+      btn.disabled = true;
+      btn.textContent = "Saving…";
       try {
         const payload = {
           token: $("cfgToken").value.trim(),
           syncRepo: $("cfgRepo").value.trim(),
           syncPath: $("cfgPath").value.trim() || "repos.conf",
         };
-        applyState(await api("/api/settings", "POST", payload));
+        const updated = await api("/api/settings", "POST", payload);
+        applyState(updated);
         $("settingsModal").classList.remove("open");
       } catch (err) {
-        $("statusText").textContent = err.message;
+        errEl.textContent = err.message || "Could not save settings.";
+        errEl.style.display = "block";
+        $("statusText").textContent = err.message || "Could not save settings.";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Save";
       }
     });
 

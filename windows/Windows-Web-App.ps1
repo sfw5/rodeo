@@ -66,6 +66,8 @@ function Load-JsonMap([string]$Path) {
 }
 
 function Save-JsonMap([string]$Path, [hashtable]$Map) {
+  $dir = Split-Path -Parent $Path
+  if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   ($Map | ConvertTo-Json -Depth 6) | Set-Content -Path $Path -Encoding UTF8
 }
 
@@ -85,6 +87,10 @@ function Extract-RepoSlug([string]$Raw) {
 }
 
 function Read-SavedToken {
+  if (Test-Path $TokenFile) {
+    $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
+    if ($fTok) { return $fTok }
+  }
   $t = Normalize-Token $env:GITHUB_TOKEN
   if ($t) { return $t }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
@@ -93,16 +99,15 @@ function Read-SavedToken {
       if ($ghTok) { return $ghTok }
     } catch {}
   }
-  if (Test-Path $TokenFile) {
-    $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
-    if ($fTok) { return $fTok }
-  }
   return ""
 }
 
 function Save-TokenValue([string]$Raw) {
   $clean = Normalize-Token $Raw
-  if ($clean) { Set-Content -Path $TokenFile -Value $clean -Encoding ASCII -NoNewline }
+  if ($clean) {
+    if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null }
+    Set-Content -Path $TokenFile -Value $clean -Encoding ASCII -NoNewline
+  }
   return $clean
 }
 
@@ -354,6 +359,7 @@ function Send-Json($Resp, [int]$Code, $Obj) {
   $bytes = [Text.Encoding]::UTF8.GetBytes(($Obj | ConvertTo-Json -Depth 6))
   $Resp.StatusCode = $Code
   $Resp.ContentType = "application/json; charset=utf-8"
+  $Resp.Headers.Add("Cache-Control", "no-store")
   $Resp.ContentLength64 = $bytes.Length
   $Resp.OutputStream.Write($bytes, 0, $bytes.Length)
   $Resp.OutputStream.Close()
@@ -490,6 +496,7 @@ try {
         $html = [IO.File]::ReadAllBytes($WebIndexPath)
         $resp.StatusCode = 200
         $resp.ContentType = "text/html; charset=utf-8"
+        $resp.Headers.Add("Cache-Control", "no-store")
         $resp.ContentLength64 = $html.Length
         $resp.OutputStream.Write($html, 0, $html.Length)
         $resp.OutputStream.Close()
@@ -505,9 +512,21 @@ try {
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/settings") {
         $body = Read-JsonBody $req
-        if ($body.token) { [void](Save-TokenValue ([string]$body.token)) }
-        $script:State.syncRepo = ([string]$body.syncRepo).Trim()
-        $sp = ([string]$body.syncPath).Trim()
+        $rawTok = [string]$body.token
+        if (-not [string]::IsNullOrWhiteSpace($rawTok)) {
+          [void](Save-TokenValue $rawTok)
+        }
+        $rawRepo = ([string]$body.syncRepo).Trim()
+        if ($rawRepo) {
+          $cleanRepo = Extract-RepoSlug $rawRepo
+          if (-not $cleanRepo) {
+            throw "Enter a valid Shared Sync Repository (owner/repo)."
+          }
+          $script:State.syncRepo = $cleanRepo
+        } else {
+          $script:State.syncRepo = ""
+        }
+        $sp = ([string]$body.syncPath).Trim().Replace('\', '/').TrimStart('/')
         $script:State.syncPath = if ($sp) { $sp } else { "repos.conf" }
         Save-JsonMap $SyncCfgFile @{ repo = $script:State.syncRepo; path = $script:State.syncPath }
         $script:State.status = "Settings saved."
