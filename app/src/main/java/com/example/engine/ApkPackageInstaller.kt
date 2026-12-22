@@ -9,12 +9,23 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class ParsedApkPackageInfo(
   val packageName: String,
   val versionName: String,
   val versionCode: Long,
+)
+
+data class InstalledAppInfo(
+  val packageName: String,
+  val versionName: String,
+  val versionCode: Long,
+  val lastUpdateTime: Long,
+  val apkSha256: String?,
 )
 
 sealed interface InstallLaunchResult {
@@ -25,6 +36,7 @@ sealed interface InstallLaunchResult {
 
 object ApkPackageInstaller {
   private val ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86")
+  private val shaCache = ConcurrentHashMap<String, String>()
 
   fun canInstallPackages(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -87,6 +99,27 @@ object ApkPackageInstaller {
     return apks.first()
   }
 
+  fun computeFileSha256(file: File?): String? {
+    if (file == null || !file.exists() || !file.isFile || !file.canRead()) return null
+    val cacheKey = "${file.absolutePath}:${file.lastModified()}:${file.length()}"
+    shaCache[cacheKey]?.let { return it }
+    return runCatching {
+      val digest = MessageDigest.getInstance("SHA-256")
+      val buffer = ByteArray(16 * 1024)
+      FileInputStream(file).use { input ->
+        while (true) {
+          val read = input.read(buffer)
+          if (read <= 0) break
+          digest.update(buffer, 0, read)
+        }
+      }
+      val hex = digest.digest().joinToString("") { "%02x".format(it) }
+      if (shaCache.size > 64) shaCache.clear()
+      shaCache[cacheKey] = hex
+      hex
+    }.getOrNull()
+  }
+
   fun inspectApkPackage(context: Context, apkFile: File): ParsedApkPackageInfo? {
     if (!apkFile.exists() || !apkFile.isFile) return null
     return runCatching {
@@ -113,12 +146,8 @@ object ApkPackageInstaller {
     }.getOrNull()
   }
 
-  fun isPackageInstalledAndUpdated(
-    context: Context,
-    packageName: String?,
-    requiredVersionCode: Long? = null,
-  ): Boolean {
-    if (packageName.isNullOrBlank()) return false
+  fun getInstalledAppInfo(context: Context, packageName: String?): InstalledAppInfo? {
+    if (packageName.isNullOrBlank()) return null
     return runCatching {
       val pm = context.packageManager
       val info: PackageInfo =
@@ -135,12 +164,77 @@ object ApkPackageInstaller {
           @Suppress("DEPRECATION")
           info.versionCode.toLong()
         }
-      if (requiredVersionCode != null && requiredVersionCode > 0L) {
-        installedVersionCode >= requiredVersionCode
-      } else {
-        true
+      val sourceApk = info.applicationInfo?.sourceDir?.takeIf { it.isNotBlank() }?.let(::File)
+      val sourceSha = computeFileSha256(sourceApk)
+      InstalledAppInfo(
+        packageName = info.packageName,
+        versionName = info.versionName.orEmpty(),
+        versionCode = installedVersionCode,
+        lastUpdateTime = info.lastUpdateTime,
+        apkSha256 = sourceSha,
+      )
+    }.getOrNull()
+  }
+
+  fun isStagedApkCurrentlyInstalled(
+    context: Context,
+    packageName: String?,
+    requiredVersionCode: Long? = null,
+    requiredVersionName: String? = null,
+    stagedApkSha256: String? = null,
+    stagedApkFile: File? = null,
+    recordedInstalledAtMs: Long = 0L,
+  ): Boolean {
+    val installed = getInstalledAppInfo(context, packageName) ?: return false
+    if (requiredVersionCode != null && requiredVersionCode > 0L && installed.versionCode != requiredVersionCode) {
+      return false
+    }
+    if (!requiredVersionName.isNullOrBlank() && installed.versionName != requiredVersionName) {
+      return false
+    }
+    val stagedHash = stagedApkSha256?.takeIf { it.isNotBlank() } ?: computeFileSha256(stagedApkFile)
+    val installedHash = installed.apkSha256
+    if (!stagedHash.isNullOrBlank() && !installedHash.isNullOrBlank()) {
+      return stagedHash == installedHash
+    }
+    // Fallback if sourceDir hash is unavailable: only consider installed if device package update
+    // timestamp is at or after the staged APK was created (or explicit recorded install time)
+    if (stagedApkFile != null && stagedApkFile.exists()) {
+      val stagedTime = stagedApkFile.lastModified()
+      if (installed.lastUpdateTime > 0L && stagedTime > 0L) {
+        return installed.lastUpdateTime >= stagedTime
       }
-    }.getOrDefault(false)
+    }
+    return recordedInstalledAtMs > 0L && installed.lastUpdateTime >= recordedInstalledAtMs
+  }
+
+  fun isPackageInstalledAndUpdated(
+    context: Context,
+    packageName: String?,
+    requiredVersionCode: Long? = null,
+  ): Boolean {
+    val installed = getInstalledAppInfo(context, packageName) ?: return false
+    return if (requiredVersionCode != null && requiredVersionCode > 0L) {
+      installed.versionCode >= requiredVersionCode
+    } else {
+      true
+    }
+  }
+
+  fun buildInstallerViewIntent(
+    context: Context,
+    apkFile: File,
+    addNewTaskFlag: Boolean = true,
+  ): Intent {
+    val uri =
+      FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+    return Intent(Intent.ACTION_VIEW).apply {
+      setDataAndType(uri, "application/vnd.android.package-archive")
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      if (addNewTaskFlag) {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    }
   }
 
   fun launchPackageInstaller(context: Context, apkFile: File): InstallLaunchResult {
@@ -151,15 +245,7 @@ object ApkPackageInstaller {
       return InstallLaunchResult.PermissionRequired
     }
     return runCatching {
-      val uri =
-        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
-      val intent =
-        Intent(Intent.ACTION_VIEW).apply {
-          setDataAndType(uri, "application/vnd.android.package-archive")
-          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-      context.startActivity(intent)
+      context.startActivity(buildInstallerViewIntent(context, apkFile, addNewTaskFlag = true))
       InstallLaunchResult.Launched
     }.getOrElse { err ->
       InstallLaunchResult.Error(err.message ?: "Failed to launch Android Package Installer")

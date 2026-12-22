@@ -18,6 +18,7 @@ import com.example.widget.AssistantEvent
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
+import com.example.widget.WidgetPeriodicSyncJobService
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
@@ -75,7 +76,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   init {
     refreshLocalStorage()
+    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
     viewModelScope.launch {
+      WidgetSyncEngine.reconcileWithDevicePackages(appContext)
       WidgetSyncEngine.liveSnapshot.collect { snap ->
         _uiState.update { it.copy(widgetSnapshot = snap) }
       }
@@ -129,6 +132,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       )
     }
     refreshLocalStorage()
+    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+    viewModelScope.launch {
+      WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
+      refreshLocalStorage()
+    }
     val pending = pendingInstallAfterPermission
     if (canInstallNow && pending != null) {
       pendingInstallAfterPermission = null
@@ -230,6 +238,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
       _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
       refreshBuilds()
     }
     emitMessage("Added $slug")
@@ -246,6 +255,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
       _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
     }
     emitMessage("Removed $repoSlug")
   }

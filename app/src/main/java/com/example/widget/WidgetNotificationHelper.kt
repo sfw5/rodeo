@@ -155,7 +155,7 @@ object WidgetNotificationHelper {
     ensureChannels(context)
     val installIntent =
       Intent(context, InstallTrampolineActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
         putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
         putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
       }

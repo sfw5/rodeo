@@ -222,4 +222,61 @@ class ZipExtractionEngineTest {
     assertEquals("NEW", itemReady.badgeText)
     assertTrue(itemReady.detailText.startsWith("NEW"))
   }
+
+  @Test
+  fun `reconcileWithDevicePackages marks staged non-installed APK as NEW and tracks artifactId`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val stagedApk = File(context.cacheDir, "custom_launcher_r99.apk").apply { writeText("apk-bytes-99") }
+    val sha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
+    assertTrue(sha.length == 64)
+
+    // Same versionCode/versionName as host app, but different package/hash -> NOT installed
+    assertFalse(
+      ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = context.packageName,
+        requiredVersionCode = 1L,
+        requiredVersionName = "1.0",
+        stagedApkSha256 = sha,
+        stagedApkFile = stagedApk,
+      ),
+    )
+
+    // Tracking includes artifactId so workflow re-runs are detected as new
+    WidgetSyncEngine.markRunDownloaded(context, "owner/custom-launcher", runId = 1001L, artifactId = 2001L)
+    assertTrue(WidgetSyncEngine.hasRunBeenDownloaded(context, "owner/custom-launcher", runId = 1001L, artifactId = 2001L))
+    assertFalse(WidgetSyncEngine.hasRunBeenDownloaded(context, "owner/custom-launcher", runId = 1001L, artifactId = 2002L))
+
+    // Even if item was marked INSTALLED, reconciling against missing package flips it back to STAGED + NEW
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/custom-launcher"))
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "owner/custom-launcher",
+              runId = 1001L,
+              runNumber = 99,
+              artifactId = 2002L,
+              stage = WidgetRepoStage.INSTALLED,
+              progressPercent = 100,
+              badgeText = "INSTALLED",
+              stagedApkPath = stagedApk.absolutePath,
+              apkPackageName = "com.custom.launcher.test",
+              apkVersionName = "1.0",
+              apkVersionCode = 1L,
+              apkSha256 = sha,
+            ),
+          ),
+      ),
+    )
+
+    val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
+    val item = reconciled.repos.first()
+    assertEquals(WidgetRepoStage.STAGED, item.stage)
+    assertEquals("NEW", item.badgeText)
+    assertTrue(item.detailText.startsWith("NEW"))
+    stagedApk.delete()
+  }
 }

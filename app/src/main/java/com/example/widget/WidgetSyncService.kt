@@ -32,10 +32,19 @@ class WidgetSyncService : Service() {
     object : BroadcastReceiver() {
       override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
-        if (action != Intent.ACTION_PACKAGE_ADDED && action != Intent.ACTION_PACKAGE_REPLACED) return
         val pkgName = intent.data?.schemeSpecificPart ?: return
-        scope.launch {
-          WidgetSyncEngine.markPackageInstalled(applicationContext, pkgName)
+        when (action) {
+          Intent.ACTION_PACKAGE_ADDED, Intent.ACTION_PACKAGE_REPLACED -> {
+            scope.launch {
+              WidgetSyncEngine.markPackageInstalled(applicationContext, pkgName)
+            }
+          }
+          Intent.ACTION_PACKAGE_REMOVED, Intent.ACTION_PACKAGE_FULLY_REMOVED -> {
+            if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
+            scope.launch {
+              WidgetSyncEngine.reconcileWithDevicePackages(applicationContext)
+            }
+          }
         }
       }
     }
@@ -169,6 +178,8 @@ class WidgetSyncService : Service() {
       IntentFilter().apply {
         addAction(Intent.ACTION_PACKAGE_ADDED)
         addAction(Intent.ACTION_PACKAGE_REPLACED)
+        addAction(Intent.ACTION_PACKAGE_REMOVED)
+        addAction(Intent.ACTION_PACKAGE_FULLY_REMOVED)
         addDataScheme("package")
       }
     runCatching {

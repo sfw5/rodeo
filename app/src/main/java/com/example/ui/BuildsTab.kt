@@ -489,13 +489,29 @@ private fun ReadyToInstallCard(
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
       Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-          text = item.repoSlug,
-          style = MaterialTheme.typography.titleMedium,
-          color = MaterialTheme.colorScheme.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = statusColors.warningContainer,
+          ) {
+            Text(
+              text = "NEW",
+              style = MaterialTheme.typography.labelSmall,
+              color = statusColors.warning,
+              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+          }
+          Text(
+            text = item.repoSlug,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
         val pkgLine =
           buildList {
             if (item.runNumber > 0) add("#${item.runNumber}")

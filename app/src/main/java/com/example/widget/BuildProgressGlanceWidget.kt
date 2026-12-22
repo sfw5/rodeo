@@ -51,7 +51,8 @@ class BuildProgressGlanceWidget : GlanceAppWidget() {
   override val sizeMode: SizeMode = SizeMode.Single
 
   override suspend fun provideGlance(context: Context, id: GlanceId) {
-    val snapshot = WidgetSyncEngine.loadSnapshot(context)
+    WidgetPeriodicSyncJobService.ensureScheduled(context)
+    val snapshot = WidgetSyncEngine.reconcileWithDevicePackages(context)
     provideContent {
       GlanceTheme {
         BuildProgressWidgetContent(context = context, snapshot = snapshot)
@@ -255,18 +256,88 @@ private fun BuildProgressWidgetContent(
                   maxLines = 1,
                   modifier = GlanceModifier.defaultWeight(),
                 )
-                Spacer(modifier = GlanceModifier.width(8.dp))
-                Box(
-                  modifier =
-                    GlanceModifier.cornerRadius(8.dp)
-                      .background(chipBg)
-                      .padding(horizontal = 7.dp, vertical = 2.dp),
-                ) {
-                  Text(
-                    text = item.badgeText,
-                    style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                    maxLines = 1,
-                  )
+                Spacer(modifier = GlanceModifier.width(6.dp))
+                if (item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
+                  Box(
+                    modifier =
+                      GlanceModifier.cornerRadius(8.dp)
+                        .background(chipBg)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                  ) {
+                    Text(
+                      text = "NEW",
+                      style = TextStyle(color = amber, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                    )
+                  }
+                  Spacer(modifier = GlanceModifier.width(4.dp))
+                  Box(
+                    modifier =
+                      GlanceModifier.cornerRadius(8.dp)
+                        .background(primaryBtnBg)
+                        .clickable(
+                          actionStartActivity(
+                            installApkIntent(context, item.stagedApkPath, item.stagedFolderPath),
+                          ),
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                  ) {
+                    Text(
+                      text = "Install",
+                      style = TextStyle(color = onPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                    )
+                  }
+                } else if (item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()) {
+                  Box(
+                    modifier =
+                      GlanceModifier.cornerRadius(8.dp)
+                        .background(chipBg)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                  ) {
+                    Text(
+                      text = "NEW",
+                      style = TextStyle(color = amber, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                    )
+                  }
+                  Spacer(modifier = GlanceModifier.width(4.dp))
+                  Box(
+                    modifier =
+                      GlanceModifier.cornerRadius(8.dp)
+                        .background(primaryBtnBg)
+                        .clickable(
+                          actionStartService(
+                            intent =
+                              serviceIntent(
+                                context = context,
+                                action = WidgetSyncService.ACTION_DOWNLOAD_REPO,
+                                repoSlug = item.repoSlug,
+                              ),
+                            isForegroundService = true,
+                          ),
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                  ) {
+                    Text(
+                      text = "Get",
+                      style = TextStyle(color = onPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                    )
+                  }
+                } else {
+                  Box(
+                    modifier =
+                      GlanceModifier.cornerRadius(8.dp)
+                        .background(chipBg)
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                  ) {
+                    Text(
+                      text = item.badgeText,
+                      style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                      maxLines = 1,
+                    )
+                  }
                 }
               }
 
@@ -308,7 +379,7 @@ private fun openAppIntent(context: Context): Intent =
 
 private fun installApkIntent(context: Context, apkPath: String, folderPath: String): Intent =
   Intent(context, InstallTrampolineActivity::class.java).apply {
-    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
     putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, apkPath)
     if (folderPath.isNotBlank()) {
       putExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH, folderPath)
