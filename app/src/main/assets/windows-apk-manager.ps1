@@ -1,19 +1,26 @@
 <#
   Windows APK Manager (Archive Watcher Companion)
+  Native Windows Forms GUI (Windows PowerShell 5.1 & PowerShell 7+, zero extra installs).
   Shares the exact same repos.conf format as Archive Watcher (Android) and Termux.
-  Downloads the latest passing GitHub Actions APK artifacts, compares exact SHA-256
-  against APKs installed on your phone over ADB (USB or Wi-Fi), and pushes updates.
+  Supports:
+    - Multi-device checklist (USB & Wi-Fi ADB)
+    - Wireless Device Pairing dialog (adb pair + adb connect)
+    - Exact APK SHA-256 comparison against each checked device (ignores static versionCode/versionName)
+    - One-click Install All to all checked devices
 #>
 param(
   [string]$SyncRepo = "",
   [string]$SyncPath = "repos.conf",
   [string]$Device = "",
-  [switch]$AutoInstall
+  [switch]$AutoInstall,
+  [switch]$Headless
 )
 
 $ErrorActionPreference = "Stop"
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 
 $ConfigDir = Join-Path $env:USERPROFILE ".config\gh-android-watcher"
 $CacheDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
@@ -26,12 +33,7 @@ $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
 
 New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
 
-function Write-Header([string]$Text) {
-  Write-Host ""
-  Write-Host "=================================================" -ForegroundColor Cyan
-  Write-Host "  $Text" -ForegroundColor White
-  Write-Host "=================================================" -ForegroundColor Cyan
-}
+#region Shared helpers (GitHub, repos.conf, APK, ADB)
 
 function Load-JsonMap([string]$Path) {
   $map = @{}
@@ -71,7 +73,7 @@ function Extract-RepoSlug([string]$Raw) {
   return $null
 }
 
-function Get-GitHubToken {
+function Read-SavedToken {
   $t = Normalize-Token $env:GITHUB_TOKEN
   if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
@@ -84,10 +86,15 @@ function Get-GitHubToken {
     $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
     if (-not [string]::IsNullOrWhiteSpace($fTok)) { return $fTok }
   }
-  $entered = Read-Host "Enter GitHub Personal Access Token (repo scope)"
-  $clean = Normalize-Token $entered
+  return ""
+}
+
+function Save-TokenValue([string]$Raw) {
+  $clean = Normalize-Token $Raw
   if (-not [string]::IsNullOrWhiteSpace($clean)) {
     Set-Content -Path $TokenFile -Value $clean -Encoding ASCII -NoNewline
+  } elseif (Test-Path $TokenFile) {
+    Remove-Item -Path $TokenFile -Force -ErrorAction SilentlyContinue
   }
   return $clean
 }
@@ -97,7 +104,7 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
   $headers = @{
     "Accept"        = "application/vnd.github+json"
     "Authorization" = "Bearer $Token"
-    "User-Agent"    = "ArchiveWatcher-Windows/1.0"
+    "User-Agent"    = "ArchiveWatcher-Windows/1.1"
   }
   $params = @{
     Uri     = $url
@@ -145,20 +152,24 @@ function Format-ReposConf([string[]]$Repos) {
 function Pull-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path) {
   $cleanRepo = Extract-RepoSlug $RepoSlug
   if ([string]::IsNullOrWhiteSpace($cleanRepo)) { throw "Invalid shared repo slug: $RepoSlug" }
-  $encodedPath = ($Path.TrimStart('/') -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+  $cleanPath = ($Path.TrimStart('/'))
+  if ([string]::IsNullOrWhiteSpace($cleanPath)) { $cleanPath = "repos.conf" }
+  $encodedPath = ($cleanPath -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
   $resp = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token
   $b64 = ($resp.content -replace '\s', '')
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
   $repos = Parse-ReposConf $text
   Set-Content -Path $ReposFile -Value (Format-ReposConf $repos) -Encoding UTF8 -NoNewline
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $Path.TrimStart('/') }
+  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $cleanPath }
   return ,$repos
 }
 
 function Push-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path, [string[]]$Repos) {
   $cleanRepo = Extract-RepoSlug $RepoSlug
   if ([string]::IsNullOrWhiteSpace($cleanRepo)) { throw "Invalid shared repo slug: $RepoSlug" }
-  $encodedPath = ($Path.TrimStart('/') -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
+  $cleanPath = ($Path.TrimStart('/'))
+  if ([string]::IsNullOrWhiteSpace($cleanPath)) { $cleanPath = "repos.conf" }
+  $encodedPath = ($cleanPath -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
   $existingSha = $null
   try {
     $existing = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token
@@ -174,7 +185,7 @@ function Push-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path, [str
     $payload["sha"] = $existingSha
   }
   Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token -Method "PUT" -Body $payload | Out-Null
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $Path.TrimStart('/') }
+  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $cleanPath }
 }
 
 function Find-Adb {
@@ -190,28 +201,32 @@ function Find-Adb {
   return $null
 }
 
-function Select-AdbDevice([string]$Adb, [string]$Preferred) {
-  if (-not $Adb) { return $null }
-  $lines = & $Adb devices 2>$null | Select-Object -Skip 1
-  $devices = @()
+function Get-ConnectedAdbDevices([string]$Adb) {
+  $list = New-Object System.Collections.Generic.List[hashtable]
+  if (-not $Adb) { return $list }
+  $lines = @(& $Adb devices -l 2>$null | Select-Object -Skip 1)
   foreach ($l in $lines) {
-    if ($l -match '^(\S+)\s+device$') {
-      $devices += $matches[1]
+    if ($l -match '^(\S+)\s+device\b(.*)$') {
+      $serial = $matches[1]
+      $meta = $matches[2]
+      $model = ""
+      if ($meta -match 'model:(\S+)') { $model = ($matches[1] -replace '_', ' ') }
+      $abi = ((& $Adb -s $serial shell getprop ro.product.cpu.abi 2>$null) -join "").Trim()
+      if (-not $model) {
+        $model = ((& $Adb -s $serial shell getprop ro.product.model 2>$null) -join "").Trim()
+      }
+      if (-not $model) { $model = "Android Device" }
+      $connType = if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$' -or $serial -match '_adb-tls-connect\._tcp') { "Wi-Fi" } else { "USB" }
+      $list.Add(@{
+        serial = $serial
+        model  = $model
+        abi    = $abi
+        type   = $connType
+        label  = "$model [$connType] · $serial" + $(if ($abi) { " ($abi)" } else { "" })
+      })
     }
   }
-  if ($devices.Count -eq 0) { return $null }
-  if ($Preferred -and ($devices -contains $Preferred)) { return $Preferred }
-  if ($devices.Count -eq 1) { return $devices[0] }
-  Write-Host "`nConnected Android devices:" -ForegroundColor Cyan
-  for ($i = 0; $i -lt $devices.Count; $i++) {
-    Write-Host "  [$($i + 1)] $($devices[$i])"
-  }
-  $pick = Read-Host "Select device number (default 1)"
-  $idx = 0
-  if ([int]::TryParse($pick, [ref]$idx) -and $idx -ge 1 -and $idx -le $devices.Count) {
-    return $devices[$idx - 1]
-  }
-  return $devices[0]
+  return $list
 }
 
 function Get-FileSha256Lower([string]$Path) {
@@ -238,7 +253,7 @@ function Score-Artifact([string]$Name, [string]$RepoSlug) {
 }
 
 function Pick-BestApk([string]$Folder, [string]$Abi) {
-  $apks = Get-ChildItem -Path $Folder -Recurse -File -Filter "*.apk" | Sort-Object FullName
+  $apks = @(Get-ChildItem -Path $Folder -Recurse -File -Filter "*.apk" | Sort-Object FullName)
   if ($apks.Count -eq 0) { return $null }
   if ($apks.Count -eq 1) { return $apks[0].FullName }
   $abiLow = ($Abi | Out-String).Trim().ToLowerInvariant()
@@ -270,7 +285,6 @@ function Read-ApkPackageName([string]$ApkPath) {
     $pkg = (& apkanalyzer manifest application-id $ApkPath 2>$null) -join ""
     if ($pkg.Trim()) { return $pkg.Trim() }
   }
-  # Fallback binary AndroidManifest.xml string pool reader (zero external tools required)
   try {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ApkPath)
     try {
@@ -320,7 +334,7 @@ function Read-ApkPackageName([string]$ApkPath) {
 
 function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  $paths = (& $Adb -s $Serial shell pm path $Pkg 2>$null) -split "`r?`n" | Where-Object { $_ -like "package:*" }
+  $paths = @((& $Adb -s $Serial shell pm path $Pkg 2>$null) -split "`r?`n" | Where-Object { $_ -like "package:*" })
   $basePath = ($paths | Where-Object { $_ -match '/base\.apk$' } | Select-Object -First 1)
   if (-not $basePath) { $basePath = ($paths | Select-Object -First 1) }
   if (-not $basePath) { return "" }
@@ -351,11 +365,9 @@ function Load-RepoList([string]$Token, [string]$ActiveSyncRepo, [string]$ActiveS
     try {
       $pulled = Pull-SharedRepos -Token $Token -RepoSlug $ActiveSyncRepo -Path $ActiveSyncPath
       if ($pulled.Count -gt 0) {
-        return @{ repos = $pulled; source = "GitHub:$ActiveSyncRepo/$ActiveSyncPath" }
+        return @{ repos = $pulled; source = "GitHub:${ActiveSyncRepo}/${ActiveSyncPath}" }
       }
-    } catch {
-      Write-Host "  [WARN] Could not pull shared repos.conf: $($_.Exception.Message)" -ForegroundColor Yellow
-    }
+    } catch {}
   }
   $discovered = @()
   try {
@@ -363,287 +375,859 @@ function Load-RepoList([string]$Token, [string]$ActiveSyncRepo, [string]$ActiveS
     foreach ($r in $apiRepos) {
       if ($r.full_name) { $discovered += $r.full_name }
     }
-  } catch {
-    Write-Host "  [ERR] Failed to list GitHub repos: $($_.Exception.Message)" -ForegroundColor Red
-  }
+  } catch {}
   return @{ repos = $discovered; source = "GitHub API (latest 100 pushed)" }
 }
 
-Write-Header "WINDOWS APK MANAGER (Archive Watcher Companion)"
+function Compare-BuildWithDevices {
+  param(
+    [string]$Repo,
+    [string]$Pkg,
+    [string]$ApkSha,
+    [string]$Adb,
+    $TargetDevices,
+    [hashtable]$InstalledDb
+  )
+  if ($null -eq $TargetDevices -or $TargetDevices.Count -eq 0) {
+    $rec = if ($InstalledDb.ContainsKey($Repo)) { $InstalledDb[$Repo] } else { $null }
+    $lastSha = if ($rec -and $rec.sha) { $rec.sha } else { "" }
+    if ($lastSha -and $lastSha -eq $ApkSha) {
+      return @{ status = "SAME"; detail = "Matches cached SHA ($($ApkSha.Substring(0,8)))"; targets = @() }
+    }
+    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) · select device"; targets = @() }
+  }
 
-$Token = Get-GitHubToken
-if ([string]::IsNullOrWhiteSpace($Token)) {
-  Write-Host "[!] A GitHub token is required." -ForegroundColor Red
-  exit 1
+  $needed = New-Object System.Collections.Generic.List[hashtable]
+  $sameCount = 0
+  foreach ($dev in $TargetDevices) {
+    $serial = $dev.serial
+    $devSha = Get-DeviceApkSha256 -Adb $Adb -Serial $serial -Pkg $Pkg
+    $devKey = "${serial}|${Repo}"
+    $rec = if ($InstalledDb.ContainsKey($devKey)) { $InstalledDb[$devKey] } elseif ($InstalledDb.ContainsKey($Repo)) { $InstalledDb[$Repo] } else { $null }
+    $lastSha = if ($rec -and $rec.sha) { $rec.sha } else { "" }
+    if ($devSha) {
+      if ($devSha -eq $ApkSha) { $sameCount++ }
+      else { $needed.Add($dev) }
+    } elseif ($lastSha -and $lastSha -eq $ApkSha) {
+      $sameCount++
+    } else {
+      $needed.Add($dev)
+    }
+  }
+
+  if ($needed.Count -eq 0) {
+    return @{ status = "SAME"; detail = "Matches all $sameCount selected device(s)"; targets = @() }
+  }
+  $tag = if ($sameCount -gt 0) { "DIFF" } else { "NEW" }
+  $detail = "$($needed.Count)/$($TargetDevices.Count) device(s) need update ($($ApkSha.Substring(0,8)))"
+  return @{ status = $tag; detail = $detail; targets = $needed.ToArray() }
 }
+
+function Sync-BuildsData {
+  param(
+    [string]$Token,
+    [string[]]$Repos,
+    [string]$Adb,
+    $TargetDevices,
+    [hashtable]$InstalledDb,
+    [hashtable]$ArtifactCache,
+    [scriptblock]$OnProgress
+  )
+  $results = New-Object System.Collections.Generic.List[hashtable]
+  $preferredAbi = ""
+  if ($null -ne $TargetDevices -and $TargetDevices.Count -gt 0 -and $TargetDevices[0].abi) {
+    $preferredAbi = $TargetDevices[0].abi
+  }
+
+  for ($i = 0; $i -lt $Repos.Count; $i++) {
+    $repo = $Repos[$i]
+    if ($OnProgress) { & $OnProgress "Checking ($($i + 1)/$($Repos.Count)): $repo" ($i) ($Repos.Count) }
+    $entry = @{
+      repo     = $repo
+      run      = ""
+      status   = "IDLE"
+      detail   = ""
+      pkg      = ""
+      sha      = ""
+      artId    = ""
+      apkPath  = ""
+      targets  = @()
+    }
+    $runs = $null
+    try {
+      $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=6" -Token $Token
+    } catch {
+      $entry.status = "FAILED"
+      $entry.detail = "Could not fetch workflow runs"
+      $results.Add($entry)
+      continue
+    }
+    $latest = $runs.workflow_runs | Select-Object -First 1
+    if ($null -eq $latest) {
+      $entry.status = "IDLE"
+      $entry.detail = "No workflow runs"
+      $results.Add($entry)
+      continue
+    }
+    $entry.run = "#$($latest.run_number)"
+    if ($latest.status -ne "completed") {
+      $entry.status = "BUILDING"
+      $entry.detail = "$($latest.head_branch) · $($latest.status)"
+    } elseif ($latest.conclusion -ne "success") {
+      $entry.status = "FAILED"
+      $entry.detail = "$($latest.head_branch) · $($latest.conclusion)"
+    }
+
+    $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)
+    $chosenRun = $null
+    $chosenArt = $null
+    foreach ($cand in $passing) {
+      try {
+        $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=30" -Token $Token
+        $scored = @(
+          $artsResp.artifacts |
+            Where-Object { -not $_.expired } |
+            ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } |
+            Where-Object { $_.score -gt 0 } |
+            Sort-Object -Property score -Descending
+        )
+        if ($scored.Count -gt 0) {
+          $chosenRun = $cand
+          $chosenArt = $scored[0].art
+          break
+        }
+      } catch {}
+    }
+
+    if ($null -eq $chosenArt) {
+      if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
+      $results.Add($entry)
+      continue
+    }
+
+    $entry.run = "#$($chosenRun.run_number)"
+    $entry.artId = "$($chosenArt.id)"
+    $cacheKey = "$repo|$($chosenArt.id)"
+    $apkPath = ""
+    $apkSha = ""
+    $pkgName = ""
+    if ($ArtifactCache.ContainsKey($cacheKey)) {
+      $c = $ArtifactCache[$cacheKey]
+      if ($c.apkPath -and (Test-Path $c.apkPath)) {
+        $apkPath = $c.apkPath
+        $apkSha = $c.sha
+        $pkgName = $c.pkg
+      }
+    }
+
+    if (-not $apkPath) {
+      if ($OnProgress) { & $OnProgress "Downloading $($chosenArt.name) ($repo)..." ($i) ($Repos.Count) }
+      $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
+      $zipPath = Join-Path $tmpDir "artifact.zip"
+      New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+      try {
+        Invoke-WebRequest -Uri $chosenArt.archive_download_url -Headers @{
+          "Accept"        = "application/vnd.github+json"
+          "Authorization" = "Bearer $Token"
+          "User-Agent"    = "ArchiveWatcher-Windows/1.1"
+        } -OutFile $zipPath -UseBasicParsing
+        $extractDir = Join-Path $tmpDir "out"
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+        $bestApk = Pick-BestApk -Folder $extractDir -Abi $preferredAbi
+        if ($bestApk) {
+          $safeRepo = $repo -replace '[/\\:]', '_'
+          $apkName = "${safeRepo}_run$($chosenRun.run_number)_$([IO.Path]::GetFileName($bestApk))"
+          $apkPath = Join-Path $OutDir $apkName
+          Copy-Item -Path $bestApk -Destination $apkPath -Force
+          $apkSha = Get-FileSha256Lower $apkPath
+          $pkgName = Read-ApkPackageName $apkPath
+          $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
+          Save-JsonMap $ArtifactCacheFile $ArtifactCache
+        }
+      } catch {
+        $entry.status = "FAILED"
+        $entry.detail = "Download failed"
+        $results.Add($entry)
+        continue
+      } finally {
+        Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    if (-not $apkPath -or -not (Test-Path $apkPath)) {
+      $entry.detail = "No .apk inside artifact"
+      $results.Add($entry)
+      continue
+    }
+    if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
+    $entry.apkPath = $apkPath
+    $entry.sha = $apkSha
+    $entry.pkg = $pkgName
+
+    $cmp = Compare-BuildWithDevices -Repo $repo -Pkg $pkgName -ApkSha $apkSha -Adb $Adb -TargetDevices $TargetDevices -InstalledDb $InstalledDb
+    if ($entry.status -ne "BUILDING") {
+      $entry.status = $cmp.status
+    }
+    $entry.detail = $cmp.detail
+    $entry.targets = $cmp.targets
+    $results.Add($entry)
+  }
+  return $results
+}
+
+function Install-BuildsToDevices {
+  param(
+    [string]$Adb,
+    $BuildItems,
+    $SelectedDevices,
+    [hashtable]$InstalledDb,
+    [scriptblock]$OnProgress
+  )
+  $okCount = 0
+  $failCount = 0
+  $pending = @($BuildItems | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF") -and $_.apkPath -and (Test-Path $_.apkPath) })
+  $totalSteps = $pending.Count * $SelectedDevices.Count
+  $step = 0
+  foreach ($item in $pending) {
+    foreach ($dev in $SelectedDevices) {
+      $step++
+      $serial = $dev.serial
+      if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
+      $out = (& $Adb -s $serial install -r -d $item.apkPath 2>&1) -join " "
+      if ($LASTEXITCODE -eq 0) {
+        $okCount++
+        $rec = @{
+          pkg     = $item.pkg
+          run     = $item.run
+          artId   = $item.artId
+          sha     = $item.sha
+          apkPath = $item.apkPath
+        }
+        $InstalledDb["${serial}|$($item.repo)"] = $rec
+        $InstalledDb[$item.repo] = $rec
+        Save-JsonMap $InstalledDbFile $InstalledDb
+      } else {
+        $failCount++
+        if ($OnProgress) { & $OnProgress "Failed on $($dev.model): $($out.Trim())" $step $totalSteps }
+      }
+    }
+  }
+  return @{ ok = $okCount; failed = $failCount }
+}
+
+#endregion
+
+#region Headless CLI mode (for scripts / automation)
 
 $SyncCfg = Load-JsonMap $SyncCfgFile
 if (-not $SyncRepo -and $SyncCfg.ContainsKey("repo")) { $SyncRepo = $SyncCfg["repo"] }
 if ($SyncCfg.ContainsKey("path") -and $SyncPath -eq "repos.conf") { $SyncPath = $SyncCfg["path"] }
 
-$Adb = Find-Adb
-$Serial = Select-AdbDevice -Adb $Adb -Preferred $Device
-$DeviceAbi = ""
-if ($Adb -and $Serial) {
-  $DeviceAbi = ((& $Adb -s $Serial shell getprop ro.product.cpu.abi 2>$null) -join "").Trim()
-  Write-Host "  Phone  : $Serial (ABI: $DeviceAbi)" -ForegroundColor Green
-} elseif (-not $Adb) {
-  Write-Host "  Phone  : adb.exe not found (install Android Platform Tools to push APKs)" -ForegroundColor Yellow
-} else {
-  Write-Host "  Phone  : No device connected (connect USB or use [c] Wi-Fi ADB)" -ForegroundColor Yellow
-}
-
-$InstalledDb = Load-JsonMap $InstalledDbFile
-$ArtifactCache = Load-JsonMap $ArtifactCacheFile
-
-$Loaded = Load-RepoList -Token $Token -ActiveSyncRepo $SyncRepo -ActiveSyncPath $SyncPath
-$Repos = $Loaded.repos
-Write-Host "  Source : $($Loaded.source) ($($Repos.Count) repos)" -ForegroundColor DarkGray
-Write-Host "  Output : $OutDir" -ForegroundColor DarkGray
-if ($SyncRepo) {
-  Write-Host "  Shared : https://github.com/$SyncRepo/blob/HEAD/$SyncPath" -ForegroundColor DarkGray
-}
-
-$Outdated = New-Object System.Collections.Generic.List[hashtable]
-$LinksList = New-Object System.Collections.Generic.List[hashtable]
-$SameCount = 0
-$FailCount = 0
-
-for ($i = 0; $i -lt $Repos.Count; $i++) {
-  $repo = $Repos[$i]
-  Write-Host "`n[$($i + 1)/$($Repos.Count)] $repo" -ForegroundColor White
-  Write-Host "  Repo   : https://github.com/$repo" -ForegroundColor DarkGray
-  $runs = $null
-  try {
-    $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=6" -Token $Token
-  } catch {
-    Write-Host "  Status : [ERR] Could not fetch workflow runs" -ForegroundColor Red
-    $FailCount++
-    continue
+if ($Headless -or $AutoInstall) {
+  $tok = Read-SavedToken
+  if ([string]::IsNullOrWhiteSpace($tok)) {
+    Write-Host "[!] Set GITHUB_TOKEN or save token in $TokenFile" -ForegroundColor Red
+    exit 1
   }
-  $latest = $runs.workflow_runs | Select-Object -First 1
-  if ($null -eq $latest) {
-    Write-Host "  Status : [--] No workflow runs" -ForegroundColor DarkGray
-    continue
+  $adbExe = Find-Adb
+  $devs = Get-ConnectedAdbDevices -Adb $adbExe
+  if ($Device) {
+    $devs = @($devs | Where-Object { $_.serial -eq $Device })
   }
-  if ($latest.status -ne "completed") {
-    Write-Host "  Status : [..] BUILDING #$($latest.run_number) ($($latest.head_branch))" -ForegroundColor Yellow
-  } elseif ($latest.conclusion -ne "success") {
-    Write-Host "  Status : [X] FAILED #$($latest.run_number) ($($latest.conclusion)) - $($latest.html_url)" -ForegroundColor Red
-    $FailCount++
-  } else {
-    Write-Host "  Status : [OK] PASSED #$($latest.run_number) ($($latest.head_branch))" -ForegroundColor Green
+  $loaded = Load-RepoList -Token $tok -ActiveSyncRepo $SyncRepo -ActiveSyncPath $SyncPath
+  $instDb = Load-JsonMap $InstalledDbFile
+  $artCache = Load-JsonMap $ArtifactCacheFile
+  $builds = Sync-BuildsData -Token $tok -Repos $loaded.repos -Adb $adbExe -TargetDevices $devs -InstalledDb $instDb -ArtifactCache $artCache -OnProgress {
+    param($msg, $cur, $tot)
+    Write-Host $msg -ForegroundColor DarkGray
   }
-
-  $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)
-  $chosenRun = $null
-  $chosenArt = $null
-  foreach ($cand in $passing) {
-    try {
-      $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=30" -Token $Token
-      $scored = @(
-        $artsResp.artifacts |
-          Where-Object { -not $_.expired } |
-          ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } |
-          Where-Object { $_.score -gt 0 } |
-          Sort-Object -Property score -Descending
-      )
-      if ($scored.Count -gt 0) {
-        $chosenRun = $cand
-        $chosenArt = $scored[0].art
-        break
-      }
-    } catch {}
+  foreach ($b in $builds) {
+    Write-Host ("[{0,-8}] {1} {2} - {3}" -f $b.status, $b.repo, $b.run, $b.detail)
   }
-
-  if ($null -eq $chosenArt) {
-    Write-Host "  Verify : No active APK artifacts in recent passing builds" -ForegroundColor DarkGray
-    continue
-  }
-
-  $artLink = "https://github.com/$repo/actions/runs/$($chosenRun.id)/artifacts/$($chosenArt.id)"
-  Write-Host "  Android: $artLink" -ForegroundColor DarkCyan
-  $LinksList.Add(@{ repo = $repo; run = $chosenRun.run_number; artifact = $artLink; logs = $chosenRun.html_url })
-
-  $cacheKey = "$repo|$($chosenArt.id)"
-  $apkPath = ""
-  $apkSha = ""
-  $pkgName = ""
-  if ($ArtifactCache.ContainsKey($cacheKey)) {
-    $c = $ArtifactCache[$cacheKey]
-    if ($c.apkPath -and (Test-Path $c.apkPath)) {
-      $apkPath = $c.apkPath
-      $apkSha = $c.sha
-      $pkgName = $c.pkg
+  if ($AutoInstall -and $adbExe -and $devs.Count -gt 0) {
+    $res = Install-BuildsToDevices -Adb $adbExe -BuildItems $builds -SelectedDevices $devs -InstalledDb $instDb -OnProgress {
+      param($msg, $cur, $tot)
+      Write-Host $msg -ForegroundColor Cyan
     }
+    Write-Host "Installed: $($res.ok) | Failed: $($res.failed)" -ForegroundColor Green
   }
-
-  if (-not $apkPath) {
-    Write-Host "  Fetch  : Downloading $($chosenArt.name) (#$($chosenRun.run_number))..." -ForegroundColor Cyan
-    $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
-    $zipPath = Join-Path $tmpDir "artifact.zip"
-    New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-    try {
-      Invoke-WebRequest -Uri $chosenArt.archive_download_url -Headers @{
-        "Accept"        = "application/vnd.github+json"
-        "Authorization" = "Bearer $Token"
-        "User-Agent"    = "ArchiveWatcher-Windows/1.0"
-      } -OutFile $zipPath -UseBasicParsing
-      $extractDir = Join-Path $tmpDir "out"
-      [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-      $bestApk = Pick-BestApk -Folder $extractDir -Abi $DeviceAbi
-      if ($bestApk) {
-        $safeRepo = $repo -replace '[/\\:]', '_'
-        $apkName = "${safeRepo}_run$($chosenRun.run_number)_$([IO.Path]::GetFileName($bestApk))"
-        $apkPath = Join-Path $OutDir $apkName
-        Copy-Item -Path $bestApk -Destination $apkPath -Force
-        $apkSha = Get-FileSha256Lower $apkPath
-        $pkgName = Read-ApkPackageName $apkPath
-        $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
-        Save-JsonMap $ArtifactCacheFile $ArtifactCache
-      }
-    } catch {
-      Write-Host "  [ERR] Download failed: $($_.Exception.Message)" -ForegroundColor Red
-      $FailCount++
-    } finally {
-      Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-  }
-
-  if (-not $apkPath -or -not (Test-Path $apkPath)) {
-    Write-Host "  Verify : No APK found in artifact" -ForegroundColor Yellow
-    continue
-  }
-
-  if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
-  $rec = if ($InstalledDb.ContainsKey($repo)) { $InstalledDb[$repo] } else { $null }
-  $effPkg = if ($pkgName) { $pkgName } elseif ($rec -and $rec.pkg) { $rec.pkg } else { "" }
-  $devSha = Get-DeviceApkSha256 -Adb $Adb -Serial $Serial -Pkg $effPkg
-  $lastSha = if ($rec -and $rec.sha) { $rec.sha } else { "" }
-  $lastRun = if ($rec -and $rec.run) { $rec.run } else { "" }
-
-  $isDiff = $false
-  if ($devSha) {
-    if ($devSha -eq $apkSha) {
-      Write-Host "  Verify : [SAME] Matches phone APK ($($apkSha.Substring(0, 8)))" -ForegroundColor Green
-      $SameCount++
-    } else {
-      Write-Host "  Verify : [DIFF] Phone $($devSha.Substring(0, 8)) -> Build $($apkSha.Substring(0, 8))" -ForegroundColor Yellow
-      $isDiff = $true
-    }
-  } elseif ($lastSha -and ($lastSha -eq $apkSha)) {
-    Write-Host "  Verify : [SAME] Matches last pushed #$lastRun ($($apkSha.Substring(0, 8)))" -ForegroundColor Green
-    $SameCount++
-  } elseif (-not $lastSha) {
-    Write-Host "  Verify : [NEW] Ready (#$($chosenRun.run_number), SHA $($apkSha.Substring(0, 8)))" -ForegroundColor Yellow
-    $isDiff = $true
-  } else {
-    Write-Host "  Verify : [DIFF] #$lastRun ($($lastSha.Substring(0, 8))) -> #$($chosenRun.run_number) ($($apkSha.Substring(0, 8)))" -ForegroundColor Yellow
-    $isDiff = $true
-  }
-
-  if ($isDiff) {
-    $Outdated.Add(@{
-      repo     = $repo
-      pkg      = $effPkg
-      run      = $chosenRun.run_number
-      artId    = $chosenArt.id
-      sha      = $apkSha
-      apkPath  = $apkPath
-      artLink  = $artLink
-    })
-  }
-}
-
-Write-Header "SUMMARY: Checked $($Repos.Count) | Same $SameCount | Outdated $($Outdated.Count) | Failed $FailCount"
-
-function Push-Updates {
-  param($Items, [string]$AdbExe, [string]$DevSerial, [hashtable]$Db)
-  if (-not $AdbExe) {
-    Write-Host "[!] adb.exe not found. Install Android SDK Platform Tools and re-run." -ForegroundColor Red
-    return
-  }
-  if (-not $DevSerial) {
-    Write-Host "[!] No Android phone connected over ADB." -ForegroundColor Red
-    return
-  }
-  $idx = 0
-  foreach ($it in $Items) {
-    $idx++
-    Write-Host "`n[$idx/$($Items.Count)] Installing $($it.repo) (#$($it.run)) -> $DevSerial..." -ForegroundColor Cyan
-    & $AdbExe -s $DevSerial install -r -d $it.apkPath
-    if ($LASTEXITCODE -eq 0) {
-      Write-Host "  [OK] Installed on phone!" -ForegroundColor Green
-      $Db[$it.repo] = @{
-        pkg     = $it.pkg
-        run     = $it.run
-        artId   = $it.artId
-        sha     = $it.sha
-        apkPath = $it.apkPath
-      }
-      Save-JsonMap $InstalledDbFile $Db
-    } else {
-      Write-Host "  [ERR] adb install failed (exit $LASTEXITCODE)" -ForegroundColor Red
-    }
-  }
-}
-
-if ($AutoInstall -and $Outdated.Count -gt 0) {
-  Push-Updates -Items $Outdated -AdbExe $Adb -DevSerial $Serial -Db $InstalledDb
   exit 0
 }
 
-Write-Host "`nActions:" -ForegroundColor White
-if ($Outdated.Count -gt 0) { Write-Host "  [u] Push & install all outdated builds ($($Outdated.Count)) via ADB" }
-Write-Host "  [p] Pull shared repos.conf from GitHub"
-Write-Host "  [s] Push current repos.conf to shared GitHub repo"
-Write-Host "  [c] Connect phone over Wi-Fi ADB (ip:port)"
-Write-Host "  [o] Open latest artifact link in browser"
-Write-Host "  [Enter] Exit"
+#endregion
 
-$choice = (Read-Host "Choose action").Trim().ToLowerInvariant()
-switch ($choice) {
-  "u" {
-    if ($Outdated.Count -gt 0) {
-      Push-Updates -Items $Outdated -AdbExe $Adb -DevSerial $Serial -Db $InstalledDb
+#region Native Windows Forms GUI
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:AdbPath = Find-Adb
+$script:Token = Read-SavedToken
+$script:SyncRepo = $SyncRepo
+$script:SyncPath = if ($SyncPath) { $SyncPath } else { "repos.conf" }
+$script:Devices = New-Object System.Collections.Generic.List[hashtable]
+$script:InstalledDb = Load-JsonMap $InstalledDbFile
+$script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
+$script:Builds = New-Object System.Collections.Generic.List[hashtable]
+$script:Repos = @()
+
+$BgDark = [System.Drawing.Color]::FromArgb(18, 22, 29)
+$CardDark = [System.Drawing.Color]::FromArgb(27, 33, 43)
+$Accent = [System.Drawing.Color]::FromArgb(90, 169, 255)
+$SuccessCol = [System.Drawing.Color]::FromArgb(72, 201, 134)
+$WarnCol = [System.Drawing.Color]::FromArgb(245, 184, 72)
+$ErrCol = [System.Drawing.Color]::FromArgb(242, 108, 108)
+$TextMain = [System.Drawing.Color]::FromArgb(236, 240, 246)
+$TextSub = [System.Drawing.Color]::FromArgb(156, 167, 184)
+
+$Form = New-Object System.Windows.Forms.Form
+$Form.Text = "Windows APK Manager — Archive Watcher"
+$Form.Size = New-Object System.Drawing.Size(920, 680)
+$Form.MinimumSize = New-Object System.Drawing.Size(760, 560)
+$Form.StartPosition = "CenterScreen"
+$Form.BackColor = $BgDark
+$Form.ForeColor = $TextMain
+$Form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
+function New-DarkButton([string]$Text, [int]$Width = 120, [System.Drawing.Color]$Bg = $CardDark) {
+  $btn = New-Object System.Windows.Forms.Button
+  $btn.Text = $Text
+  $btn.Width = $Width
+  $btn.Height = 34
+  $btn.FlatStyle = "Flat"
+  $btn.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(58, 69, 86)
+  $btn.BackColor = $Bg
+  $btn.ForeColor = $TextMain
+  $btn.Cursor = "Hand"
+  return $btn
+}
+
+# Header Panel
+$HeaderPanel = New-Object System.Windows.Forms.Panel
+$HeaderPanel.Dock = "Top"
+$HeaderPanel.Height = 68
+$HeaderPanel.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 8)
+$HeaderPanel.BackColor = $CardDark
+
+$TitleLabel = New-Object System.Windows.Forms.Label
+$TitleLabel.Text = "Windows APK Manager"
+$TitleLabel.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 15)
+$TitleLabel.ForeColor = $TextMain
+$TitleLabel.AutoSize = $true
+$TitleLabel.Location = New-Object System.Drawing.Point(16, 10)
+
+$SubtitleLabel = New-Object System.Windows.Forms.Label
+$SubtitleLabel.Text = "Shared Archive Watcher · Exact SHA-256 ADB Push"
+$SubtitleLabel.ForeColor = $TextSub
+$SubtitleLabel.AutoSize = $true
+$SubtitleLabel.Location = New-Object System.Drawing.Point(18, 39)
+
+$BtnSettings = New-DarkButton "Settings" 95
+$BtnPush = New-DarkButton "Push Repos" 105
+$BtnPull = New-DarkButton "Pull Repos" 105
+$BtnSync = New-DarkButton "Sync Builds" 115 ([System.Drawing.Color]::FromArgb(36, 98, 178))
+
+$HeaderButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+$HeaderButtons.Dock = "Right"
+$HeaderButtons.FlowDirection = "RightToLeft"
+$HeaderButtons.WrapContents = $false
+$HeaderButtons.AutoSize = $true
+$HeaderButtons.Padding = New-Object System.Windows.Forms.Padding(0, 8, 0, 0)
+$HeaderButtons.Controls.AddRange(@($BtnSettings, $BtnPush, $BtnPull, $BtnSync))
+
+$HeaderPanel.Controls.Add($TitleLabel)
+$HeaderPanel.Controls.Add($SubtitleLabel)
+$HeaderPanel.Controls.Add($HeaderButtons)
+
+# Target Devices Checklist + Pairing Panel
+$DevGroup = New-Object System.Windows.Forms.Panel
+$DevGroup.Dock = "Top"
+$DevGroup.Height = 148
+$DevGroup.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 6)
+$DevGroup.BackColor = $BgDark
+
+$DevTitle = New-Object System.Windows.Forms.Label
+$DevTitle.Text = "TARGET DEVICES (CHECK TO INSTALL)"
+$DevTitle.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5)
+$DevTitle.ForeColor = $Accent
+$DevTitle.AutoSize = $true
+$DevTitle.Location = New-Object System.Drawing.Point(16, 8)
+
+$DevList = New-Object System.Windows.Forms.CheckedListBox
+$DevList.Location = New-Object System.Drawing.Point(16, 28)
+$DevList.Size = New-Object System.Drawing.Size(700, 108)
+$DevList.Anchor = "Top,Left,Right"
+$DevList.CheckOnClick = $true
+$DevList.BackColor = $CardDark
+$DevList.ForeColor = $TextMain
+$DevList.BorderStyle = "FixedSingle"
+
+$DevEmptyLabel = New-Object System.Windows.Forms.Label
+$DevEmptyLabel.Text = "No ADB devices connected — plug in USB or click Pair Device."
+$DevEmptyLabel.ForeColor = $TextSub
+$DevEmptyLabel.AutoSize = $true
+$DevEmptyLabel.Location = New-Object System.Drawing.Point(26, 68)
+$DevEmptyLabel.BackColor = $CardDark
+
+$BtnPairDevice = New-DarkButton "Pair Device..." 148 ([System.Drawing.Color]::FromArgb(36, 98, 178))
+$BtnPairDevice.Location = New-Object System.Drawing.Point(736, 28)
+$BtnPairDevice.Anchor = "Top,Right"
+
+$BtnRefreshDevs = New-DarkButton "Refresh Devices" 148
+$BtnRefreshDevs.Location = New-Object System.Drawing.Point(736, 68)
+$BtnRefreshDevs.Anchor = "Top,Right"
+
+$BtnCheckAllDevs = New-DarkButton "Select All / None" 148
+$BtnCheckAllDevs.Location = New-Object System.Drawing.Point(736, 104)
+$BtnCheckAllDevs.Height = 32
+$BtnCheckAllDevs.Anchor = "Top,Right"
+
+$DevGroup.Controls.AddRange(@($DevTitle, $DevList, $DevEmptyLabel, $BtnPairDevice, $BtnRefreshDevs, $BtnCheckAllDevs))
+
+# Bottom Install All Bar (replaces the old list of artifacts at the bottom)
+$BottomBar = New-Object System.Windows.Forms.Panel
+$BottomBar.Dock = "Bottom"
+$BottomBar.Height = 68
+$BottomBar.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 10)
+$BottomBar.BackColor = $CardDark
+
+$Progress = New-Object System.Windows.Forms.ProgressBar
+$Progress.Location = New-Object System.Drawing.Point(16, 12)
+$Progress.Size = New-Object System.Drawing.Size(600, 12)
+$Progress.Anchor = "Top,Left,Right"
+
+$StatusLabel = New-Object System.Windows.Forms.Label
+$StatusLabel.Text = "Ready."
+$StatusLabel.ForeColor = $TextSub
+$StatusLabel.AutoSize = $false
+$StatusLabel.Size = New-Object System.Drawing.Size(600, 22)
+$StatusLabel.Location = New-Object System.Drawing.Point(16, 32)
+$StatusLabel.Anchor = "Top,Left,Right"
+
+$BtnInstallAll = New-DarkButton "Install All" 240 ([System.Drawing.Color]::FromArgb(38, 138, 86))
+$BtnInstallAll.Height = 42
+$BtnInstallAll.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 10)
+$BtnInstallAll.Location = New-Object System.Drawing.Point(644, 13)
+$BtnInstallAll.Anchor = "Top,Right"
+$BtnInstallAll.Enabled = $false
+
+$BottomBar.Controls.AddRange(@($Progress, $StatusLabel, $BtnInstallAll))
+
+# Main Builds Table
+$BuildPanel = New-Object System.Windows.Forms.Panel
+$BuildPanel.Dock = "Fill"
+$BuildPanel.Padding = New-Object System.Windows.Forms.Padding(16, 4, 16, 12)
+$BuildPanel.BackColor = $BgDark
+
+$BuildTitle = New-Object System.Windows.Forms.Label
+$BuildTitle.Text = "LIVE REPOS & INSTALL STATUS"
+$BuildTitle.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5)
+$BuildTitle.ForeColor = $Accent
+$BuildTitle.Dock = "Top"
+$BuildTitle.Height = 20
+
+$BuildView = New-Object System.Windows.Forms.ListView
+$BuildView.Dock = "Fill"
+$BuildView.View = "Details"
+$BuildView.FullRowSelect = $true
+$BuildView.GridLines = $true
+$BuildView.BackColor = $CardDark
+$BuildView.ForeColor = $TextMain
+$BuildView.BorderStyle = "FixedSingle"
+[void]$BuildView.Columns.Add("Repository", 260)
+[void]$BuildView.Columns.Add("Run", 75)
+[void]$BuildView.Columns.Add("Status", 95)
+[void]$BuildView.Columns.Add("Device Check (SHA-256)", 430)
+
+$BuildPanel.Controls.Add($BuildView)
+$BuildPanel.Controls.Add($BuildTitle)
+
+$Form.Controls.Add($BuildPanel)
+$Form.Controls.Add($DevGroup)
+$Form.Controls.Add($BottomBar)
+$Form.Controls.Add($HeaderPanel)
+
+function Set-Status([string]$Text, [int]$Val = -1, [int]$Max = -1) {
+  $StatusLabel.Text = $Text
+  if ($Max -gt 0 -and $Val -ge 0) {
+    $Progress.Maximum = $Max
+    $Progress.Value = [Math]::Min($Val, $Max)
+  } elseif ($Val -eq 0) {
+    $Progress.Value = 0
+  }
+  [System.Windows.Forms.Application]::DoEvents()
+}
+
+function Get-CheckedDevices {
+  $picked = New-Object System.Collections.Generic.List[hashtable]
+  for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
+    if ($DevList.GetItemChecked($i) -and $i -lt $script:Devices.Count) {
+      $picked.Add($script:Devices[$i])
     }
   }
-  "p" {
-    if (-not $SyncRepo) { $SyncRepo = Read-Host "Shared GitHub repo (owner/repo)" }
-    try {
-      $pulled = Pull-SharedRepos -Token $Token -RepoSlug $SyncRepo -Path $SyncPath
-      Write-Host "[OK] Pulled $($pulled.Count) repos to $ReposFile" -ForegroundColor Green
-    } catch {
-      Write-Host "[ERR] Pull failed: $($_.Exception.Message)" -ForegroundColor Red
-    }
-  }
-  "s" {
-    if (-not $SyncRepo) { $SyncRepo = Read-Host "Shared GitHub repo (owner/repo)" }
-    try {
-      Push-SharedRepos -Token $Token -RepoSlug $SyncRepo -Path $SyncPath -Repos $Repos
-      Write-Host "[OK] Pushed $($Repos.Count) repos to $SyncRepo/$SyncPath" -ForegroundColor Green
-    } catch {
-      Write-Host "[ERR] Push failed: $($_.Exception.Message)" -ForegroundColor Red
-    }
-  }
-  "c" {
-    if (-not $Adb) {
-      Write-Host "[!] adb.exe not found." -ForegroundColor Red
-    } else {
-      $addr = Read-Host "Enter phone Wireless Debugging address (ip:port)"
-      if ($addr) { & $Adb connect $addr }
-    }
-  }
-  "o" {
-    if ($LinksList.Count -gt 0) {
-      for ($j = 0; $j -lt $LinksList.Count; $j++) {
-        Write-Host "  [$($j + 1)] $($LinksList[$j].repo) #$($LinksList[$j].run) -> $($LinksList[$j].artifact)"
-      }
-      $num = Read-Host "Open number"
-      $k = 0
-      if ([int]::TryParse($num, [ref]$k) -and $k -ge 1 -and $k -le $LinksList.Count) {
-        Start-Process $LinksList[$k - 1].artifact
-      }
-    }
+  return $picked
+}
+
+function Update-InstallAllButton {
+  $outdatedCount = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
+  $checkedCount = (Get-CheckedDevices).Count
+  if ($outdatedCount -gt 0 -and $checkedCount -gt 0) {
+    $BtnInstallAll.Enabled = $true
+    $BtnInstallAll.Text = "Install All ($outdatedCount) -> $checkedCount device(s)"
+  } elseif ($outdatedCount -gt 0) {
+    $BtnInstallAll.Enabled = $false
+    $BtnInstallAll.Text = "Select device(s) to install ($outdatedCount)"
+  } else {
+    $BtnInstallAll.Enabled = $false
+    $BtnInstallAll.Text = "Install All (0)"
   }
 }
+
+function Render-Builds {
+  $BuildView.BeginUpdate()
+  $BuildView.Items.Clear()
+  foreach ($b in $script:Builds) {
+    $lvi = New-Object System.Windows.Forms.ListViewItem($b.repo)
+    [void]$lvi.SubItems.Add($b.run)
+    [void]$lvi.SubItems.Add($b.status)
+    [void]$lvi.SubItems.Add($b.detail)
+    switch ($b.status) {
+      "SAME"     { $lvi.ForeColor = $SuccessCol }
+      "NEW"      { $lvi.ForeColor = $WarnCol }
+      "DIFF"     { $lvi.ForeColor = $WarnCol }
+      "BUILDING" { $lvi.ForeColor = $Accent }
+      "FAILED"   { $lvi.ForeColor = $ErrCol }
+      default    { $lvi.ForeColor = $TextSub }
+    }
+    [void]$BuildView.Items.Add($lvi)
+  }
+  $BuildView.EndUpdate()
+  Update-InstallAllButton
+}
+
+function Refresh-DeviceList {
+  $prevChecked = @{}
+  foreach ($d in (Get-CheckedDevices)) { $prevChecked[$d.serial] = $true }
+  $firstLoad = ($DevList.Items.Count -eq 0)
+
+  $script:AdbPath = Find-Adb
+  $script:Devices = Get-ConnectedAdbDevices -Adb $script:AdbPath
+  $DevList.Items.Clear()
+  if (-not $script:AdbPath) {
+    $DevEmptyLabel.Text = "adb.exe not found — install Android SDK Platform Tools."
+    $DevEmptyLabel.Visible = $true
+  } elseif ($script:Devices.Count -eq 0) {
+    $DevEmptyLabel.Text = "No ADB devices connected — plug in USB or click Pair Device."
+    $DevEmptyLabel.Visible = $true
+  } else {
+    $DevEmptyLabel.Visible = $false
+    for ($i = 0; $i -lt $script:Devices.Count; $i++) {
+      $d = $script:Devices[$i]
+      $isChecked = if ($firstLoad) { $true } else { $prevChecked.ContainsKey($d.serial) }
+      if ($Device -and $d.serial -eq $Device) { $isChecked = $true }
+      [void]$DevList.Items.Add($d.label, $isChecked)
+    }
+  }
+  Update-InstallAllButton
+}
+
+function Show-PairDeviceDialog {
+  if (-not $script:AdbPath) {
+    [System.Windows.Forms.MessageBox]::Show(
+      "adb.exe was not found. Install Android SDK Platform Tools (or add adb.exe to PATH) and click Refresh Devices.",
+      "ADB Not Found",
+      "OK",
+      "Warning"
+    ) | Out-Null
+    return
+  }
+
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = "Device Pairing (Wireless ADB)"
+  $dlg.Size = New-Object System.Drawing.Size(440, 340)
+  $dlg.StartPosition = "CenterParent"
+  $dlg.FormBorderStyle = "FixedDialog"
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.BackColor = $BgDark
+  $dlg.ForeColor = $TextMain
+
+  $hint = New-Object System.Windows.Forms.Label
+  $hint.Text = "On your phone: Settings -> Developer options -> Wireless debugging -> Pair device with pairing code."
+  $hint.ForeColor = $TextSub
+  $hint.Location = New-Object System.Drawing.Point(16, 12)
+  $hint.Size = New-Object System.Drawing.Size(392, 34)
+
+  $lblHost = New-Object System.Windows.Forms.Label
+  $lblHost.Text = "Phone IP Address"
+  $lblHost.Location = New-Object System.Drawing.Point(16, 54)
+  $lblHost.AutoSize = $true
+  $txtHost = New-Object System.Windows.Forms.TextBox
+  $txtHost.Location = New-Object System.Drawing.Point(16, 74)
+  $txtHost.Size = New-Object System.Drawing.Size(210, 24)
+  $txtHost.BackColor = $CardDark; $txtHost.ForeColor = $TextMain
+
+  $lblPairPort = New-Object System.Windows.Forms.Label
+  $lblPairPort.Text = "Pairing Port"
+  $lblPairPort.Location = New-Object System.Drawing.Point(240, 54)
+  $lblPairPort.AutoSize = $true
+  $txtPairPort = New-Object System.Windows.Forms.TextBox
+  $txtPairPort.Location = New-Object System.Drawing.Point(240, 74)
+  $txtPairPort.Size = New-Object System.Drawing.Size(80, 24)
+  $txtPairPort.BackColor = $CardDark; $txtPairPort.ForeColor = $TextMain
+
+  $lblCode = New-Object System.Windows.Forms.Label
+  $lblCode.Text = "Code"
+  $lblCode.Location = New-Object System.Drawing.Point(332, 54)
+  $lblCode.AutoSize = $true
+  $txtCode = New-Object System.Windows.Forms.TextBox
+  $txtCode.Location = New-Object System.Drawing.Point(332, 74)
+  $txtCode.Size = New-Object System.Drawing.Size(76, 24)
+  $txtCode.BackColor = $CardDark; $txtCode.ForeColor = $TextMain
+
+  $lblConnPort = New-Object System.Windows.Forms.Label
+  $lblConnPort.Text = "Connect Port (shown on main Wireless debugging screen)"
+  $lblConnPort.Location = New-Object System.Drawing.Point(16, 112)
+  $lblConnPort.AutoSize = $true
+  $txtConnPort = New-Object System.Windows.Forms.TextBox
+  $txtConnPort.Location = New-Object System.Drawing.Point(16, 132)
+  $txtConnPort.Size = New-Object System.Drawing.Size(120, 24)
+  $txtConnPort.BackColor = $CardDark; $txtConnPort.ForeColor = $TextMain
+
+  $txtOut = New-Object System.Windows.Forms.TextBox
+  $txtOut.Location = New-Object System.Drawing.Point(16, 168)
+  $txtOut.Size = New-Object System.Drawing.Size(392, 78)
+  $txtOut.Multiline = $true
+  $txtOut.ReadOnly = $true
+  $txtOut.ScrollBars = "Vertical"
+  $txtOut.BackColor = $CardDark
+  $txtOut.ForeColor = $TextSub
+
+  $btnDoPair = New-DarkButton "Pair & Connect" 140 ([System.Drawing.Color]::FromArgb(36, 98, 178))
+  $btnDoPair.Location = New-Object System.Drawing.Point(16, 258)
+
+  $btnDoConn = New-DarkButton "Connect Only" 120
+  $btnDoConn.Location = New-Object System.Drawing.Point(166, 258)
+
+  $btnClose = New-DarkButton "Close" 96
+  $btnClose.Location = New-Object System.Drawing.Point(312, 258)
+  $btnClose.Add_Click({ $dlg.Close() })
+
+  $btnDoPair.Add_Click({
+    $h = $txtHost.Text.Trim()
+    $pp = $txtPairPort.Text.Trim()
+    $cd = $txtCode.Text.Trim()
+    $cp = $txtConnPort.Text.Trim()
+    if (-not $h -or -not $pp -or -not $cd) {
+      $txtOut.Text = "Enter IP address, pairing port, and 6-digit pairing code."
+      return
+    }
+    $txtOut.Text = "Pairing with ${h}:${pp}..."
+    [System.Windows.Forms.Application]::DoEvents()
+    $pairRes = (& $script:AdbPath pair "${h}:${pp}" $cd 2>&1) -join "`r`n"
+    $txtOut.Text = $pairRes
+    if ($cp) {
+      $connRes = (& $script:AdbPath connect "${h}:${cp}" 2>&1) -join "`r`n"
+      $txtOut.Text = "$pairRes`r`n$connRes"
+    }
+    Refresh-DeviceList
+  })
+
+  $btnDoConn.Add_Click({
+    $h = $txtHost.Text.Trim()
+    $cp = $txtConnPort.Text.Trim()
+    if (-not $h -or -not $cp) {
+      $txtOut.Text = "Enter IP address and connect port."
+      return
+    }
+    $txtOut.Text = "Connecting to ${h}:${cp}..."
+    [System.Windows.Forms.Application]::DoEvents()
+    $connRes = (& $script:AdbPath connect "${h}:${cp}" 2>&1) -join "`r`n"
+    $txtOut.Text = $connRes
+    Refresh-DeviceList
+  })
+
+  $dlg.Controls.AddRange(@($hint, $lblHost, $txtHost, $lblPairPort, $txtPairPort, $lblCode, $txtCode, $lblConnPort, $txtConnPort, $txtOut, $btnDoPair, $btnDoConn, $btnClose))
+  [void]$dlg.ShowDialog($Form)
+}
+
+function Show-SettingsDialog {
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = "Settings — GitHub & Shared Repo"
+  $dlg.Size = New-Object System.Drawing.Size(440, 260)
+  $dlg.StartPosition = "CenterParent"
+  $dlg.FormBorderStyle = "FixedDialog"
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.BackColor = $BgDark
+  $dlg.ForeColor = $TextMain
+
+  $lblTok = New-Object System.Windows.Forms.Label
+  $lblTok.Text = "GitHub Personal Access Token (repo scope)"
+  $lblTok.Location = New-Object System.Drawing.Point(16, 16)
+  $lblTok.AutoSize = $true
+  $txtTok = New-Object System.Windows.Forms.TextBox
+  $txtTok.Location = New-Object System.Drawing.Point(16, 36)
+  $txtTok.Size = New-Object System.Drawing.Size(392, 24)
+  $txtTok.UseSystemPasswordChar = $true
+  $txtTok.Text = $script:Token
+  $txtTok.BackColor = $CardDark; $txtTok.ForeColor = $TextMain
+
+  $lblRepo = New-Object System.Windows.Forms.Label
+  $lblRepo.Text = "Shared Sync Repository (owner/repo)"
+  $lblRepo.Location = New-Object System.Drawing.Point(16, 74)
+  $lblRepo.AutoSize = $true
+  $txtRepo = New-Object System.Windows.Forms.TextBox
+  $txtRepo.Location = New-Object System.Drawing.Point(16, 94)
+  $txtRepo.Size = New-Object System.Drawing.Size(392, 24)
+  $txtRepo.Text = $script:SyncRepo
+  $txtRepo.BackColor = $CardDark; $txtRepo.ForeColor = $TextMain
+
+  $lblPath = New-Object System.Windows.Forms.Label
+  $lblPath.Text = "Shared Config Path (default: repos.conf)"
+  $lblPath.Location = New-Object System.Drawing.Point(16, 132)
+  $lblPath.AutoSize = $true
+  $txtPath = New-Object System.Windows.Forms.TextBox
+  $txtPath.Location = New-Object System.Drawing.Point(16, 152)
+  $txtPath.Size = New-Object System.Drawing.Size(392, 24)
+  $txtPath.Text = $script:SyncPath
+  $txtPath.BackColor = $CardDark; $txtPath.ForeColor = $TextMain
+
+  $btnSave = New-DarkButton "Save" 100 ([System.Drawing.Color]::FromArgb(36, 98, 178))
+  $btnSave.Location = New-Object System.Drawing.Point(200, 186)
+  $btnSave.Add_Click({
+    $script:Token = Save-TokenValue $txtTok.Text
+    $script:SyncRepo = $txtRepo.Text.Trim()
+    $script:SyncPath = if ($txtPath.Text.Trim()) { $txtPath.Text.Trim() } else { "repos.conf" }
+    Save-JsonMap $SyncCfgFile @{ repo = $script:SyncRepo; path = $script:SyncPath }
+    $dlg.Close()
+  })
+
+  $btnCancel = New-DarkButton "Cancel" 100
+  $btnCancel.Location = New-Object System.Drawing.Point(308, 186)
+  $btnCancel.Add_Click({ $dlg.Close() })
+
+  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblRepo, $txtRepo, $lblPath, $txtPath, $btnSave, $btnCancel))
+  [void]$dlg.ShowDialog($Form)
+}
+
+function Run-Sync {
+  if ([string]::IsNullOrWhiteSpace($script:Token)) {
+    Show-SettingsDialog
+    if ([string]::IsNullOrWhiteSpace($script:Token)) { return }
+  }
+  $BtnSync.Enabled = $false
+  $BtnInstallAll.Enabled = $false
+  try {
+    Refresh-DeviceList
+    $checked = Get-CheckedDevices
+    $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
+    $script:Repos = $loaded.repos
+    Set-Status "Loaded $($script:Repos.Count) repos from $($loaded.source)..." 0 1
+    $script:Builds = Sync-BuildsData -Token $script:Token -Repos $script:Repos -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb -ArtifactCache $script:ArtifactCache -OnProgress {
+      param($msg, $cur, $tot)
+      Set-Status $msg $cur ([Math]::Max($tot, 1))
+    }
+    Render-Builds
+    $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
+    $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
+    Set-Status "Synced $($script:Repos.Count) repos · $sameN up to date · $outN ready to install" $Progress.Maximum $Progress.Maximum
+  } finally {
+    $BtnSync.Enabled = $true
+    Update-InstallAllButton
+  }
+}
+
+$DevList.Add_ItemCheck({
+  $Form.BeginInvoke([Action]{
+    Update-InstallAllButton
+  }) | Out-Null
+})
+
+$BtnRefreshDevs.Add_Click({
+  Refresh-DeviceList
+  Set-Status "Found $($script:Devices.Count) connected ADB device(s)."
+})
+
+$BtnCheckAllDevs.Add_Click({
+  if ($DevList.Items.Count -eq 0) { return }
+  $anyUnchecked = $false
+  for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
+    if (-not $DevList.GetItemChecked($i)) { $anyUnchecked = $true; break }
+  }
+  for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
+    $DevList.SetItemChecked($i, $anyUnchecked)
+  }
+  Update-InstallAllButton
+})
+
+$BtnPairDevice.Add_Click({ Show-PairDeviceDialog })
+$BtnSettings.Add_Click({ Show-SettingsDialog })
+$BtnSync.Add_Click({ Run-Sync })
+
+$BtnPull.Add_Click({
+  if (-not $script:Token -or -not $script:SyncRepo) { Show-SettingsDialog }
+  if (-not $script:Token -or -not $script:SyncRepo) { return }
+  try {
+    $pulled = Pull-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath
+    $script:Repos = $pulled
+    Set-Status "Pulled $($pulled.Count) repos from $($script:SyncRepo)/$($script:SyncPath)"
+  } catch {
+    Set-Status "Pull failed: $($_.Exception.Message)"
+  }
+})
+
+$BtnPush.Add_Click({
+  if (-not $script:Token -or -not $script:SyncRepo) { Show-SettingsDialog }
+  if (-not $script:Token -or -not $script:SyncRepo) { return }
+  if ($script:Repos.Count -eq 0) {
+    $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
+    $script:Repos = $loaded.repos
+  }
+  try {
+    Push-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath -Repos $script:Repos
+    Set-Status "Pushed $($script:Repos.Count) repos to $($script:SyncRepo)/$($script:SyncPath)"
+  } catch {
+    Set-Status "Push failed: $($_.Exception.Message)"
+  }
+})
+
+$BtnInstallAll.Add_Click({
+  $checked = Get-CheckedDevices
+  if (-not $script:AdbPath -or $checked.Count -eq 0) {
+    Set-Status "Connect and check at least one ADB device first."
+    return
+  }
+  $BtnInstallAll.Enabled = $false
+  $BtnSync.Enabled = $false
+  try {
+    $res = Install-BuildsToDevices -Adb $script:AdbPath -BuildItems $script:Builds -SelectedDevices $checked -InstalledDb $script:InstalledDb -OnProgress {
+      param($msg, $cur, $tot)
+      Set-Status $msg $cur ([Math]::Max($tot, 1))
+    }
+    foreach ($b in $script:Builds) {
+      if (($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
+        $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb
+        $b.status = $cmp.status
+        $b.detail = $cmp.detail
+      }
+    }
+    Render-Builds
+    Set-Status "Install All complete · $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)." $Progress.Maximum $Progress.Maximum
+  } finally {
+    $BtnSync.Enabled = $true
+    Update-InstallAllButton
+  }
+})
+
+$Form.Add_Shown({
+  Refresh-DeviceList
+  if ($script:Token) {
+    Set-Status "Ready — click Sync Builds to compare APKs against selected device(s)."
+  } else {
+    Set-Status "Click Settings to save your GitHub token, then Sync Builds."
+  }
+})
+
+[void]$Form.ShowDialog()
+
+#endregion
