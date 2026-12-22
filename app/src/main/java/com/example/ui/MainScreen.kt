@@ -125,6 +125,11 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onClearUsedZips = viewModel::clearUsedZips,
+            onPullSharedRepos = viewModel::pullSharedRepos,
+            onPushSharedRepos = viewModel::pushSharedRepos,
+            onImportReposConf = viewModel::importReposConf,
+            onExportReposConf = viewModel::exportReposConf,
+            onShareWindowsScript = viewModel::shareWindowsScript,
             onMessage = viewModel::emitMessage,
           )
       }

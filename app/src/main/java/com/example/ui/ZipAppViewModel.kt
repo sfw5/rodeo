@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.ApkPackageInstaller
@@ -10,6 +11,8 @@ import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
 import com.example.widget.DiscoveredRepo
 import com.example.widget.RepoWidgetItem
+import com.example.widget.SharedRepoSync
+import com.example.widget.SharedSyncConfig
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetPeriodicSyncJobService
@@ -41,6 +44,10 @@ data class ZipUiState(
   val latestGitHubRepos: List<DiscoveredRepo> = emptyList(),
   val isLoadingGitHubRepos: Boolean = false,
   val gitHubReposError: String? = null,
+  val sharedSyncConfig: SharedSyncConfig = SharedSyncConfig(),
+  val isSyncingSharedRepos: Boolean = false,
+  val sharedSyncMessage: String? = null,
+  val sharedSyncSuccess: Boolean? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -98,6 +105,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
       isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
       canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
+      sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
     )
   }
 
@@ -110,6 +118,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
         isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
         canInstallPackages = canInstallNow,
+        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
       )
     }
     refreshLocalStorage()
@@ -462,5 +471,130 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         emitMessage("Cache is already empty")
       }
     }
+  }
+
+  fun pullSharedRepos(rawRepo: String, rawPath: String) {
+    val token = _uiState.value.widgetConfig.githubToken
+    SharedRepoSync.saveConfig(appContext, rawRepo, rawPath)
+    _uiState.update {
+      it.copy(
+        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
+        isSyncingSharedRepos = true,
+        sharedSyncMessage = null,
+      )
+    }
+    viewModelScope.launch {
+      SharedRepoSync.pullReposFromGitHub(appContext, token, rawRepo, rawPath)
+        .onSuccess { repos ->
+          applyImportedRepoList(repos, "Pulled ${repos.size} shared repo(s)")
+        }
+        .onFailure { err ->
+          val msg = err.message ?: "Failed to pull shared repos"
+          _uiState.update {
+            it.copy(
+              isSyncingSharedRepos = false,
+              sharedSyncMessage = msg,
+              sharedSyncSuccess = false,
+            )
+          }
+          emitMessage(msg)
+        }
+    }
+  }
+
+  fun pushSharedRepos(rawRepo: String, rawPath: String) {
+    val token = _uiState.value.widgetConfig.githubToken
+    val repos = _uiState.value.widgetConfig.trackedRepos
+    SharedRepoSync.saveConfig(appContext, rawRepo, rawPath)
+    _uiState.update {
+      it.copy(
+        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
+        isSyncingSharedRepos = true,
+        sharedSyncMessage = null,
+      )
+    }
+    viewModelScope.launch {
+      SharedRepoSync.pushReposToGitHub(appContext, token, rawRepo, rawPath, repos)
+        .onSuccess { count ->
+          val msg = "Pushed $count repo(s) to shared config"
+          _uiState.update {
+            it.copy(
+              sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
+              isSyncingSharedRepos = false,
+              sharedSyncMessage = msg,
+              sharedSyncSuccess = true,
+            )
+          }
+          emitMessage(msg)
+        }
+        .onFailure { err ->
+          val msg = err.message ?: "Failed to push shared repos"
+          _uiState.update {
+            it.copy(
+              isSyncingSharedRepos = false,
+              sharedSyncMessage = msg,
+              sharedSyncSuccess = false,
+            )
+          }
+          emitMessage(msg)
+        }
+    }
+  }
+
+  fun importReposConf(uri: Uri) {
+    viewModelScope.launch {
+      val parsed =
+        runCatching {
+          val text =
+            appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
+              it.readText()
+            }.orEmpty()
+          SharedRepoSync.parseReposConf(text)
+        }.getOrElse { err ->
+          emitMessage("Could not read file: ${err.message ?: "unknown error"}")
+          return@launch
+        }
+      if (parsed.isEmpty()) {
+        emitMessage("No valid owner/repo entries found in file")
+        return@launch
+      }
+      applyImportedRepoList(parsed, "Imported ${parsed.size} repo(s)")
+    }
+  }
+
+  private suspend fun applyImportedRepoList(repos: List<String>, successMsg: String) {
+    WidgetSyncEngine.saveTrackedRepos(appContext, repos)
+    val existingBySlug = _uiState.value.widgetSnapshot.repos.associateBy { it.repoSlug.lowercase() }
+    val merged =
+      repos.map { slug ->
+        existingBySlug[slug.lowercase()] ?: RepoWidgetItem(repoSlug = slug)
+      }
+    val newSnap = _uiState.value.widgetSnapshot.copy(
+      repos = WidgetSyncEngine.sortReposForProductivity(merged),
+    )
+    WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
+    _uiState.update {
+      it.copy(
+        widgetConfig = WidgetSyncEngine.loadConfig(appContext),
+        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
+        isSyncingSharedRepos = false,
+        sharedSyncMessage = successMsg,
+        sharedSyncSuccess = true,
+      )
+    }
+    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+    emitMessage(successMsg)
+    if (repos.isNotEmpty()) refreshBuilds()
+  }
+
+  fun exportReposConf() {
+    runCatching {
+      SharedRepoSync.shareReposConf(appContext, _uiState.value.widgetConfig.trackedRepos)
+    }.onFailure { emitMessage("No app available to share repos.conf") }
+  }
+
+  fun shareWindowsScript() {
+    SharedRepoSync.shareWindowsCompanionScript(appContext)
+      .onFailure { emitMessage("Could not share Windows script: ${it.message}") }
   }
 }

@@ -337,4 +337,26 @@ class ZipExtractionEngineTest {
     newBuildApk.delete()
     sameBuildApk.delete()
   }
+
+  @Test
+  fun `sharedRepoSync parses formats and sanitizes repos conf paths`() {
+    val raw =
+      """
+      # Shared config
+      owner/alpha
+      owner/alpha|com.example.alpha
+      https://github.com/myorg/beta.git # comment
+        
+      """.trimIndent()
+    val parsed = com.example.widget.SharedRepoSync.parseReposConf(raw)
+    assertEquals(listOf("owner/alpha", "myorg/beta"), parsed)
+
+    val formatted = com.example.widget.SharedRepoSync.formatReposConf(parsed)
+    assertTrue(formatted.contains("owner/alpha"))
+    assertTrue(formatted.contains("myorg/beta"))
+    assertEquals(parsed, com.example.widget.SharedRepoSync.parseReposConf(formatted))
+
+    assertEquals("config/repos.conf", com.example.widget.SharedRepoSync.sanitizePath("/../config\\repos.conf"))
+    assertEquals("repos.conf", com.example.widget.SharedRepoSync.sanitizePath("   "))
+  }
 }

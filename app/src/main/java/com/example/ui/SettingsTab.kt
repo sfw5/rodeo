@@ -23,13 +23,18 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.LaptopWindows
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Widgets
@@ -74,6 +79,11 @@ fun SettingsTab(
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
   onClearUsedZips: () -> Unit,
+  onPullSharedRepos: (String, String) -> Unit,
+  onPushSharedRepos: (String, String) -> Unit,
+  onImportReposConf: (Uri) -> Unit,
+  onExportReposConf: () -> Unit,
+  onShareWindowsScript: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
   val context = LocalContext.current
@@ -84,6 +94,19 @@ fun SettingsTab(
   }
   var showToken by remember { mutableStateOf(false) }
   var hasNotifPerm by remember { mutableStateOf(WidgetNotificationHelper.hasPermission(context)) }
+  var syncRepoInput by remember(state.sharedSyncConfig.repoSlug) {
+    mutableStateOf(state.sharedSyncConfig.repoSlug)
+  }
+  var syncPathInput by remember(state.sharedSyncConfig.filePath) {
+    mutableStateOf(state.sharedSyncConfig.filePath)
+  }
+
+  val importConfLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        onImportReposConf(uri)
+      }
+    }
 
   val notifLauncher =
     rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
@@ -233,6 +256,124 @@ fun SettingsTab(
               )
               Text(text = msg, style = MaterialTheme.typography.labelMedium, color = color)
             }
+          }
+        }
+      }
+    }
+
+    // Shared Repo Sync & Windows Companion Card
+    item {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.LaptopWindows,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Shared Repo Sync & Windows",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Share one repos.conf across Android, Windows ADB Manager, and Termux.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          OutlinedTextField(
+            value = syncRepoInput,
+            onValueChange = { syncRepoInput = it },
+            label = { Text("Shared GitHub repo (owner/repo)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("shared_sync_repo_input"),
+          )
+
+          OutlinedTextField(
+            value = syncPathInput,
+            onValueChange = { syncPathInput = it },
+            label = { Text("Config path (default: repos.conf)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("shared_sync_path_input"),
+          )
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(
+              onClick = { onPullSharedRepos(syncRepoInput, syncPathInput) },
+              enabled = !state.isSyncingSharedRepos,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("shared_sync_pull_button"),
+            ) {
+              Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Pull", maxLines = 1)
+            }
+            Button(
+              onClick = { onPushSharedRepos(syncRepoInput, syncPathInput) },
+              enabled = !state.isSyncingSharedRepos,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("shared_sync_push_button"),
+            ) {
+              Icon(Icons.Outlined.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Push", maxLines = 1)
+            }
+          }
+
+          state.sharedSyncMessage?.let { msg ->
+            val ok = state.sharedSyncSuccess == true
+            val color = if (ok) statusColors.success else statusColors.error
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = if (ok) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
+                contentDescription = null,
+                tint = color,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(text = msg, style = MaterialTheme.typography.labelMedium, color = color)
+            }
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+              onClick = { importConfLauncher.launch(arrayOf("*/*")) },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("import_repos_conf_button"),
+            ) {
+              Icon(Icons.Outlined.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Import", maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = onExportReposConf,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("export_repos_conf_button"),
+            ) {
+              Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Export", maxLines = 1)
+            }
+          }
+
+          OutlinedButton(
+            onClick = onShareWindowsScript,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("share_windows_script_button"),
+          ) {
+            Icon(Icons.Outlined.LaptopWindows, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Share Windows-APK-Manager.ps1", maxLines = 1)
           }
         }
       }
