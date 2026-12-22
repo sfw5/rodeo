@@ -85,4 +85,80 @@ class ZipExtractionEngineTest {
       safOutputTreeUri = null,
     )
   }
+
+  @Test
+  fun `lists and deletes extracted folders cleanly`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val engine = ZipExtractionEngine(context)
+
+    val simpleZip = File(context.cacheDir, "notes_bundle.zip")
+    ZipOutputStream(FileOutputStream(simpleZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("notes.txt"))
+      zos.write("hello world".toByteArray())
+      zos.closeEntry()
+    }
+
+    val result =
+      engine.extractArchive(
+        sourceUri = Uri.fromFile(simpleZip),
+        zipFileName = simpleZip.name,
+        maxExtractSizeMb = 10,
+        safOutputTreeUri = null,
+      )
+
+    val listed = engine.listExtractedFolders()
+    val match = listed.firstOrNull { it.folderPath == result.extractedDirPath }
+    assertTrue(match != null)
+    assertEquals(1, match!!.fileCount)
+    assertEquals(0, match.apkCount)
+
+    assertTrue(engine.deleteExtractedFolder(result.extractedDirPath))
+    val afterDelete = engine.listExtractedFolders()
+    assertTrue(afterDelete.none { it.folderPath == result.extractedDirPath })
+  }
+
+  @Test
+  fun `widgetSyncEngine parses repo slugs calculates step progress and sorts by priority`() {
+    assertEquals(
+      "sfw5/Rodeo",
+      com.example.widget.WidgetSyncEngine.extractRepoSlug("https://github.com/sfw5/Rodeo.git"),
+    )
+    assertEquals(
+      "owner/app",
+      com.example.widget.WidgetSyncEngine.extractRepoSlug("owner/app"),
+    )
+    assertEquals("ghp_123", com.example.widget.WidgetSyncEngine.normalizeToken("Bearer \"ghp_123\""))
+
+    val jobsJson =
+      """
+      {
+        "jobs": [
+          {
+            "steps": [
+              { "name": "Checkout", "status": "completed" },
+              { "name": "Setup JDK", "status": "completed" },
+              { "name": "Build APK", "status": "in_progress" },
+              { "name": "Upload", "status": "queued" }
+            ]
+          }
+        ]
+      }
+      """.trimIndent()
+    val (pct, detail) = com.example.widget.WidgetSyncEngine.computeProgressFromJobsJson(jobsJson, "in_progress")
+    assertEquals(50, pct)
+    assertTrue(detail.contains("2/4"))
+    assertTrue(detail.contains("Build APK"))
+
+    val sorted =
+      com.example.widget.WidgetSyncEngine.sortReposForProductivity(
+        listOf(
+          com.example.widget.RepoWidgetItem(repoSlug = "a/idle", stage = com.example.widget.WidgetRepoStage.IDLE),
+          com.example.widget.RepoWidgetItem(repoSlug = "b/ready", stage = com.example.widget.WidgetRepoStage.READY),
+          com.example.widget.RepoWidgetItem(repoSlug = "c/failed", stage = com.example.widget.WidgetRepoStage.FAILED),
+          com.example.widget.RepoWidgetItem(repoSlug = "d/staged", stage = com.example.widget.WidgetRepoStage.STAGED),
+          com.example.widget.RepoWidgetItem(repoSlug = "e/dl", stage = com.example.widget.WidgetRepoStage.DOWNLOADING),
+        ),
+      )
+    assertEquals(listOf("e/dl", "c/failed", "b/ready", "d/staged", "a/idle"), sorted.map { it.repoSlug })
+  }
 }

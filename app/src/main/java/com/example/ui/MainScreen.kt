@@ -1,19 +1,22 @@
 package com.example.ui
 
-import android.Manifest
-import android.appwidget.AppWidgetManager
-import android.content.ComponentName
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,174 +31,114 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.NotificationsActive
-import androidx.compose.material.icons.outlined.OpenInBrowser
-import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.SaveAlt
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Stop
-import androidx.compose.material.icons.outlined.Sync
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material.icons.outlined.Widgets
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
+import com.example.engine.ApkArtifactInfo
+import com.example.engine.ExtractedFolderSummary
 import com.example.engine.FormatUtils
-import com.example.engine.GitHubArtifactFetcher
-import com.example.ui.components.BuildReadyPromptDialog
-import com.example.ui.components.DownloadProgressBarOverlay
 import com.example.ui.theme.LocalStatusColors
-import com.example.widget.BuildProgressGlanceWidgetReceiver
-import com.example.widget.RepoWidgetProgressItem
-import com.example.widget.WidgetRepoStage
-import com.example.widget.WidgetStateStore
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-
-private val POLL_INTERVAL_OPTIONS = listOf(5, 15, 30, 60)
+import com.example.widget.WidgetSyncEngine
+import java.io.File
 
 @Composable
-fun MainScreen(
-  viewModel: WatcherViewModel,
-  initialArchiveId: Long? = null,
-  openWatcherTab: Boolean = false,
-  promptApprovalId: Long? = null,
-  onDeepLinkConsumed: () -> Unit = {},
-) {
+fun MainScreen(viewModel: ZipAppViewModel) {
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
+  val state by viewModel.uiState.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
 
-  var hasNotifPerm by remember { mutableStateOf(viewModel.hasNotificationPermission()) }
-  var newRepoInput by remember { mutableStateOf("") }
-  var showToken by remember { mutableStateOf(false) }
-
-  val config by viewModel.config.collectAsStateWithLifecycle()
-  val serviceState by viewModel.serviceState.collectAsStateWithLifecycle()
-  val archives by viewModel.archives.collectAsStateWithLifecycle()
-  val approvals by viewModel.approvals.collectAsStateWithLifecycle()
-  val workflowRuns by viewModel.workflowRuns.collectAsStateWithLifecycle()
-  val githubArtifacts by viewModel.githubArtifacts.collectAsStateWithLifecycle()
-  val downloadHistory by viewModel.downloadHistory.collectAsStateWithLifecycle()
-  val lastBuildsUpdatedAt by viewModel.lastBuildsUpdatedAt.collectAsStateWithLifecycle()
-  val isSyncing by viewModel.isSyncingArtifacts.collectAsStateWithLifecycle()
-  val lastSyncError by viewModel.lastSyncError.collectAsStateWithLifecycle()
-  val isVerifyingToken by viewModel.isVerifyingToken.collectAsStateWithLifecycle()
-  val tokenCheckResult by viewModel.tokenCheckResult.collectAsStateWithLifecycle()
-  val activeDownload by viewModel.activeDownload.collectAsStateWithLifecycle()
-  val buildReadyPrompt by viewModel.buildReadyPrompt.collectAsStateWithLifecycle()
-
-  var tokenInput by remember(config.githubToken) { mutableStateOf(config.githubToken) }
-
-  val trackedSlugs =
-    remember(config.trackedRepos, config.repoUrl) {
-      (config.trackedRepos + listOf(config.repoUrl))
-        .mapNotNull { GitHubArtifactFetcher.extractRepoSlug(it) }
-        .distinctBy { it.lowercase() }
-    }
-
-  val previewSnapshot =
-    remember(trackedSlugs, workflowRuns, githubArtifacts, downloadHistory, archives, approvals, isSyncing) {
-      WidgetStateStore.buildSnapshot(
-        trackedSlugs = trackedSlugs,
-        runs = workflowRuns,
-        artifacts = githubArtifacts,
-        downloads = downloadHistory,
-        archives = archives,
-        approvals = approvals,
-        previousSnapshot = WidgetStateStore.loadSnapshot(context),
-        isSyncing = isSyncing,
-      )
-    }
-
-  LaunchedEffect(config.trackedRepos, config.pollIntervalSeconds) {
-    if (trackedSlugs.isNotEmpty()) {
-      while (isActive) {
-        viewModel.refreshBuildsSilently()
-        delay(config.pollIntervalSeconds.coerceAtLeast(15) * 1000L)
+  val zipPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        viewModel.extractZip(uri)
       }
     }
-  }
 
-  LaunchedEffect(openWatcherTab, promptApprovalId, initialArchiveId) {
-    if (promptApprovalId != null && promptApprovalId > 0L) {
-      viewModel.openPromptForApproval(promptApprovalId)
-      onDeepLinkConsumed()
-    } else if (openWatcherTab || (initialArchiveId != null && initialArchiveId > 0L)) {
-      onDeepLinkConsumed()
+  val folderPicker =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) {
+        viewModel.setOutputTree(uri)
+      }
     }
-  }
 
   LaunchedEffect(Unit) {
+    WidgetSyncEngine.registerGeneratedPreview(context)
     viewModel.snackbarEvents.collect { msg -> snackbarHostState.showSnackbar(msg) }
   }
 
-  val notifPermLauncher =
-    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      hasNotifPerm = granted || viewModel.hasNotificationPermission()
-      viewModel.emitMessage(
-        if (granted) "Notifications enabled"
-        else "Notifications denied — enable in Android Settings for alerts",
-      )
+  val selectedFolder =
+    remember(state.extractedFolders, state.selectedFolderPath) {
+      state.extractedFolders.firstOrNull { it.folderPath == state.selectedFolderPath }
     }
 
-  val requestNotifPermission: () -> Unit = {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-    }
+  val copyText: (String, String, String) -> Unit = { label, text, confirmation ->
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    viewModel.emitMessage(confirmation)
   }
 
-  val pinWidget: () -> Unit = {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val mgr = AppWidgetManager.getInstance(context)
-      val provider = ComponentName(context, BuildProgressGlanceWidgetReceiver::class.java)
-      if (mgr.isRequestPinAppWidgetSupported) {
-        mgr.requestPinAppWidget(provider, null, null)
-      } else {
-        viewModel.emitMessage("Long-press your home screen → Widgets → Build Progress")
-      }
-    } else {
-      viewModel.emitMessage("Long-press your home screen → Widgets → Build Progress")
+  val shareFile: (File) -> Unit = { file ->
+    runCatching {
+      val contentUri =
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+      val mime =
+        if (file.extension.equals("apk", ignoreCase = true)) {
+          "application/vnd.android.package-archive"
+        } else {
+          "application/octet-stream"
+        }
+      val shareIntent =
+        Intent(Intent.ACTION_SEND).apply {
+          type = mime
+          putExtra(Intent.EXTRA_STREAM, contentUri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+      context.startActivity(Intent.createChooser(shareIntent, "Share ${file.name}"))
+    }.onFailure {
+      viewModel.emitMessage("Could not share ${file.name}")
     }
   }
 
@@ -209,424 +152,438 @@ fun MainScreen(
     ) {
       LazyColumn(
         modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
       ) {
         // Header
         item {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-              ) {
-                Box(
-                  modifier =
-                    Modifier
-                      .size(8.dp)
-                      .clip(CircleShape)
-                      .background(
-                        when {
-                          isSyncing -> statusColors.active
-                          serviceState.isRunning -> statusColors.success
-                          else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                      ),
-                )
-                Text(
-                  text = if (serviceState.isRunning) "WIDGET & ALERTS ACTIVE" else "WIDGET COMPANION",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = MaterialTheme.colorScheme.primary,
-                )
-              }
-              Spacer(modifier = Modifier.height(2.dp))
-              Text(
-                text = "Build Progress",
-                style = MaterialTheme.typography.displaySmall,
-                color = MaterialTheme.colorScheme.onBackground,
-              )
-            }
-            FilledTonalButton(
-              onClick = viewModel::syncGitHubArtifacts,
-              enabled = !isSyncing,
-              modifier = Modifier.height(48.dp).testTag("widget_sync_button"),
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              if (isSyncing) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-              } else {
-                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-              }
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Refresh", maxLines = 1)
-            }
-          }
-        }
-
-        // Home Screen Widget & Background Monitor Card
-        item {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Outlined.Widgets,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.primary,
-                  modifier = Modifier.size(24.dp),
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                  Text(
-                    text = "Home Screen Widget",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                  )
-                  Text(
-                    text = "Updated ${FormatUtils.formatRelativeTime(lastBuildsUpdatedAt)} · ${previewSnapshot.summaryText}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-              }
-
-              Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Button(
-                  onClick = pinWidget,
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("pin_widget_button"),
-                ) {
-                  Icon(Icons.Outlined.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
-                  Spacer(modifier = Modifier.width(6.dp))
-                  Text("Add Widget", maxLines = 1)
-                }
-                if (serviceState.isRunning) {
-                  OutlinedButton(
-                    onClick = viewModel::toggleWatcher,
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("toggle_monitor_button"),
-                  ) {
-                    Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Stop Monitor", maxLines = 1)
-                  }
-                } else {
-                  FilledTonalButton(
-                    onClick = {
-                      if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        requestNotifPermission()
-                      }
-                      viewModel.toggleWatcher()
-                    },
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("toggle_monitor_button"),
-                  ) {
-                    Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Start Monitor", maxLines = 1)
-                  }
-                }
-              }
-
-              Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                  text = "AUTO-CHECK INTERVAL",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                  modifier = Modifier.horizontalScroll(rememberScrollState()),
-                  horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                  POLL_INTERVAL_OPTIONS.forEach { sec ->
-                    FilterChip(
-                      selected = config.pollIntervalSeconds == sec,
-                      onClick = { viewModel.setPollInterval(sec) },
-                      label = { Text("${sec}s") },
-                      modifier = Modifier.testTag("poll_interval_$sec"),
-                    )
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // Tracked Repos & Live Progress Preview
-        item {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              Box(
+                modifier =
+                  Modifier.size(8.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary),
+              )
               Text(
-                text = "TRACKED REPOS (${trackedSlugs.size})",
-                style = MaterialTheme.typography.labelSmall,
+                text = "ZIP EXTRACTOR · BUILD WIDGET",
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary,
               )
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                OutlinedTextField(
-                  value = newRepoInput,
-                  onValueChange = { newRepoInput = it },
-                  label = { Text("owner/repo or GitHub URL") },
-                  singleLine = true,
-                  modifier = Modifier.weight(1f).testTag("add_repo_input"),
-                )
-                FilledTonalButton(
-                  onClick = {
-                    val trimmed = newRepoInput.trim()
-                    if (trimmed.isNotEmpty()) {
-                      viewModel.addTrackedRepo(trimmed)
-                      newRepoInput = ""
-                    }
-                  },
-                  modifier = Modifier.height(52.dp).testTag("add_repo_button"),
-                ) {
-                  Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                  Spacer(modifier = Modifier.width(4.dp))
-                  Text("Add")
-                }
-              }
-
-              if (!lastSyncError.isNullOrBlank()) {
-                Surface(
-                  shape = MaterialTheme.shapes.small,
-                  color = statusColors.errorContainer,
-                  modifier = Modifier.fillMaxWidth(),
-                ) {
-                  Text(
-                    text = lastSyncError!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = statusColors.error,
-                    modifier = Modifier.padding(10.dp),
-                  )
-                }
-              }
             }
-          }
-        }
-
-        if (previewSnapshot.repos.isEmpty()) {
-          item {
-            Surface(
-              modifier = Modifier.fillMaxWidth(),
-              shape = MaterialTheme.shapes.medium,
-              color = MaterialTheme.colorScheme.surface,
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-              Text(
-                text = "Add a GitHub repo above to see live build progress % here and in your home screen widget.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(18.dp),
-              )
-            }
-          }
-        } else {
-          items(previewSnapshot.repos, key = { it.repoSlug }) { item ->
-            RepoProgressPreviewCard(
-              item = item,
-              onDownload = {
-                val art =
-                  githubArtifacts.firstOrNull {
-                    it.repoSlug.equals(item.repoSlug, ignoreCase = true) && it.downloadUrl == item.downloadUrl
-                  }
-                if (art != null) {
-                  viewModel.downloadAndImportArtifact(art)
-                } else {
-                  viewModel.syncGitHubArtifacts()
-                }
-              },
-              onRemove = { viewModel.removeTrackedRepo(item.repoSlug) },
+            Text(
+              text = stringResource(R.string.app_name),
+              style = MaterialTheme.typography.displaySmall,
+              color = MaterialTheme.colorScheme.onBackground,
+            )
+            Text(
+              text = stringResource(R.string.subtitle_zip_tool),
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
         }
 
-        // Notifications Card
+        // Primary Picker Hero Card
         item {
           Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            tonalElevation = 2.dp,
           ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Icon(
-                  imageVector = Icons.Outlined.NotificationsActive,
-                  contentDescription = null,
-                  tint = MaterialTheme.colorScheme.primary,
-                  modifier = Modifier.size(20.dp),
-                )
-                Text(
-                  text = "Notifications",
-                  style = MaterialTheme.typography.titleMedium,
-                  color = MaterialTheme.colorScheme.onSurface,
-                  modifier = Modifier.weight(1f),
-                )
-              }
-
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                  Text(
-                    text = "Build Successful & Installed",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface,
+            Box(
+              modifier =
+                Modifier.fillMaxWidth()
+                  .background(
+                    Brush.linearGradient(
+                      colors =
+                        listOf(
+                          MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                          MaterialTheme.colorScheme.surface,
+                        ),
+                    ),
                   )
-                  Text(
-                    text = "Alerts when a tracked build passes or finishes installing on this device.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                  )
-                }
-                Switch(
-                  checked = config.notificationsEnabled,
-                  onCheckedChange = viewModel::setNotificationsEnabled,
-                  modifier = Modifier.testTag("notifications_toggle"),
-                )
-              }
-
-              Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                  Button(
-                    onClick = requestNotifPermission,
-                    modifier = Modifier.weight(1f).height(48.dp).testTag("allow_notifications_button"),
+                  .padding(20.dp),
+            ) {
+              Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                  Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer,
                   ) {
-                    Text("Allow Alerts", maxLines = 1)
+                    Box(
+                      modifier = Modifier.size(48.dp),
+                      contentAlignment = Alignment.Center,
+                    ) {
+                      Icon(
+                        imageVector = Icons.Outlined.FolderZip,
+                        contentDescription = stringResource(R.string.cd_pick_zip),
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(26.dp),
+                      )
+                    }
+                  }
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Extract & Inspect .zip",
+                      style = MaterialTheme.typography.titleLarge,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = "Pick any build archive to unpack safely, verify SHA-256, and inspect APKs.",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                   }
                 }
-                OutlinedButton(
-                  onClick = viewModel::sendTestNotification,
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("test_notification_button"),
-                ) {
-                  Text("Test Alert", maxLines = 1)
-                }
-              }
-            }
-          }
-        }
 
-        // GitHub Token Card
-        item {
-          Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.large,
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-              ) {
+                val isExtracting = state.status is ExtractionStatus.Extracting
+                Button(
+                  onClick = {
+                    zipPicker.launch(
+                      arrayOf(
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/octet-stream",
+                      ),
+                    )
+                  },
+                  enabled = !isExtracting,
+                  modifier = Modifier.fillMaxWidth().height(52.dp).testTag("choose_zip_button"),
+                ) {
+                  if (isExtracting) {
+                    CircularProgressIndicator(
+                      modifier = Modifier.size(18.dp),
+                      strokeWidth = 2.dp,
+                      color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Extracting…", maxLines = 1)
+                  } else {
+                    Icon(
+                      imageVector = Icons.Outlined.FolderOpen,
+                      contentDescription = null,
+                      modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.action_choose_zip), maxLines = 1)
+                  }
+                }
+
                 Row(
+                  modifier = Modifier.fillMaxWidth(),
                   verticalAlignment = Alignment.CenterVertically,
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                  Icon(
-                    imageVector = Icons.Outlined.Key,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
-                  )
-                  Text(
-                    text = "GitHub Token",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                  )
-                }
-                TextButton(
-                  onClick = {
-                    runCatching {
-                      context.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(GitHubArtifactFetcher.GITHUB_CREATE_TOKEN_URL)),
-                      )
-                    }.onFailure { viewModel.emitMessage("No browser available") }
-                  },
-                  modifier = Modifier.testTag("create_token_link"),
-                ) {
-                  Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-                  Spacer(modifier = Modifier.width(4.dp))
-                  Text("Create")
-                }
-              }
-
-              OutlinedTextField(
-                value = tokenInput,
-                onValueChange = { tokenInput = it },
-                label = { Text("PAT (repo / actions read)") },
-                singleLine = true,
-                visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                  IconButton(
-                    onClick = { showToken = !showToken },
-                    modifier = Modifier.testTag("toggle_token_visibility"),
+                  OutlinedButton(
+                    onClick = { folderPicker.launch(null) },
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("choose_output_folder_button"),
                   ) {
                     Icon(
-                      imageVector = if (showToken) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                      contentDescription = if (showToken) "Hide token" else "Show token",
+                      imageVector = Icons.Outlined.SaveAlt,
+                      contentDescription = null,
+                      modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                      text = state.safOutputLabel ?: "Optional Output Folder",
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
                     )
                   }
-                },
-                modifier = Modifier.fillMaxWidth().testTag("github_token_input"),
-              )
-
-              Button(
-                onClick = { viewModel.setGithubToken(tokenInput) },
-                enabled = !isVerifyingToken,
-                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("save_token_button"),
-              ) {
-                if (isVerifyingToken) {
-                  CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                  Spacer(modifier = Modifier.width(8.dp))
-                }
-                Text(if (isVerifyingToken) "Verifying…" else "Save & Verify Token")
-              }
-
-              tokenCheckResult?.let { res ->
-                val color = if (res.isValid) statusColors.success else statusColors.error
-                Row(
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                  Icon(
-                    imageVector = if (res.isValid) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
-                    contentDescription = null,
-                    tint = color,
-                    modifier = Modifier.size(16.dp),
-                  )
-                  Text(text = res.summary, style = MaterialTheme.typography.labelMedium, color = color)
+                  if (state.safOutputTreeUri != null) {
+                    IconButton(
+                      onClick = { viewModel.setOutputTree(null) },
+                      modifier = Modifier.testTag("clear_output_folder_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = stringResource(R.string.action_clear_folder),
+                        modifier = Modifier.size(20.dp),
+                      )
+                    }
+                  }
                 }
               }
             }
           }
         }
 
-        // Compliance Note
+        // Build Progress Widget Card
+        item {
+          BuildWidgetCard(
+            state = state,
+            onAddRepo = viewModel::addTrackedRepo,
+            onRemoveRepo = viewModel::removeTrackedRepo,
+            onRefresh = viewModel::refreshWidgetBuilds,
+            onDownloadRepo = viewModel::downloadWidgetRepo,
+            onDownloadAllReady = viewModel::downloadAllReadyRepos,
+            onSaveToken = viewModel::saveAndVerifyToken,
+            onToggleNotifications = viewModel::setWidgetNotificationsEnabled,
+            onOpenStagedFolder = viewModel::focusExtractedFolder,
+            onMessage = viewModel::emitMessage,
+          )
+        }
+
+        // Extraction Status Feedback
+        item {
+          AnimatedVisibility(
+            visible = state.status is ExtractionStatus.Ready || state.status is ExtractionStatus.Error,
+            enter = fadeIn(),
+            exit = fadeOut(),
+          ) {
+            when (val status = state.status) {
+              is ExtractionStatus.Error -> {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = MaterialTheme.shapes.medium,
+                  color = statusColors.errorContainer,
+                  border = BorderStroke(1.dp, statusColors.error.copy(alpha = 0.4f)),
+                ) {
+                  Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Outlined.ErrorOutline,
+                      contentDescription = null,
+                      tint = statusColors.error,
+                      modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                      text = status.message,
+                      style = MaterialTheme.typography.bodySmall,
+                      color = statusColors.error,
+                      modifier = Modifier.weight(1f),
+                    )
+                  }
+                }
+              }
+
+              is ExtractionStatus.Ready -> {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = MaterialTheme.shapes.medium,
+                  color = statusColors.successContainer,
+                  border = BorderStroke(1.dp, statusColors.success.copy(alpha = 0.35f)),
+                ) {
+                  Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    Row(
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Outlined.CheckCircle,
+                        contentDescription = null,
+                        tint = statusColors.success,
+                        modifier = Modifier.size(20.dp),
+                      )
+                      Text(
+                        text = status.fileName,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                      )
+                    }
+                    Text(
+                      text =
+                        "${status.result.extractedFileCount} file(s) · " +
+                          FormatUtils.formatBytes(status.result.totalExtractedBytes) +
+                          if (status.result.mirroredToSaf) " · copied to folder" else "",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                      Text(
+                        text = "SHA-256: ${FormatUtils.shortHash(status.result.sha256, 18)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColors.success,
+                        modifier = Modifier.weight(1f),
+                      )
+                      TextButton(
+                        onClick = {
+                          copyText("ZIP SHA-256", status.result.sha256, "SHA-256 copied")
+                        },
+                        modifier = Modifier.height(48.dp).testTag("copy_zip_sha_button"),
+                      ) {
+                        Icon(
+                          imageVector = Icons.Outlined.ContentCopy,
+                          contentDescription = stringResource(R.string.cd_copy_hash),
+                          modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Copy")
+                      }
+                    }
+                  }
+                }
+              }
+
+              else -> Unit
+            }
+          }
+        }
+
+        // Selected Extracted Folder Details
+        if (selectedFolder != null) {
+          item {
+            SelectedFolderDetailCard(
+              folder = selectedFolder,
+              hasOutputFolder = state.safOutputTreeUri != null,
+              onCopyTermux = { file ->
+                val cmd = viewModel.buildTermuxCommand(file.absolutePath)
+                copyText("Termux command", cmd, "Copied: $cmd")
+              },
+              onShare = shareFile,
+              onSaveToFolder = viewModel::saveFileToOutputFolder,
+              onDelete = { viewModel.deleteFolder(selectedFolder) },
+            )
+          }
+        }
+
+        // History Header
         item {
           Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "EXTRACTED ARCHIVES (${state.extractedFolders.size})",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            if (state.isLoadingFolders) {
+              CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            }
+          }
+        }
+
+        if (state.extractedFolders.isEmpty()) {
+          item {
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = MaterialTheme.shapes.large,
+              color = MaterialTheme.colorScheme.surface,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Column(
+                modifier = Modifier.padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Image(
+                  painter = painterResource(R.drawable.empty_archives_art_1797822588703),
+                  contentDescription = stringResource(R.string.cd_empty_archives),
+                  contentScale = ContentScale.Crop,
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .height(140.dp)
+                      .clip(MaterialTheme.shapes.medium),
+                )
+                Text(
+                  text = "No archives extracted yet",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Tap Choose .zip File above, or open any .zip directly from your file manager.",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        } else {
+          items(state.extractedFolders, key = { it.folderPath }) { folder ->
+            val isSelected = folder.folderPath == state.selectedFolderPath
+            Surface(
+              onClick = { viewModel.selectFolder(folder.folderPath) },
+              modifier = Modifier.fillMaxWidth().testTag("extracted_folder_${folder.folderName}"),
+              shape = MaterialTheme.shapes.medium,
+              color =
+                if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                else MaterialTheme.colorScheme.surface,
+              border =
+                BorderStroke(
+                  width = 1.dp,
+                  color =
+                    if (isSelected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outlineVariant,
+                ),
+            ) {
+              Row(
+                modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Icon(
+                  imageVector =
+                    if (folder.apkCount > 0) Icons.Outlined.Android else Icons.Outlined.FolderZip,
+                  contentDescription = null,
+                  tint =
+                    if (folder.apkCount > 0) statusColors.success
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.size(22.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = folder.folderName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  val apkText = if (folder.apkCount > 0) "${folder.apkCount} APK · " else ""
+                  Text(
+                    text =
+                      "$apkText${folder.fileCount} file(s) · " +
+                        "${FormatUtils.formatBytes(folder.totalBytes)} · " +
+                        FormatUtils.formatRelativeTime(folder.lastModified),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                IconButton(
+                  onClick = { viewModel.deleteFolder(folder) },
+                  modifier = Modifier.testTag("delete_folder_${folder.folderName}"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = stringResource(R.string.cd_delete_folder),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                  )
+                }
+              }
+            }
+          }
+        }
+
+        // Creator Program Compliance Note
+        item {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
@@ -637,122 +594,237 @@ fun MainScreen(
               modifier = Modifier.size(16.dp),
             )
             Text(
-              text = "Tapping a ready build downloads and stages it cleanly with a Termux handoff command. Direct in-app APK installation is omitted for Google Play Creator Program compliance.",
+              text = "Direct in-app APK installation is omitted for Google Play Creator Program compliance. Use Share or Termux Cmd to hand off any extracted APK.",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
         }
       }
+    }
+  }
+}
 
-      DownloadProgressBarOverlay(
-        downloadState = activeDownload,
-        onOpenWatcher = viewModel::dismissDownloadPopup,
-        onDismiss = viewModel::dismissDownloadPopup,
-        modifier = Modifier.align(Alignment.BottomCenter),
-      )
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SelectedFolderDetailCard(
+  folder: ExtractedFolderSummary,
+  hasOutputFolder: Boolean,
+  onCopyTermux: (File) -> Unit,
+  onShare: (File) -> Unit,
+  onSaveToFolder: (File) -> Unit,
+  onDelete: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
 
-      buildReadyPrompt?.let { prompt ->
-        BuildReadyPromptDialog(
-          prompt = prompt,
-          onInspectArchive = { viewModel.dismissBuildReadyPrompt() },
-          onDismiss = viewModel::dismissBuildReadyPrompt,
-          onMessage = viewModel::emitMessage,
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.large,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = "CONTENTS",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
+          Text(
+            text = folder.folderName,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        IconButton(
+          onClick = onDelete,
+          modifier = Modifier.testTag("delete_selected_folder_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.DeleteOutline,
+            contentDescription = stringResource(R.string.cd_delete_folder),
+            tint = statusColors.error,
+            modifier = Modifier.size(20.dp),
+          )
+        }
+      }
+
+      if (folder.apkArtifacts.isNotEmpty()) {
+        folder.apkArtifacts.forEach { apk ->
+          ApkArtifactCard(
+            folderPath = folder.folderPath,
+            apk = apk,
+            hasOutputFolder = hasOutputFolder,
+            onCopyTermux = onCopyTermux,
+            onShare = onShare,
+            onSaveToFolder = onSaveToFolder,
+          )
+        }
+      } else {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          folder.previewFiles.forEach { relPath ->
+            val file = File(folder.folderPath, relPath)
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(start = 12.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = relPath,
+                  style = MaterialTheme.typography.labelMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                  onClick = { onShare(file) },
+                  modifier = Modifier.testTag("share_file_${file.name}"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Share,
+                    contentDescription = stringResource(R.string.action_share_file),
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+            }
+          }
+          if (folder.fileCount > folder.previewFiles.size) {
+            Text(
+              text = "+ ${folder.fileCount - folder.previewFiles.size} more file(s)",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ApkArtifactCard(
+  folderPath: String,
+  apk: ApkArtifactInfo,
+  hasOutputFolder: Boolean,
+  onCopyTermux: (File) -> Unit,
+  onShare: (File) -> Unit,
+  onSaveToFolder: (File) -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  val apkFile = remember(folderPath, apk.relativePath) { File(folderPath, apk.relativePath) }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Android,
+          contentDescription = null,
+          tint = statusColors.success,
+          modifier = Modifier.size(20.dp),
         )
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = apk.fileName,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          Text(
+            text = "${FormatUtils.formatBytes(apk.sizeBytes)} · SHA ${FormatUtils.shortHash(apk.sha256, 10)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        BadgeChip(
+          text = if (apk.hasManifest) "Manifest" else "No Manifest",
+          isPositive = apk.hasManifest,
+        )
+        BadgeChip(
+          text = if (apk.hasDex) "DEX" else "No DEX",
+          isPositive = apk.hasDex,
+        )
+        apk.abis.forEach { abi ->
+          BadgeChip(text = abi, isPositive = true)
+        }
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        FilledTonalButton(
+          onClick = { onCopyTermux(apkFile) },
+          modifier = Modifier.weight(1f).height(48.dp).testTag("termux_cmd_${apk.fileName}"),
+        ) {
+          Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(stringResource(R.string.action_copy_termux), maxLines = 1)
+        }
+        OutlinedButton(
+          onClick = { onShare(apkFile) },
+          modifier = Modifier.weight(1f).height(48.dp).testTag("share_apk_${apk.fileName}"),
+        ) {
+          Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(stringResource(R.string.action_share_file), maxLines = 1)
+        }
+      }
+
+      if (hasOutputFolder) {
+        OutlinedButton(
+          onClick = { onSaveToFolder(apkFile) },
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("save_apk_${apk.fileName}"),
+        ) {
+          Icon(Icons.Outlined.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Copy to Output Folder", maxLines = 1)
+        }
       }
     }
   }
 }
 
 @Composable
-private fun RepoProgressPreviewCard(
-  item: RepoWidgetProgressItem,
-  onDownload: () -> Unit,
-  onRemove: () -> Unit,
-) {
+private fun BadgeChip(text: String, isPositive: Boolean) {
   val statusColors = LocalStatusColors.current
-  val accent =
-    when (item.stage) {
-      WidgetRepoStage.STAGED, WidgetRepoStage.READY -> statusColors.success
-      WidgetRepoStage.BUILDING, WidgetRepoStage.DOWNLOADING -> statusColors.active
-      WidgetRepoStage.QUEUED -> statusColors.warning
-      WidgetRepoStage.FAILED -> statusColors.error
-      WidgetRepoStage.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
   Surface(
-    modifier = Modifier.fillMaxWidth(),
-    shape = MaterialTheme.shapes.medium,
-    color = MaterialTheme.colorScheme.surface,
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    shape = MaterialTheme.shapes.small,
+    color = if (isPositive) statusColors.successContainer else statusColors.warningContainer,
   ) {
-    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Text(
-          text = item.displayName,
-          style = MaterialTheme.typography.titleSmall,
-          color = MaterialTheme.colorScheme.onSurface,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f),
-        )
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = MaterialTheme.colorScheme.surfaceVariant,
-        ) {
-          Text(
-            text = item.badgeText,
-            style = MaterialTheme.typography.labelSmall,
-            color = accent,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-          )
-        }
-        IconButton(
-          onClick = onRemove,
-          modifier = Modifier.testTag("remove_repo_${item.repoSlug}"),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.Close,
-            contentDescription = "Remove ${item.displayName}",
-            modifier = Modifier.size(18.dp),
-          )
-        }
-      }
-
-      LinearProgressIndicator(
-        progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
-        color = accent,
-        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
-      )
-
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-      ) {
-        Text(
-          text = item.detailText,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f).padding(end = 8.dp),
-        )
-        if (item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()) {
-          FilledTonalButton(
-            onClick = onDownload,
-            modifier = Modifier.height(48.dp).testTag("download_repo_${item.repoSlug}"),
-          ) {
-            Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Download", maxLines = 1)
-          }
-        }
-      }
-    }
+    Text(
+      text = text,
+      style = MaterialTheme.typography.labelSmall,
+      color = if (isPositive) statusColors.success else statusColors.warning,
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+    )
   }
 }

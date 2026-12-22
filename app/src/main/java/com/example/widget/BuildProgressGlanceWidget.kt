@@ -2,6 +2,7 @@ package com.example.widget
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
@@ -43,15 +44,13 @@ import androidx.glance.text.TextStyle
 import com.example.MainActivity
 import com.example.R
 import com.example.engine.FormatUtils
-import com.example.engine.NotificationHelper
-import com.example.service.ArchiveWatcherService
 
 class BuildProgressGlanceWidget : GlanceAppWidget() {
 
   override val sizeMode: SizeMode = SizeMode.Single
 
   override suspend fun provideGlance(context: Context, id: GlanceId) {
-    val snapshot = WidgetStateStore.loadSnapshot(context)
+    val snapshot = WidgetSyncEngine.loadSnapshot(context)
     provideContent {
       GlanceTheme {
         BuildProgressWidgetContent(context = context, snapshot = snapshot)
@@ -63,7 +62,7 @@ class BuildProgressGlanceWidget : GlanceAppWidget() {
 @Composable
 private fun BuildProgressWidgetContent(
   context: Context,
-  snapshot: WidgetStateSnapshot,
+  snapshot: WidgetSnapshot,
 ) {
   val bgColor = ColorProvider(day = Color(0xFFF2F7F6), night = Color(0xFF0A1114))
   val cardColor = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF111C21))
@@ -75,11 +74,15 @@ private fun BuildProgressWidgetContent(
   val amber = ColorProvider(day = Color(0xFFB45309), night = Color(0xFFFBBF24))
   val errorColor = ColorProvider(day = Color(0xFFBE123C), night = Color(0xFFFB7185))
   val chipBg = ColorProvider(day = Color(0xFFE5EFEC), night = Color(0xFF18272E))
+  val primaryBtnBg = ColorProvider(day = Color(0xFF047857), night = Color(0xFF10B981))
+  val onPrimary = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF0A1114))
+
+  val orderedRepos = WidgetSyncEngine.sortReposForProductivity(snapshot.repos)
+  val readyCount = snapshot.readyCount
 
   Column(
     modifier =
-      GlanceModifier
-        .fillMaxSize()
+      GlanceModifier.fillMaxSize()
         .appWidgetBackground()
         .background(bgColor)
         .widgetContainerCorner()
@@ -92,47 +95,70 @@ private fun BuildProgressWidgetContent(
     ) {
       Column(
         modifier =
-          GlanceModifier
-            .defaultWeight()
-            .clickable(actionStartActivity(openWatcherIntent(context))),
+          GlanceModifier.defaultWeight()
+            .clickable(actionStartActivity(openAppIntent(context))),
       ) {
         Text(
           text = "BUILD PROGRESS",
-          style =
-            TextStyle(
-              color = emerald,
-              fontSize = 11.sp,
-              fontWeight = FontWeight.Bold,
-            ),
+          style = TextStyle(color = emerald, fontSize = 11.sp, fontWeight = FontWeight.Bold),
           maxLines = 1,
         )
-        val subLine =
-          if (snapshot.isSyncing) "Syncing chosen repos…"
+        val subText =
+          if (snapshot.isSyncing) "Syncing repos…"
           else if (snapshot.updatedAt > 0L) {
             "${snapshot.summaryText} · ${FormatUtils.formatRelativeTime(snapshot.updatedAt)}"
           } else {
             snapshot.summaryText
           }
         Text(
-          text = subLine,
+          text = subText,
           style = TextStyle(color = textMuted, fontSize = 11.sp),
           maxLines = 1,
         )
       }
 
-      Spacer(modifier = GlanceModifier.width(8.dp))
+      if (readyCount > 0) {
+        Spacer(modifier = GlanceModifier.width(6.dp))
+        Row(
+          modifier =
+            GlanceModifier.cornerRadius(10.dp)
+              .background(primaryBtnBg)
+              .clickable(
+                actionStartService(
+                  intent = serviceIntent(context, WidgetSyncService.ACTION_DOWNLOAD_ALL),
+                  isForegroundService = true,
+                ),
+              )
+              .padding(horizontal = 8.dp, vertical = 7.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Image(
+            provider = ImageProvider(R.drawable.ic_widget_download),
+            contentDescription = context.getString(R.string.cd_widget_download),
+            colorFilter = ColorFilter.tint(onPrimary),
+            modifier = GlanceModifier.size(14.dp),
+          )
+          Spacer(modifier = GlanceModifier.width(4.dp))
+          Text(
+            text = if (readyCount == 1) "Get" else "All ($readyCount)",
+            style = TextStyle(color = onPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+          )
+        }
+      }
+
+      Spacer(modifier = GlanceModifier.width(6.dp))
 
       Box(
         modifier =
-          GlanceModifier
-            .size(36.dp)
+          GlanceModifier.size(34.dp)
             .cornerRadius(10.dp)
             .background(chipBg)
             .clickable(
               actionStartService(
-                intent = refreshServiceIntent(context),
+                intent = serviceIntent(context, WidgetSyncService.ACTION_REFRESH),
                 isForegroundService = true,
-              )
+              ),
             ),
         contentAlignment = Alignment.Center,
       ) {
@@ -145,34 +171,33 @@ private fun BuildProgressWidgetContent(
       }
     }
 
-    if (snapshot.repos.isEmpty()) {
+    if (orderedRepos.isEmpty()) {
       Box(
         modifier =
-          GlanceModifier
-            .fillMaxSize()
+          GlanceModifier.fillMaxSize()
             .cornerRadius(14.dp)
             .background(cardColor)
-            .clickable(actionStartActivity(openWatcherIntent(context)))
+            .clickable(actionStartActivity(openAppIntent(context)))
             .padding(14.dp),
         contentAlignment = Alignment.Center,
       ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
           Text(
-            text = "No repos chosen",
+            text = "No repos tracked",
             style = TextStyle(color = textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold),
             maxLines = 1,
           )
           Spacer(modifier = GlanceModifier.height(4.dp))
           Text(
-            text = "Tap to select GitHub repos in Watcher",
+            text = "Tap to add GitHub repos or extract a .zip",
             style = TextStyle(color = textMuted, fontSize = 11.sp),
             maxLines = 1,
           )
         }
       }
     } else {
-      LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-        items(snapshot.repos, itemId = { it.repoSlug.hashCode().toLong() }) { item ->
+      LazyColumn(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
+        items(orderedRepos, itemId = { it.repoSlug.hashCode().toLong() }) { item ->
           val accent =
             when (item.stage) {
               WidgetRepoStage.STAGED, WidgetRepoStage.READY -> emerald
@@ -182,84 +207,125 @@ private fun BuildProgressWidgetContent(
               WidgetRepoStage.IDLE -> textMuted
             }
 
-          val clickAction =
+          val cardClickAction =
             when {
-              item.stage == WidgetRepoStage.STAGED ->
-                actionStartActivity(openStagedIntent(context, item))
-              item.stage == WidgetRepoStage.DOWNLOADING ->
-                actionStartActivity(openWatcherIntent(context))
-              item.downloadUrl.isNotBlank() && item.stage == WidgetRepoStage.READY ->
+              item.stage == WidgetRepoStage.STAGED && item.stagedFolderPath.isNotBlank() ->
+                actionStartActivity(openStagedFolderIntent(context, item.stagedFolderPath))
+              item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() ->
                 actionStartService(
-                  intent = downloadRepoServiceIntent(context, item.repoSlug),
+                  intent =
+                    serviceIntent(
+                      context = context,
+                      action = WidgetSyncService.ACTION_DOWNLOAD_REPO,
+                      repoSlug = item.repoSlug,
+                    ),
                   isForegroundService = true,
                 )
+              item.stage == WidgetRepoStage.FAILED && item.htmlUrl.isNotBlank() ->
+                actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.htmlUrl)))
+              item.stage == WidgetRepoStage.DOWNLOADING ->
+                actionStartActivity(openAppIntent(context))
               else ->
                 actionStartService(
-                  intent = refreshServiceIntent(context),
+                  intent = serviceIntent(context, WidgetSyncService.ACTION_REFRESH),
                   isForegroundService = true,
                 )
             }
 
-          Column(modifier = GlanceModifier.fillMaxWidth().padding(bottom = 8.dp)) {
+          Column(modifier = GlanceModifier.fillMaxWidth().padding(bottom = 7.dp)) {
             Column(
               modifier =
-                GlanceModifier
-                  .fillMaxWidth()
+                GlanceModifier.fillMaxWidth()
                   .cornerRadius(14.dp)
                   .background(cardColor)
-                  .clickable(clickAction)
-                  .padding(horizontal = 12.dp, vertical = 10.dp),
+                  .clickable(cardClickAction)
+                  .padding(horizontal = 12.dp, vertical = 9.dp),
             ) {
               Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
               ) {
                 Text(
-                  text = item.displayName,
+                  text = item.repoSlug,
                   style =
-                    TextStyle(
-                      color = textPrimary,
-                      fontSize = 13.sp,
-                      fontWeight = FontWeight.Bold,
-                    ),
+                    TextStyle(color = textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold),
                   maxLines = 1,
                   modifier = GlanceModifier.defaultWeight(),
                 )
                 Spacer(modifier = GlanceModifier.width(8.dp))
                 Box(
                   modifier =
-                    GlanceModifier
-                      .cornerRadius(8.dp)
+                    GlanceModifier.cornerRadius(8.dp)
                       .background(chipBg)
                       .padding(horizontal = 7.dp, vertical = 2.dp),
                 ) {
                   Text(
                     text = item.badgeText,
-                    style =
-                      TextStyle(
-                        color = accent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                      ),
+                    style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                     maxLines = 1,
                   )
                 }
               }
 
-              Spacer(modifier = GlanceModifier.height(6.dp))
+              Spacer(modifier = GlanceModifier.height(5.dp))
 
               LinearProgressIndicator(
                 progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
-                modifier = GlanceModifier.fillMaxWidth().height(6.dp).cornerRadius(4.dp),
+                modifier = GlanceModifier.fillMaxWidth().height(5.dp).cornerRadius(4.dp),
                 color = accent,
                 backgroundColor = trackColor,
               )
 
-              Spacer(modifier = GlanceModifier.height(5.dp))
+              Spacer(modifier = GlanceModifier.height(4.dp))
 
               Text(
                 text = item.detailText,
-                style = TextStyle(color = textMuted, fontSize = 11.sp),
+                style = TextStyle(color = textMuted, fontSize = 10.sp),
+                maxLines = 1,
+              )
+            }
+          }
+        }
+      }
+
+      // Compact productivity footer bar
+      Row(
+        modifier = GlanceModifier.fillMaxWidth().padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Box(
+          modifier =
+            GlanceModifier.defaultWeight()
+              .cornerRadius(10.dp)
+              .background(chipBg)
+              .clickable(actionStartActivity(openAppIntent(context)))
+              .padding(vertical = 6.dp, horizontal = 10.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = "Open ZIP Tool",
+            style = TextStyle(color = textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+            maxLines = 1,
+          )
+        }
+        if (snapshot.stagedCount > 0) {
+          Spacer(modifier = GlanceModifier.width(6.dp))
+          val firstStaged = orderedRepos.firstOrNull {
+            it.stage == WidgetRepoStage.STAGED && it.stagedFolderPath.isNotBlank()
+          }
+          if (firstStaged != null) {
+            Box(
+              modifier =
+                GlanceModifier.defaultWeight()
+                  .cornerRadius(10.dp)
+                  .background(chipBg)
+                  .clickable(actionStartActivity(openStagedFolderIntent(context, firstStaged.stagedFolderPath)))
+                  .padding(vertical = 6.dp, horizontal = 10.dp),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = "Hand Off Ready (${snapshot.stagedCount})",
+                style = TextStyle(color = emerald, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                 maxLines = 1,
               )
             }
@@ -277,27 +343,23 @@ private fun GlanceModifier.widgetContainerCorner(): GlanceModifier =
     this.cornerRadius(16.dp)
   }
 
-private fun openWatcherIntent(context: Context): Intent =
+private fun openAppIntent(context: Context): Intent =
   Intent(context, MainActivity::class.java).apply {
     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    putExtra(NotificationHelper.EXTRA_OPEN_WATCHER, true)
   }
 
-private fun openStagedIntent(context: Context, item: RepoWidgetProgressItem): Intent =
+private fun openStagedFolderIntent(context: Context, folderPath: String): Intent =
   Intent(context, MainActivity::class.java).apply {
     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    putExtra(NotificationHelper.EXTRA_OPEN_WATCHER, true)
-    item.approvalId?.let { putExtra(NotificationHelper.EXTRA_PROMPT_APPROVAL_ID, it) }
-    item.stagedArchiveId?.let { putExtra(NotificationHelper.EXTRA_ARCHIVE_ID, it) }
+    putExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH, folderPath)
   }
 
-private fun refreshServiceIntent(context: Context): Intent =
-  Intent(context, ArchiveWatcherService::class.java).apply {
-    action = ArchiveWatcherService.ACTION_WIDGET_REFRESH
-  }
-
-private fun downloadRepoServiceIntent(context: Context, repoSlug: String): Intent =
-  Intent(context, ArchiveWatcherService::class.java).apply {
-    action = ArchiveWatcherService.ACTION_WIDGET_DOWNLOAD_REPO
-    putExtra(ArchiveWatcherService.EXTRA_WIDGET_REPO_SLUG, repoSlug)
+private fun serviceIntent(
+  context: Context,
+  action: String,
+  repoSlug: String? = null,
+): Intent =
+  Intent(context, WidgetSyncService::class.java).apply {
+    this.action = action
+    if (!repoSlug.isNullOrBlank()) putExtra(WidgetSyncService.EXTRA_REPO_SLUG, repoSlug)
   }

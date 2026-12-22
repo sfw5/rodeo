@@ -23,6 +23,17 @@ data class ExtractionResult(
   val mirroredToSaf: Boolean,
 )
 
+data class ExtractedFolderSummary(
+  val folderName: String,
+  val folderPath: String,
+  val fileCount: Int,
+  val apkCount: Int,
+  val totalBytes: Long,
+  val lastModified: Long,
+  val apkArtifacts: List<ApkArtifactInfo>,
+  val previewFiles: List<String>,
+)
+
 class ZipExtractionEngine(private val context: Context) {
 
   fun getWatchInboxDir(): File {
@@ -255,6 +266,46 @@ class ZipExtractionEngine(private val context: Context) {
         FileOutputStream(destination).use { output -> input.copyTo(output) }
       }
       destination
+    }
+
+  suspend fun listExtractedFolders(): List<ExtractedFolderSummary> = withContext(Dispatchers.IO) {
+    val root = getCentralOutputDir()
+    val dirs = root.listFiles()?.filter { it.isDirectory }.orEmpty()
+    dirs
+      .sortedByDescending { it.lastModified() }
+      .map { dir ->
+        val files = dir.walkTopDown().filter { it.isFile }.toList()
+        val totalBytes = files.sumOf { it.length() }
+        val apkFiles = files.filter { it.name.lowercase(Locale.US).endsWith(".apk") }
+        val apkInfos = apkFiles.map { file -> inspectApkStructure(file.relativeTo(dir).path, file) }
+        val previewFiles = files.take(8).map { it.relativeTo(dir).path }
+        ExtractedFolderSummary(
+          folderName = dir.name,
+          folderPath = dir.absolutePath,
+          fileCount = files.size,
+          apkCount = apkFiles.size,
+          totalBytes = totalBytes,
+          lastModified = dir.lastModified(),
+          apkArtifacts = apkInfos,
+          previewFiles = previewFiles,
+        )
+      }
+  }
+
+  suspend fun deleteExtractedFolder(folderPath: String): Boolean = withContext(Dispatchers.IO) {
+    val root = getCentralOutputDir().canonicalFile
+    val target = File(folderPath).canonicalFile
+    if (target.path == root.path || !target.path.startsWith(root.path + File.separator)) {
+      return@withContext false
+    }
+    target.deleteRecursively()
+  }
+
+  suspend fun mirrorSingleFileToSafFolder(treeUri: Uri, file: File): Boolean =
+    withContext(Dispatchers.IO) {
+      if (!file.exists()) return@withContext false
+      val folderName = file.parentFile?.name?.ifBlank { "extracted" } ?: "extracted"
+      mirrorApksToSafFolder(treeUri, folderName, listOf(file.name to file))
     }
 
   private fun openInputStream(uri: Uri): InputStream {

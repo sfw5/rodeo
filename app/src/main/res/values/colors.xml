@@ -7,4 +7,12 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <color name="widget_preview_bg">#FFF2F7F6</color>
+    <color name="widget_preview_card">#FFFFFFFF</color>
+    <color name="widget_preview_track">#FFD6E5E1</color>
+    <color name="widget_preview_text_primary">#FF0F2026</color>
+    <color name="widget_preview_text_muted">#FF4B646D</color>
+    <color name="widget_preview_emerald">#FF047857</color>
+    <color name="widget_preview_cyan">#FF0369A1</color>
+    <color name="widget_preview_chip_bg">#FFE5EFEC</color>
 </resources>
