@@ -121,7 +121,29 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
     $params["ContentType"] = "application/json"
     $params["Body"] = ($Body | ConvertTo-Json -Depth 5)
   }
-  return Invoke-RestMethod @params
+  try {
+    return Invoke-RestMethod @params
+  } catch {
+    $msg = $_.Exception.Message
+    try {
+      if ($_.Exception.Response) {
+        $stream = $_.Exception.Response.GetResponseStream()
+        if ($stream) {
+          $sr = New-Object System.IO.StreamReader($stream)
+          $errBody = $sr.ReadToEnd()
+          $sr.Dispose()
+          if ($errBody) {
+            $errJson = $errBody | ConvertFrom-Json
+            if ($errJson -and $errJson.message) {
+              $code = [int]$_.Exception.Response.StatusCode
+              $msg = "GitHub API ${code}: $($errJson.message)"
+            }
+          }
+        }
+      }
+    } catch {}
+    throw $msg
+  }
 }
 
 function Parse-ReposConf([string]$Text) {
@@ -355,11 +377,24 @@ function Pull-Shared([string]$Tok) {
   if (-not $path) { $path = "repos.conf" }
   $enc = ($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
   $resp = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok
+  if (-not $resp -or -not $resp.content) { throw "$path in $cleanRepo is empty or unreadable." }
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($resp.content -replace '\s', '')))
   $repos = Parse-ReposConf $text
   Set-Content -Path $ReposFile -Value (Format-ReposConf $repos) -Encoding UTF8 -NoNewline
+  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $path }
+  $script:State.syncRepo = $cleanRepo
+  $script:State.syncPath = $path
   $script:State.repos = $repos
-  return $repos
+  $existing = @{}
+  foreach ($b in $script:State.builds) { $existing[$b.repo.ToLowerInvariant()] = $b }
+  $merged = New-Object System.Collections.Generic.List[hashtable]
+  foreach ($r in $repos) {
+    $k = $r.ToLowerInvariant()
+    if ($existing.ContainsKey($k)) { $merged.Add($existing[$k]) }
+    else { $merged.Add(@{ repo = $r; run = ""; status = "IDLE"; detail = "Pulled from shared config - click Sync Builds"; pkg = ""; sha = ""; artId = ""; apkPath = "" }) }
+  }
+  $script:State.builds = $merged.ToArray()
+  return ,$repos
 }
 
 function Push-Shared([string]$Tok) {
@@ -370,10 +405,21 @@ function Push-Shared([string]$Tok) {
   $enc = ($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
   $sha = $null
   try { $sha = (Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok).sha } catch {}
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Format-ReposConf $script:State.repos)))
+  $reposToPush = @($script:State.repos)
+  if ($reposToPush.Count -eq 0 -and (Test-Path $ReposFile)) {
+    $reposToPush = Parse-ReposConf (Get-Content -Raw -Path $ReposFile)
+  }
+  if ($reposToPush.Count -eq 0 -and $script:State.builds.Count -gt 0) {
+    $reposToPush = @($script:State.builds | ForEach-Object { $_.repo } | Where-Object { $_ })
+  }
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Format-ReposConf $reposToPush)))
   $payload = @{ message = "Update shared repos.conf from Windows Web App"; content = $b64 }
   if ($sha) { $payload["sha"] = $sha }
   Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok -Method "PUT" -Body $payload | Out-Null
+  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $path }
+  $script:State.syncRepo = $cleanRepo
+  $script:State.syncPath = $path
+  $script:State.repos = $reposToPush
 }
 
 function Resolve-Repos([string]$Tok) {
@@ -434,7 +480,7 @@ try {
 
     # Protect loopback mutation APIs from cross-origin browser requests
     $origin = $req.Headers["Origin"]
-    if ($origin -and ($origin -ne "http://127.0.0.1:${Port}")) {
+    if ($origin -and ($origin -ne "http://127.0.0.1:${Port}") -and ($origin -ne "http://localhost:${Port}")) {
       Send-Json $resp 403 @{ error = "Forbidden origin" }
       continue
     }
@@ -469,17 +515,26 @@ try {
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/pair") {
         $body = Read-JsonBody $req
-        $ip = ([string]$body.host).Trim()
-        $pp = ([string]$body.pairPort).Trim()
-        $cd = ([string]$body.code).Trim()
-        $cp = ([string]$body.connectPort).Trim()
         if (-not $script:State.adbPath) { throw "adb.exe not found." }
-        if ($ip -notmatch '^[A-Za-z0-9._:-]+$' -or $pp -notmatch '^\d{1,5}$' -or $cd -notmatch '^\d{4,10}$') {
-          throw "Enter a valid IP address, pairing port, and pairing code."
+        $pairAddr = ([string]$body.pairAddress).Trim()
+        if (-not $pairAddr) {
+          $h = ([string]$body.host).Trim(); $pp = ([string]$body.pairPort).Trim()
+          if ($h -and $pp) { $pairAddr = "${h}:${pp}" }
         }
-        $out = (Invoke-Native $script:State.adbPath @("pair", "${ip}:${pp}", $cd)).text
-        if ($cp -match '^\d{1,5}$') {
-          $cout = (Invoke-Native $script:State.adbPath @("connect", "${ip}:${cp}")).text
+        $cd = ([string]$body.code).Trim()
+        if ($pairAddr -notmatch '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+          throw "Enter a valid pairing address (IP:Port)."
+        }
+        $pairHost = $matches[1]
+        if ($cd -notmatch '^\d{4,10}$') {
+          throw "Enter a valid pairing code."
+        }
+        $out = (Invoke-Native $script:State.adbPath @("pair", $pairAddr, $cd)).text
+        $connAddr = ([string]$body.connectAddress).Trim()
+        if (-not $connAddr -and $body.connectPort) { $connAddr = ([string]$body.connectPort).Trim() }
+        if ($connAddr -match '^\d{1,5}$') { $connAddr = "${pairHost}:${connAddr}" }
+        if ($connAddr -match '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+          $cout = (Invoke-Native $script:State.adbPath @("connect", $connAddr)).text
           $out = "$out`n$cout"
         }
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
@@ -488,13 +543,21 @@ try {
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/connect") {
         $body = Read-JsonBody $req
-        $ip = ([string]$body.host).Trim()
-        $cp = ([string]$body.connectPort).Trim()
         if (-not $script:State.adbPath) { throw "adb.exe not found." }
-        if ($ip -notmatch '^[A-Za-z0-9._:-]+$' -or $cp -notmatch '^\d{1,5}$') {
-          throw "Enter a valid IP address and connect port."
+        $connAddr = ([string]$body.connectAddress).Trim()
+        $pairAddr = ([string]$body.pairAddress).Trim()
+        if (-not $connAddr) {
+          $h = ([string]$body.host).Trim(); $cp = ([string]$body.connectPort).Trim()
+          if ($h -and $cp) { $connAddr = "${h}:${cp}" }
+          elseif ($pairAddr) { $connAddr = $pairAddr }
         }
-        $out = (Invoke-Native $script:State.adbPath @("connect", "${ip}:${cp}")).text
+        if ($connAddr -match '^\d{1,5}$' -and $pairAddr -match '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$') {
+          $connAddr = "$($matches[1]):${connAddr}"
+        }
+        if ($connAddr -notmatch '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+          throw "Enter a valid ADB address (IP:Port)."
+        }
+        $out = (Invoke-Native $script:State.adbPath @("connect", $connAddr)).text
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
         Send-Json $resp 200 @{ ok = $true; output = $out; state = (Get-PublicState) }
       }
@@ -502,7 +565,7 @@ try {
         $tok = Read-SavedToken
         if (-not $tok) { throw "Save a GitHub token first." }
         $repos = Pull-Shared $tok
-        $script:State.status = "Pulled $($repos.Count) shared repo(s)."
+        $script:State.status = "Pulled $($repos.Count) repo(s) from $($script:State.syncRepo)/$($script:State.syncPath)."
         Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/shared/push") {
@@ -510,7 +573,7 @@ try {
         if (-not $tok) { throw "Save a GitHub token first." }
         if ($script:State.repos.Count -eq 0) { $script:State.repos = @(Resolve-Repos $tok) }
         Push-Shared $tok
-        $script:State.status = "Pushed $($script:State.repos.Count) shared repo(s)."
+        $script:State.status = "Pushed $($script:State.repos.Count) repo(s) to $($script:State.syncRepo)/$($script:State.syncPath)."
         Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/sync") {

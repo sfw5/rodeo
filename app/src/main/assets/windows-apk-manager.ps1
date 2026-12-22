@@ -141,7 +141,29 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
     $params["ContentType"] = "application/json"
     $params["Body"] = ($Body | ConvertTo-Json -Depth 5)
   }
-  return Invoke-RestMethod @params
+  try {
+    return Invoke-RestMethod @params
+  } catch {
+    $msg = $_.Exception.Message
+    try {
+      if ($_.Exception.Response) {
+        $stream = $_.Exception.Response.GetResponseStream()
+        if ($stream) {
+          $sr = New-Object System.IO.StreamReader($stream)
+          $errBody = $sr.ReadToEnd()
+          $sr.Dispose()
+          if ($errBody) {
+            $errJson = $errBody | ConvertFrom-Json
+            if ($errJson -and $errJson.message) {
+              $code = [int]$_.Exception.Response.StatusCode
+              $msg = "GitHub API ${code}: $($errJson.message)"
+            }
+          }
+        }
+      }
+    } catch {}
+    throw $msg
+  }
 }
 
 function Parse-ReposConf([string]$Text) {
@@ -182,6 +204,7 @@ function Pull-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path) {
   if ([string]::IsNullOrWhiteSpace($cleanPath)) { $cleanPath = "repos.conf" }
   $encodedPath = ($cleanPath -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
   $resp = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token
+  if (-not $resp -or -not $resp.content) { throw "$cleanPath in $cleanRepo is empty or unreadable." }
   $b64 = ($resp.content -replace '\s', '')
   $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
   $repos = Parse-ReposConf $text
@@ -984,41 +1007,32 @@ function Show-PairDeviceDialog {
   $hint.Location = New-Object System.Drawing.Point(16, 12)
   $hint.Size = New-Object System.Drawing.Size(392, 34)
 
-  $lblHost = New-Object System.Windows.Forms.Label
-  $lblHost.Text = "Phone IP Address"
-  $lblHost.Location = New-Object System.Drawing.Point(16, 54)
-  $lblHost.AutoSize = $true
-  $txtHost = New-Object System.Windows.Forms.TextBox
-  $txtHost.Location = New-Object System.Drawing.Point(16, 74)
-  $txtHost.Size = New-Object System.Drawing.Size(210, 24)
-  $txtHost.BackColor = $CardDark; $txtHost.ForeColor = $TextMain
-
-  $lblPairPort = New-Object System.Windows.Forms.Label
-  $lblPairPort.Text = "Pairing Port"
-  $lblPairPort.Location = New-Object System.Drawing.Point(240, 54)
-  $lblPairPort.AutoSize = $true
-  $txtPairPort = New-Object System.Windows.Forms.TextBox
-  $txtPairPort.Location = New-Object System.Drawing.Point(240, 74)
-  $txtPairPort.Size = New-Object System.Drawing.Size(80, 24)
-  $txtPairPort.BackColor = $CardDark; $txtPairPort.ForeColor = $TextMain
+  $lblPairAddr = New-Object System.Windows.Forms.Label
+  $lblPairAddr.Text = "Pairing Address (IP:Port)"
+  $lblPairAddr.Location = New-Object System.Drawing.Point(16, 54)
+  $lblPairAddr.AutoSize = $true
+  $txtPairAddr = New-Object System.Windows.Forms.TextBox
+  $txtPairAddr.Location = New-Object System.Drawing.Point(16, 74)
+  $txtPairAddr.Size = New-Object System.Drawing.Size(294, 24)
+  $txtPairAddr.BackColor = $CardDark; $txtPairAddr.ForeColor = $TextMain
 
   $lblCode = New-Object System.Windows.Forms.Label
   $lblCode.Text = "Code"
-  $lblCode.Location = New-Object System.Drawing.Point(332, 54)
+  $lblCode.Location = New-Object System.Drawing.Point(322, 54)
   $lblCode.AutoSize = $true
   $txtCode = New-Object System.Windows.Forms.TextBox
-  $txtCode.Location = New-Object System.Drawing.Point(332, 74)
-  $txtCode.Size = New-Object System.Drawing.Size(76, 24)
+  $txtCode.Location = New-Object System.Drawing.Point(322, 74)
+  $txtCode.Size = New-Object System.Drawing.Size(86, 24)
   $txtCode.BackColor = $CardDark; $txtCode.ForeColor = $TextMain
 
-  $lblConnPort = New-Object System.Windows.Forms.Label
-  $lblConnPort.Text = "Connect Port (shown on main Wireless debugging screen)"
-  $lblConnPort.Location = New-Object System.Drawing.Point(16, 112)
-  $lblConnPort.AutoSize = $true
-  $txtConnPort = New-Object System.Windows.Forms.TextBox
-  $txtConnPort.Location = New-Object System.Drawing.Point(16, 132)
-  $txtConnPort.Size = New-Object System.Drawing.Size(120, 24)
-  $txtConnPort.BackColor = $CardDark; $txtConnPort.ForeColor = $TextMain
+  $lblConnAddr = New-Object System.Windows.Forms.Label
+  $lblConnAddr.Text = "Connect Address (IP:Port or port only, from Wireless debugging screen)"
+  $lblConnAddr.Location = New-Object System.Drawing.Point(16, 112)
+  $lblConnAddr.AutoSize = $true
+  $txtConnAddr = New-Object System.Windows.Forms.TextBox
+  $txtConnAddr.Location = New-Object System.Drawing.Point(16, 132)
+  $txtConnAddr.Size = New-Object System.Drawing.Size(392, 24)
+  $txtConnAddr.BackColor = $CardDark; $txtConnAddr.ForeColor = $TextMain
 
   $txtOut = New-Object System.Windows.Forms.TextBox
   $txtOut.Location = New-Object System.Drawing.Point(16, 168)
@@ -1040,40 +1054,49 @@ function Show-PairDeviceDialog {
   $btnClose.Add_Click({ $dlg.Close() })
 
   $btnDoPair.Add_Click({
-    $h = $txtHost.Text.Trim()
-    $pp = $txtPairPort.Text.Trim()
+    $pairAddr = $txtPairAddr.Text.Trim()
     $cd = $txtCode.Text.Trim()
-    $cp = $txtConnPort.Text.Trim()
-    if (-not $h -or -not $pp -or -not $cd) {
-      $txtOut.Text = "Enter IP address, pairing port, and 6-digit pairing code."
+    $connAddr = $txtConnAddr.Text.Trim()
+    if ($pairAddr -notmatch '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+      $txtOut.Text = "Enter a valid pairing address (IP:Port)."
       return
     }
-    $txtOut.Text = "Pairing with ${h}:${pp}..."
+    $pairHost = $matches[1]
+    if ($cd -notmatch '^\d{4,10}$') {
+      $txtOut.Text = "Enter a valid pairing code."
+      return
+    }
+    $txtOut.Text = "Pairing with ${pairAddr}..."
     [System.Windows.Forms.Application]::DoEvents()
-    $pairRes = ((Invoke-Native $script:AdbPath @("pair", "${h}:${pp}", $cd)).lines -join "`r`n")
+    $pairRes = ((Invoke-Native $script:AdbPath @("pair", $pairAddr, $cd)).lines -join "`r`n")
     $txtOut.Text = $pairRes
-    if ($cp) {
-      $connRes = ((Invoke-Native $script:AdbPath @("connect", "${h}:${cp}")).lines -join "`r`n")
+    if ($connAddr -match '^\d{1,5}$') { $connAddr = "${pairHost}:${connAddr}" }
+    if ($connAddr -match '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+      $connRes = ((Invoke-Native $script:AdbPath @("connect", $connAddr)).lines -join "`r`n")
       $txtOut.Text = "$pairRes`r`n$connRes"
     }
     Refresh-DeviceList
   })
 
   $btnDoConn.Add_Click({
-    $h = $txtHost.Text.Trim()
-    $cp = $txtConnPort.Text.Trim()
-    if (-not $h -or -not $cp) {
-      $txtOut.Text = "Enter IP address and connect port."
+    $pairAddr = $txtPairAddr.Text.Trim()
+    $connAddr = $txtConnAddr.Text.Trim()
+    if (-not $connAddr) { $connAddr = $pairAddr }
+    if ($connAddr -match '^\d{1,5}$' -and $pairAddr -match '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$') {
+      $connAddr = "$($matches[1]):${connAddr}"
+    }
+    if ($connAddr -notmatch '^([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{1,5})$') {
+      $txtOut.Text = "Enter a valid ADB address (IP:Port)."
       return
     }
-    $txtOut.Text = "Connecting to ${h}:${cp}..."
+    $txtOut.Text = "Connecting to ${connAddr}..."
     [System.Windows.Forms.Application]::DoEvents()
-    $connRes = ((Invoke-Native $script:AdbPath @("connect", "${h}:${cp}")).lines -join "`r`n")
+    $connRes = ((Invoke-Native $script:AdbPath @("connect", $connAddr)).lines -join "`r`n")
     $txtOut.Text = $connRes
     Refresh-DeviceList
   })
 
-  $dlg.Controls.AddRange(@($hint, $lblHost, $txtHost, $lblPairPort, $txtPairPort, $lblCode, $txtCode, $lblConnPort, $txtConnPort, $txtOut, $btnDoPair, $btnDoConn, $btnClose))
+  $dlg.Controls.AddRange(@($hint, $lblPairAddr, $txtPairAddr, $lblCode, $txtCode, $lblConnAddr, $txtConnAddr, $txtOut, $btnDoPair, $btnDoConn, $btnClose))
   [void]$dlg.ShowDialog($Form)
 }
 
@@ -1192,29 +1215,57 @@ $BtnSettings.Add_Click({ Show-SettingsDialog })
 $BtnSync.Add_Click({ Run-Sync })
 
 $BtnPull.Add_Click({
-  if (-not $script:Token -or -not $script:SyncRepo) { Show-SettingsDialog }
+  if (-not $script:Token -or -not $script:SyncRepo) {
+    Set-Status "Set your GitHub token and shared repo (owner/repo) in Settings first."
+    Show-SettingsDialog
+  }
   if (-not $script:Token -or -not $script:SyncRepo) { return }
+  $BtnPull.Enabled = $false
+  $BtnPush.Enabled = $false
   try {
+    Set-Status "Pulling $($script:SyncPath) from $($script:SyncRepo)..."
     $pulled = Pull-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath
     $script:Repos = $pulled
-    Set-Status "Pulled $($pulled.Count) repos from $($script:SyncRepo)/$($script:SyncPath)"
+    $existing = @{}
+    foreach ($b in $script:Builds) { $existing[$b.repo.ToLowerInvariant()] = $b }
+    $merged = New-Object System.Collections.Generic.List[hashtable]
+    foreach ($r in $pulled) {
+      $k = $r.ToLowerInvariant()
+      if ($existing.ContainsKey($k)) { $merged.Add($existing[$k]) }
+      else { $merged.Add(@{ repo = $r; run = ""; status = "IDLE"; detail = "Pulled from shared config - click Sync Builds"; pkg = ""; sha = ""; artId = ""; apkPath = ""; targets = @() }) }
+    }
+    $script:Builds = $merged
+    Render-Builds
+    Set-Status "Pulled $($pulled.Count) repo(s) from $($script:SyncRepo)/$($script:SyncPath)"
   } catch {
     Set-Status "Pull failed: $($_.Exception.Message)"
+  } finally {
+    $BtnPull.Enabled = $true
+    $BtnPush.Enabled = $true
   }
 })
 
 $BtnPush.Add_Click({
-  if (-not $script:Token -or -not $script:SyncRepo) { Show-SettingsDialog }
-  if (-not $script:Token -or -not $script:SyncRepo) { return }
-  if ($script:Repos.Count -eq 0) {
-    $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
-    $script:Repos = $loaded.repos
+  if (-not $script:Token -or -not $script:SyncRepo) {
+    Set-Status "Set your GitHub token and shared repo (owner/repo) in Settings first."
+    Show-SettingsDialog
   }
+  if (-not $script:Token -or -not $script:SyncRepo) { return }
+  $BtnPull.Enabled = $false
+  $BtnPush.Enabled = $false
   try {
+    if ($script:Repos.Count -eq 0) {
+      $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
+      $script:Repos = $loaded.repos
+    }
+    Set-Status "Pushing $($script:Repos.Count) repo(s) to $($script:SyncRepo)/$($script:SyncPath)..."
     Push-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath -Repos $script:Repos
-    Set-Status "Pushed $($script:Repos.Count) repos to $($script:SyncRepo)/$($script:SyncPath)"
+    Set-Status "Pushed $($script:Repos.Count) repo(s) to $($script:SyncRepo)/$($script:SyncPath)"
   } catch {
     Set-Status "Push failed: $($_.Exception.Message)"
+  } finally {
+    $BtnPull.Enabled = $true
+    $BtnPush.Enabled = $true
   }
 })
 

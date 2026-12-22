@@ -367,12 +367,8 @@
       <p>On your phone: Settings → Developer options → Wireless debugging → Pair device with pairing code.</p>
       <div class="row">
         <div class="field" style="flex:2;">
-          <label for="pairHost">Phone IP Address</label>
-          <input id="pairHost" type="text" placeholder="192.168.1.42" />
-        </div>
-        <div class="field">
-          <label for="pairPort">Pairing Port</label>
-          <input id="pairPort" type="text" placeholder="37123" />
+          <label for="pairAddress">Pairing Address (IP:Port)</label>
+          <input id="pairAddress" type="text" placeholder="192.168.1.42:37123" />
         </div>
         <div class="field">
           <label for="pairCode">Code</label>
@@ -380,8 +376,8 @@
         </div>
       </div>
       <div class="field">
-        <label for="connectPort">Connect Port (from main Wireless debugging screen)</label>
-        <input id="connectPort" type="text" placeholder="41234" />
+        <label for="connectAddress">Connect Address (IP:Port or port only, from Wireless debugging screen)</label>
+        <input id="connectAddress" type="text" placeholder="192.168.1.42:41234" />
       </div>
       <pre id="pairOutput" class="console">Waiting for pairing details…</pre>
       <div class="modal-actions">
@@ -644,20 +640,38 @@
     });
 
     $("btnPull").addEventListener("click", async () => {
-      if (!state.hasToken || !state.syncRepo) { openSettings(); return; }
+      if (!state.hasToken || !state.syncRepo) {
+        $("statusText").textContent = "Set your GitHub token and shared repo (owner/repo) in Settings first.";
+        openSettings();
+        return;
+      }
+      state.busy = true;
+      updateButtons();
+      $("statusText").textContent = `Pulling ${state.syncPath} from ${state.syncRepo}…`;
       try {
         applyState(await api("/api/shared/pull", "POST", {}));
       } catch (err) {
         $("statusText").textContent = `Pull failed: ${err.message}`;
+        state.busy = false;
+        updateButtons();
       }
     });
 
     $("btnPush").addEventListener("click", async () => {
-      if (!state.hasToken || !state.syncRepo) { openSettings(); return; }
+      if (!state.hasToken || !state.syncRepo) {
+        $("statusText").textContent = "Set your GitHub token and shared repo (owner/repo) in Settings first.";
+        openSettings();
+        return;
+      }
+      state.busy = true;
+      updateButtons();
+      $("statusText").textContent = `Pushing ${state.syncPath} to ${state.syncRepo}…`;
       try {
         applyState(await api("/api/shared/push", "POST", {}));
       } catch (err) {
         $("statusText").textContent = `Push failed: ${err.message}`;
+        state.busy = false;
+        updateButtons();
       }
     });
 
@@ -665,13 +679,12 @@
     $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("open"));
 
     $("btnDoPair").addEventListener("click", async () => {
-      const host = $("pairHost").value.trim();
-      const pairPort = $("pairPort").value.trim();
+      const pairAddress = $("pairAddress").value.trim();
       const code = $("pairCode").value.trim();
-      const connectPort = $("connectPort").value.trim();
+      const connectAddress = $("connectAddress").value.trim();
       $("pairOutput").textContent = "Pairing…";
       try {
-        const res = await api("/api/pair", "POST", { host, pairPort, code, connectPort });
+        const res = await api("/api/pair", "POST", { pairAddress, code, connectAddress });
         $("pairOutput").textContent = res.output || "Done.";
         applyState(res.state);
       } catch (err) {
@@ -680,11 +693,11 @@
     });
 
     $("btnDoConnect").addEventListener("click", async () => {
-      const host = $("pairHost").value.trim();
-      const connectPort = $("connectPort").value.trim();
+      const pairAddress = $("pairAddress").value.trim();
+      const connectAddress = $("connectAddress").value.trim();
       $("pairOutput").textContent = "Connecting…";
       try {
-        const res = await api("/api/connect", "POST", { host, connectPort });
+        const res = await api("/api/connect", "POST", { connectAddress: connectAddress || pairAddress, pairAddress });
         $("pairOutput").textContent = res.output || "Done.";
         applyState(res.state);
       } catch (err) {
