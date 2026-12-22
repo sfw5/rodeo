@@ -17,6 +17,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+trap {
+  Write-Host ""
+  Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+  if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
+    Write-Host "        Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" -ForegroundColor DarkGray
+  }
+  if ($Host.Name -eq "ConsoleHost") {
+    Read-Host "Press Enter to exit" | Out-Null
+  }
+  exit 1
+}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.Windows.Forms
@@ -222,7 +233,7 @@ function Get-ConnectedAdbDevices([string]$Adb) {
         model  = $model
         abi    = $abi
         type   = $connType
-        label  = "$model [$connType] · $serial" + $(if ($abi) { " ($abi)" } else { "" })
+        label  = "$model [$connType] | $serial" + $(if ($abi) { " ($abi)" } else { "" })
       })
     }
   }
@@ -394,7 +405,7 @@ function Compare-BuildWithDevices {
     if ($lastSha -and $lastSha -eq $ApkSha) {
       return @{ status = "SAME"; detail = "Matches cached SHA ($($ApkSha.Substring(0,8)))"; targets = @() }
     }
-    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) · select device"; targets = @() }
+    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) | select device"; targets = @() }
   }
 
   $needed = New-Object System.Collections.Generic.List[hashtable]
@@ -472,10 +483,10 @@ function Sync-BuildsData {
     $entry.run = "#$($latest.run_number)"
     if ($latest.status -ne "completed") {
       $entry.status = "BUILDING"
-      $entry.detail = "$($latest.head_branch) · $($latest.status)"
+      $entry.detail = "$($latest.head_branch) | $($latest.status)"
     } elseif ($latest.conclusion -ne "success") {
       $entry.status = "FAILED"
-      $entry.detail = "$($latest.head_branch) · $($latest.conclusion)"
+      $entry.detail = "$($latest.head_branch) | $($latest.conclusion)"
     }
 
     $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)
@@ -680,7 +691,7 @@ $TextMain = [System.Drawing.Color]::FromArgb(236, 240, 246)
 $TextSub = [System.Drawing.Color]::FromArgb(156, 167, 184)
 
 $Form = New-Object System.Windows.Forms.Form
-$Form.Text = "Windows APK Manager — Archive Watcher"
+$Form.Text = "Windows APK Manager - Archive Watcher"
 $Form.Size = New-Object System.Drawing.Size(920, 680)
 $Form.MinimumSize = New-Object System.Drawing.Size(760, 560)
 $Form.StartPosition = "CenterScreen"
@@ -716,7 +727,7 @@ $TitleLabel.AutoSize = $true
 $TitleLabel.Location = New-Object System.Drawing.Point(16, 10)
 
 $SubtitleLabel = New-Object System.Windows.Forms.Label
-$SubtitleLabel.Text = "Shared Archive Watcher · Exact SHA-256 ADB Push"
+$SubtitleLabel.Text = "Shared Archive Watcher | Exact SHA-256 ADB Push"
 $SubtitleLabel.ForeColor = $TextSub
 $SubtitleLabel.AutoSize = $true
 $SubtitleLabel.Location = New-Object System.Drawing.Point(18, 39)
@@ -762,7 +773,7 @@ $DevList.ForeColor = $TextMain
 $DevList.BorderStyle = "FixedSingle"
 
 $DevEmptyLabel = New-Object System.Windows.Forms.Label
-$DevEmptyLabel.Text = "No ADB devices connected — plug in USB or click Pair Device."
+$DevEmptyLabel.Text = "No ADB devices connected - plug in USB or click Pair Device."
 $DevEmptyLabel.ForeColor = $TextSub
 $DevEmptyLabel.AutoSize = $true
 $DevEmptyLabel.Location = New-Object System.Drawing.Point(26, 68)
@@ -913,10 +924,10 @@ function Refresh-DeviceList {
   $script:Devices = Get-ConnectedAdbDevices -Adb $script:AdbPath
   $DevList.Items.Clear()
   if (-not $script:AdbPath) {
-    $DevEmptyLabel.Text = "adb.exe not found — install Android SDK Platform Tools."
+    $DevEmptyLabel.Text = "adb.exe not found - install Android SDK Platform Tools."
     $DevEmptyLabel.Visible = $true
   } elseif ($script:Devices.Count -eq 0) {
-    $DevEmptyLabel.Text = "No ADB devices connected — plug in USB or click Pair Device."
+    $DevEmptyLabel.Text = "No ADB devices connected - plug in USB or click Pair Device."
     $DevEmptyLabel.Visible = $true
   } else {
     $DevEmptyLabel.Visible = $false
@@ -1052,7 +1063,7 @@ function Show-PairDeviceDialog {
 
 function Show-SettingsDialog {
   $dlg = New-Object System.Windows.Forms.Form
-  $dlg.Text = "Settings — GitHub & Shared Repo"
+  $dlg.Text = "Settings - GitHub & Shared Repo"
   $dlg.Size = New-Object System.Drawing.Size(440, 260)
   $dlg.StartPosition = "CenterParent"
   $dlg.FormBorderStyle = "FixedDialog"
@@ -1130,7 +1141,7 @@ function Run-Sync {
     Render-Builds
     $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
     $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
-    Set-Status "Synced $($script:Repos.Count) repos · $sameN up to date · $outN ready to install" $Progress.Maximum $Progress.Maximum
+    Set-Status "Synced $($script:Repos.Count) repos | $sameN up to date | $outN ready to install" $Progress.Maximum $Progress.Maximum
   } finally {
     $BtnSync.Enabled = $true
     Update-InstallAllButton
@@ -1212,7 +1223,7 @@ $BtnInstallAll.Add_Click({
       }
     }
     Render-Builds
-    Set-Status "Install All complete · $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)." $Progress.Maximum $Progress.Maximum
+    Set-Status "Install All complete | $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)." $Progress.Maximum $Progress.Maximum
   } finally {
     $BtnSync.Enabled = $true
     Update-InstallAllButton
@@ -1222,7 +1233,7 @@ $BtnInstallAll.Add_Click({
 $Form.Add_Shown({
   Refresh-DeviceList
   if ($script:Token) {
-    Set-Status "Ready — click Sync Builds to compare APKs against selected device(s)."
+    Set-Status "Ready - click Sync Builds to compare APKs against selected device(s)."
   } else {
     Set-Status "Click Settings to save your GitHub token, then Sync Builds."
   }

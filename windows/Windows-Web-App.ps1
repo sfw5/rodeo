@@ -10,6 +10,17 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+trap {
+  Write-Host ""
+  Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
+  if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
+    Write-Host "        Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" -ForegroundColor DarkGray
+  }
+  if ($Host.Name -eq "ConsoleHost") {
+    Read-Host "Press Enter to exit" | Out-Null
+  }
+  exit 1
+}
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -244,7 +255,7 @@ function Compare-Build($Repo, $Pkg, $ApkSha, $Adb, $Targets, $InstDb) {
     if ($rec -and $rec.sha -eq $ApkSha) {
       return @{ status = "SAME"; detail = "Matches cached SHA ($($ApkSha.Substring(0,8)))" }
     }
-    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) · select device" }
+    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) | select device" }
   }
   $needed = 0; $same = 0
   foreach ($d in $Targets) {
@@ -364,10 +375,25 @@ function Resolve-Repos([string]$Tok) {
   return @($apiRepos | ForEach-Object { $_.full_name } | Where-Object { $_ })
 }
 
-$Prefix = "http://127.0.0.1:${Port}/"
-$Listener = New-Object System.Net.HttpListener
-$Listener.Prefixes.Add($Prefix)
-$Listener.Start()
+$Listener = $null
+$Prefix = ""
+foreach ($tryPort in ($Port..($Port + 10))) {
+  $candidate = New-Object System.Net.HttpListener
+  $tryPrefix = "http://127.0.0.1:${tryPort}/"
+  $candidate.Prefixes.Add($tryPrefix)
+  try {
+    $candidate.Start()
+    $Listener = $candidate
+    $Port = $tryPort
+    $Prefix = $tryPrefix
+    break
+  } catch {
+    try { $candidate.Close() } catch {}
+  }
+}
+if ($null -eq $Listener) {
+  throw "Could not start local server on ports ${Port}-$($Port + 10). Close any existing copy and try again."
+}
 
 Write-Host "Windows APK Manager Web App running at $Prefix" -ForegroundColor Cyan
 Write-Host "Keep this window open while using the app. Press Ctrl+C to stop." -ForegroundColor DarkGray
@@ -496,8 +522,8 @@ try {
             $latest = $runs.workflow_runs | Select-Object -First 1
             if ($null -eq $latest) { $entry.detail = "No workflow runs"; $builds.Add($entry); continue }
             $entry.run = "#$($latest.run_number)"
-            if ($latest.status -ne "completed") { $entry.status = "BUILDING"; $entry.detail = "$($latest.head_branch) · $($latest.status)" }
-            elseif ($latest.conclusion -ne "success") { $entry.status = "FAILED"; $entry.detail = "$($latest.head_branch) · $($latest.conclusion)" }
+            if ($latest.status -ne "completed") { $entry.status = "BUILDING"; $entry.detail = "$($latest.head_branch) | $($latest.status)" }
+            elseif ($latest.conclusion -ne "success") { $entry.status = "FAILED"; $entry.detail = "$($latest.head_branch) | $($latest.conclusion)" }
 
             $chosenRun = $null; $chosenArt = $null
             foreach ($cand in @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)) {
@@ -552,7 +578,7 @@ try {
         $outN = @($script:State.builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
         $sameN = @($script:State.builds | Where-Object { $_.status -eq "SAME" }).Count
         $script:State.progress = $script:State.progressMax
-        $script:State.status = "Synced $($repos.Count) repo(s) · $sameN up to date · $outN ready to install"
+        $script:State.status = "Synced $($repos.Count) repo(s) | $sameN up to date | $outN ready to install"
         Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/install-all") {
@@ -581,7 +607,7 @@ try {
           $item.status = $cmp.status
           $item.detail = $cmp.detail
         }
-        $script:State.status = "Install All complete · $ok succeeded, $fail failed across $($targets.Count) device(s)."
+        $script:State.status = "Install All complete | $ok succeeded, $fail failed across $($targets.Count) device(s)."
         Send-Json $resp 200 (Get-PublicState)
       }
       else {
