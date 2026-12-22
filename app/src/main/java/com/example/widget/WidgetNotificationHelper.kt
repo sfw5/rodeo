@@ -166,13 +166,12 @@ object WidgetNotificationHelper {
         installIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val verText = item.apkVersionName.takeIf { it.isNotBlank() }?.let { "v$it · " } ?: ""
     val runText = if (item.runNumber > 0) "#${item.runNumber} · " else ""
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("Ready to Install · ${item.repoSlug}")
-        .setContentText("${runText}${verText}Downloaded & extracted — tap to install APK")
+        .setContentText("${runText}New build downloaded — tap to install APK")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setContentIntent(installPi)

@@ -111,10 +111,10 @@ for cfg in "$HOME/.config/gh-android-watcher/repos.conf" "$HOME/gh-android-watch
 done
 
 if [ "${#REPOS[@]}" -eq 0 ] && command -v gh >/dev/null 2>&1; then
-  while IFS= read -r r; do [ -n "$r" ] && { REPOS+=("$r"); PKG_HINTS+=(""); }; done < <(gh repo list --limit 25 --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null || true)
+  while IFS= read -r r; do [ -n "$r" ] && { REPOS+=("$r"); PKG_HINTS+=(""); }; done < <(gh repo list --limit 100 --json nameWithOwner -q '.[].nameWithOwner' 2>/dev/null || true)
 fi
 if [ "${#REPOS[@]}" -eq 0 ]; then
-  while IFS= read -r r; do [ -n "$r" ] && { REPOS+=("$r"); PKG_HINTS+=(""); }; done < <(gh_get "/user/repos?per_page=25&sort=pushed" 2>/dev/null | jq -r '.[].full_name // empty' || true)
+  while IFS= read -r r; do [ -n "$r" ] && { REPOS+=("$r"); PKG_HINTS+=(""); }; done < <(gh_get "/user/repos?per_page=100&sort=pushed" 2>/dev/null | jq -r '.[].full_name // empty' || true)
 fi
 if [ "${#REPOS[@]}" -eq 0 ]; then
   printf '\n%s\n' "${RED}[!] No repos found. Add owner/repo lines to ~/.config/gh-android-watcher/repos.conf${R}"
@@ -314,7 +314,7 @@ for i in "${!REPOS[@]}"; do
   printf '\n%s\n' "${B}[$IDX/$TOTAL] $repo${R}"
   printf '%s\n' "${D}------------------------------------------${R}"
 
-  runs_json="$(gh_get "/repos/$repo/actions/runs?per_page=5" 2>/dev/null || true)"
+  runs_json="$(gh_get "/repos/$repo/actions/runs?per_page=6" 2>/dev/null || true)"
   if [ -z "$runs_json" ]; then
     printf '%s\n' "  Status : ${RED}[ERR] Could not fetch workflow runs${R}"
     FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -353,7 +353,7 @@ for i in "${!REPOS[@]}"; do
     fi
     printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\x1f%s\n' \
       "$ru" "$repo" "$rn" "$rbr" "$rst" "$rco" "$rwf" "$alab" "$dlink" >> "$RECENT_TMP"
-  done < <(printf '%s' "$runs_json" | jq -r '.workflow_runs[:4][]|[(.updated_at//.created_at//""),(.id|tostring),(.run_number|tostring),(.head_branch//""),(.status//""),(.conclusion//""),(.name//"Workflow"),(.html_url//"")]|join("\u001f")')
+  done < <(printf '%s' "$runs_json" | jq -r '.workflow_runs[:6][]|[(.updated_at//.created_at//""),(.id|tostring),(.run_number|tostring),(.head_branch//""),(.status//""),(.conclusion//""),(.name//"Workflow"),(.html_url//"")]|join("\u001f")')
 
   run_id="" run_num="" head_sha="" am=""
   while IFS="$SEP" read -r cand_id cand_num cand_sha; do
@@ -440,8 +440,6 @@ for i in "${!REPOS[@]}"; do
       diff=1
       msg="${YEL}[DIFF] Device ${dsha:0:8} -> Build ${sha:0:8}${R}"
     fi
-  elif [ -n "$dvc" ] && [ -n "$vc" ] && [ "$vc" -ne "$dvc" ] 2>/dev/null; then
-    diff=1; msg="${YEL}[DIFF] Device $dvc -> Build $vc${R}"
   elif [ -n "$lsha" ] && [ "$lsha" = "$sha" ]; then
     msg="${GRN}[SAME] Matches installed #$lrn (${sha:0:8})${R}"
   elif [ -z "$lsha" ]; then
@@ -470,7 +468,7 @@ if [ -s "$RECENT_TMP" ]; then
       printf '%s\n' "  ${RED}[FAIL]${R} ${B}$rr${R} #$rn ($rbr) ${D}$ts${R} ($rco)"
       printf '%s\n' "       Log: ${D}$rlk${R}"
     fi
-  done < <(sort -r "$RECENT_TMP" | head -n 15)
+  done < <(sort -r "$RECENT_TMP" | head -n 50)
 fi
 
 OUT_N=${#OUTDATED_Q[@]}

@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.ui.theme.LocalStatusColors
+import com.example.widget.DiscoveredRepo
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetRepoStage
 import java.io.File
@@ -82,6 +83,7 @@ fun BuildsTab(
   onInstallAllReady: () -> Unit,
   onInstallApk: (File) -> Unit,
   onOpenInstallPermission: () -> Unit,
+  onRefreshLatestRepos: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
   val context = LocalContext.current
@@ -477,6 +479,198 @@ fun BuildsTab(
           },
           onRemove = { onRemoveRepo(item.repoSlug) },
         )
+      }
+    }
+
+    // Latest on GitHub Section
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text =
+            if (state.latestGitHubRepos.isNotEmpty()) {
+              "LATEST ON GITHUB (${state.latestGitHubRepos.size})"
+            } else {
+              "LATEST ON GITHUB"
+            },
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        IconButton(
+          onClick = onRefreshLatestRepos,
+          enabled = !state.isLoadingGitHubRepos && state.widgetConfig.githubToken.isNotBlank(),
+          modifier = Modifier.testTag("refresh_latest_github_button"),
+        ) {
+          if (state.isLoadingGitHubRepos) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+          } else {
+            Icon(
+              imageVector = Icons.Outlined.Sync,
+              contentDescription = "Refresh latest GitHub repositories",
+              modifier = Modifier.size(20.dp),
+            )
+          }
+        }
+      }
+    }
+
+    if (state.widgetConfig.githubToken.isBlank()) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = MaterialTheme.shapes.medium,
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Text(
+            text = "Save a GitHub token in Settings to list your latest repositories here.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(16.dp),
+          )
+        }
+      }
+    } else {
+      if (state.isLoadingGitHubRepos) {
+        item {
+          LinearProgressIndicator(
+            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+          )
+        }
+      }
+
+      if (!state.gitHubReposError.isNullOrBlank()) {
+        item {
+          Surface(
+            shape = MaterialTheme.shapes.small,
+            color = statusColors.errorContainer,
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text = state.gitHubReposError,
+              style = MaterialTheme.typography.bodySmall,
+              color = statusColors.error,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
+        }
+      }
+
+      if (state.latestGitHubRepos.isEmpty() && !state.isLoadingGitHubRepos && state.gitHubReposError.isNullOrBlank()) {
+        item {
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+          ) {
+            Text(
+              text = "No recently pushed repositories found for this token.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.padding(16.dp),
+            )
+          }
+        }
+      } else {
+        items(state.latestGitHubRepos, key = { "gh_${it.repoSlug}" }) { repo ->
+          val isTracked =
+            state.widgetConfig.trackedRepos.any { it.equals(repo.repoSlug, ignoreCase = true) }
+          LatestGitHubRepoCard(
+            repo = repo,
+            isTracked = isTracked,
+            onTrack = { onAddRepo(repo.repoSlug) },
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LatestGitHubRepoCard(
+  repo: DiscoveredRepo,
+  isTracked: Boolean,
+  onTrack: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("github_repo_card_${repo.repoSlug}"),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text = repo.repoSlug,
+          style = MaterialTheme.typography.titleSmall,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (repo.defaultBranch.isNotBlank()) {
+            Text(
+              text = repo.defaultBranch,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          if (repo.isPrivate) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.surfaceVariant,
+            ) {
+              Text(
+                text = "Private",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+              )
+            }
+          }
+        }
+      }
+      if (isTracked) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          modifier = Modifier.padding(horizontal = 8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.CheckCircle,
+            contentDescription = "Already tracked",
+            tint = statusColors.success,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = "Added",
+            style = MaterialTheme.typography.labelMedium,
+            color = statusColors.success,
+          )
+        }
+      } else {
+        FilledTonalButton(
+          onClick = onTrack,
+          modifier = Modifier.height(48.dp).testTag("track_repo_${repo.repoSlug}"),
+        ) {
+          Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("Track", maxLines = 1)
+        }
       }
     }
   }

@@ -186,19 +186,18 @@ object ApkPackageInstaller {
     recordedInstalledAtMs: Long = 0L,
   ): Boolean {
     val installed = getInstalledAppInfo(context, packageName) ?: return false
+    val stagedHash = stagedApkSha256?.takeIf { it.isNotBlank() } ?: computeFileSha256(stagedApkFile)
+    val installedHash = installed.apkSha256
+    if (!stagedHash.isNullOrBlank() && !installedHash.isNullOrBlank()) {
+      return stagedHash == installedHash
+    }
+    // Fallback only when sourceDir SHA-256 is unreadable by the OS:
     if (requiredVersionCode != null && requiredVersionCode > 0L && installed.versionCode != requiredVersionCode) {
       return false
     }
     if (!requiredVersionName.isNullOrBlank() && installed.versionName != requiredVersionName) {
       return false
     }
-    val stagedHash = stagedApkSha256?.takeIf { it.isNotBlank() } ?: computeFileSha256(stagedApkFile)
-    val installedHash = installed.apkSha256
-    if (!stagedHash.isNullOrBlank() && !installedHash.isNullOrBlank()) {
-      return stagedHash == installedHash
-    }
-    // Fallback if sourceDir hash is unavailable: only consider installed if device package update
-    // timestamp is at or after the staged APK was created (or explicit recorded install time)
     if (stagedApkFile != null && stagedApkFile.exists()) {
       val stagedTime = stagedApkFile.lastModified()
       if (installed.lastUpdateTime > 0L && stagedTime > 0L) {

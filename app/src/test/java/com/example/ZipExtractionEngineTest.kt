@@ -280,4 +280,61 @@ class ZipExtractionEngineTest {
     assertFalse(item.detailText.contains("v1.0"))
     stagedApk.delete()
   }
+
+  @Test
+  fun `isStagedApkCurrentlyInstalled compares SHA256 bytes before versionCode and versionName`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.example.sha.compare"
+    val installedApk = File(context.cacheDir, "installed_base.apk").apply { writeText("old-ci-build-bytes") }
+    val newBuildApk = File(context.cacheDir, "new_ci_build.apk").apply { writeText("new-ci-build-bytes") }
+    val sameBuildApk = File(context.cacheDir, "same_ci_build.apk").apply { writeText("old-ci-build-bytes") }
+
+    val appInfo =
+      android.content.pm.ApplicationInfo().apply {
+        packageName = testPkg
+        sourceDir = installedApk.absolutePath
+      }
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0"
+        @Suppress("DEPRECATION")
+        versionCode = 1
+        longVersionCode = 1L
+        applicationInfo = appInfo
+      }
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    shadowPm.installPackage(pkgInfo)
+
+    val newSha = ApkPackageInstaller.computeFileSha256(newBuildApk).orEmpty()
+    val sameSha = ApkPackageInstaller.computeFileSha256(sameBuildApk).orEmpty()
+
+    // Identical versionCode=1 and versionName="1.0", but different bytes -> NOT installed (must trigger install)
+    assertFalse(
+      ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = testPkg,
+        requiredVersionCode = 1L,
+        requiredVersionName = "1.0",
+        stagedApkSha256 = newSha,
+        stagedApkFile = newBuildApk,
+      ),
+    )
+
+    // Identical bytes -> IS installed
+    assertTrue(
+      ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = testPkg,
+        requiredVersionCode = 1L,
+        requiredVersionName = "1.0",
+        stagedApkSha256 = sameSha,
+        stagedApkFile = sameBuildApk,
+      ),
+    )
+
+    installedApk.delete()
+    newBuildApk.delete()
+    sameBuildApk.delete()
+  }
 }

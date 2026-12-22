@@ -8,6 +8,7 @@ import com.example.engine.InstallLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
+import com.example.widget.DiscoveredRepo
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
@@ -37,6 +38,9 @@ data class ZipUiState(
   val tokenStatusMessage: String? = null,
   val tokenStatusValid: Boolean? = null,
   val isInstallingAll: Boolean = false,
+  val latestGitHubRepos: List<DiscoveredRepo> = emptyList(),
+  val isLoadingGitHubRepos: Boolean = false,
+  val gitHubReposError: String? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,6 +60,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   init {
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+    if (_uiState.value.widgetConfig.githubToken.isNotBlank()) {
+      loadLatestGitHubRepos()
+    }
     viewModelScope.launch {
       WidgetSyncEngine.reconcileWithDevicePackages(appContext)
       WidgetSyncEngine.liveSnapshot.collect { snap ->
@@ -273,7 +280,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     WidgetSyncEngine.saveToken(appContext, rawToken)
     _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
     if (rawToken.isBlank()) {
-      _uiState.update { it.copy(tokenStatusMessage = "Token cleared (public repos only)", tokenStatusValid = true) }
+      _uiState.update {
+        it.copy(
+          tokenStatusMessage = "Token cleared (public repos only)",
+          tokenStatusValid = true,
+          latestGitHubRepos = emptyList(),
+          gitHubReposError = null,
+        )
+      }
       return
     }
     viewModelScope.launch {
@@ -281,6 +295,45 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       val (ok, msg) = WidgetSyncEngine.verifyToken(rawToken)
       _uiState.update { it.copy(isVerifyingToken = false, tokenStatusMessage = msg, tokenStatusValid = ok) }
       emitMessage(msg)
+      if (ok) {
+        loadLatestGitHubRepos()
+      }
+    }
+  }
+
+  fun loadLatestGitHubRepos() {
+    val token = _uiState.value.widgetConfig.githubToken
+    if (token.isBlank()) {
+      _uiState.update {
+        it.copy(
+          latestGitHubRepos = emptyList(),
+          isLoadingGitHubRepos = false,
+          gitHubReposError = null,
+        )
+      }
+      return
+    }
+    viewModelScope.launch {
+      _uiState.update { it.copy(isLoadingGitHubRepos = true, gitHubReposError = null) }
+      val result = WidgetSyncEngine.discoverGitHubRepos(token = token, limit = 50)
+      result
+        .onSuccess { repos ->
+          _uiState.update {
+            it.copy(
+              latestGitHubRepos = repos,
+              isLoadingGitHubRepos = false,
+              gitHubReposError = null,
+            )
+          }
+        }
+        .onFailure { err ->
+          _uiState.update {
+            it.copy(
+              isLoadingGitHubRepos = false,
+              gitHubReposError = err.message ?: "Could not load GitHub repositories",
+            )
+          }
+        }
     }
   }
 
@@ -299,6 +352,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun refreshBuilds() {
+    if (_uiState.value.widgetConfig.githubToken.isNotBlank()) {
+      loadLatestGitHubRepos()
+    }
     if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
       emitMessage("Add a GitHub repo first")
       return

@@ -121,6 +121,14 @@ data class WidgetConfig(
   val pollIntervalSeconds: Int = 30,
 )
 
+data class DiscoveredRepo(
+  val repoSlug: String,
+  val pushedAt: String = "",
+  val isPrivate: Boolean = false,
+  val defaultBranch: String = "",
+  val htmlUrl: String = "",
+)
+
 sealed interface AssistantEvent {
   data class ReadyForAutoInstall(
     val repoSlug: String,
@@ -496,6 +504,40 @@ object WidgetSyncEngine {
       }
     }.getOrElse { err ->
       false to (err.message ?: "Network error verifying token")
+    }
+  }
+
+  suspend fun discoverGitHubRepos(
+    token: String,
+    limit: Int = 50,
+  ): Result<List<DiscoveredRepo>> = withContext(Dispatchers.IO) {
+    val clean = normalizeToken(token)
+    if (clean.isBlank()) {
+      return@withContext Result.success(emptyList())
+    }
+    runCatching {
+      val perPage = limit.coerceIn(10, 100)
+      val body =
+        getJson(
+          "https://api.github.com/user/repos?per_page=$perPage&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member",
+          clean,
+        )
+      val arr = JSONArray(body)
+      buildList {
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val slug = obj.optString("full_name").takeIf { it.isNotBlank() } ?: continue
+          add(
+            DiscoveredRepo(
+              repoSlug = slug,
+              pushedAt = obj.optString("pushed_at"),
+              isPrivate = obj.optBoolean("private", false),
+              defaultBranch = obj.optString("default_branch"),
+              htmlUrl = obj.optString("html_url"),
+            ),
+          )
+        }
+      }
     }
   }
 
@@ -1042,6 +1084,12 @@ object WidgetSyncEngine {
         badgeText = "$pct%",
         detailText = "$runTag$branchTag$stepLabel",
         htmlUrl = htmlUrl,
+        stagedFolderPath = existing?.stagedFolderPath.orEmpty(),
+        stagedApkPath = existing?.stagedApkPath.orEmpty(),
+        stagedApkCount = existing?.stagedApkCount ?: 0,
+        apkPackageName = existing?.apkPackageName.orEmpty(),
+        apkSha256 = existing?.apkSha256.orEmpty(),
+        installedAtMs = existing?.installedAtMs ?: 0L,
       )
     }
 
@@ -1063,6 +1111,12 @@ object WidgetSyncEngine {
         badgeText = "FAIL",
         detailText = "${runTag}Build $conclusion · Tap for logs",
         htmlUrl = htmlUrl,
+        stagedFolderPath = existing?.stagedFolderPath.orEmpty(),
+        stagedApkPath = existing?.stagedApkPath.orEmpty(),
+        stagedApkCount = existing?.stagedApkCount ?: 0,
+        apkPackageName = existing?.apkPackageName.orEmpty(),
+        apkSha256 = existing?.apkSha256.orEmpty(),
+        installedAtMs = existing?.installedAtMs ?: 0L,
       )
     }
 
@@ -1166,10 +1220,14 @@ object WidgetSyncEngine {
         }
       } else if (existing.stage == WidgetRepoStage.INSTALLED && existing.apkPackageName.isNotBlank()) {
         val installedInfo = ApkPackageInstaller.getInstalledAppInfo(context, existing.apkPackageName)
-        if (
+        val shaMatches =
+          existing.apkSha256.isNotBlank() &&
+            !installedInfo?.apkSha256.isNullOrBlank() &&
+            existing.apkSha256 == installedInfo.apkSha256
+        val presentFallback =
           installedInfo != null &&
-          (existing.apkVersionCode <= 0L || installedInfo.versionCode == existing.apkVersionCode)
-        ) {
+            (existing.apkSha256.isBlank() || installedInfo.apkSha256.isNullOrBlank())
+        if (shaMatches || presentFallback) {
           return existing.copy(
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,

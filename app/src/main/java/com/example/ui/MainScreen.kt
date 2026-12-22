@@ -113,6 +113,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onInstallAllReady = viewModel::installAllReadyBuilds,
             onInstallApk = { file -> viewModel.installApkFile(file) },
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
+            onRefreshLatestRepos = viewModel::loadLatestGitHubRepos,
             onMessage = viewModel::emitMessage,
           )
 
