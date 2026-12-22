@@ -263,6 +263,44 @@ class NotificationHelper(private val context: Context) {
     return true
   }
 
+  fun showAppInstalledNotification(
+    packageName: String,
+    repoTitle: String,
+    versionLabel: String = "",
+  ): Boolean {
+    ensureChannels()
+    if (!hasNotificationPermission()) return false
+
+    val openIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_WATCHER, true)
+      }
+    val reqCode = (INSTALLED_NOTIF_BASE + (packageName.hashCode() and 0x0FFF))
+    val pending =
+      PendingIntent.getActivity(
+        context,
+        reqCode,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val appLabel = repoTitle.substringAfter("/").ifBlank { packageName }
+    val versionSuffix = if (versionLabel.isNotBlank()) " · $versionLabel" else ""
+    val notification =
+      NotificationCompat.Builder(context, CHANNEL_ALERTS)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("Installed · $appLabel$versionSuffix")
+        .setContentText("Package updated: $packageName")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setContentIntent(pending)
+        .build()
+
+    NotificationManagerCompat.from(context).notify(reqCode, notification)
+    return true
+  }
+
   fun showTestNotification(): Boolean {
     ensureChannels()
     if (!hasNotificationPermission()) return false
@@ -299,6 +337,7 @@ class NotificationHelper(private val context: Context) {
     const val SERVICE_NOTIFICATION_ID = 1001
     private const val ALERT_ID_BASE = 2000
     private const val BUILD_NOTIF_BASE = 4000
+    private const val INSTALLED_NOTIF_BASE = 6000
     private const val TEST_NOTIFICATION_ID = 9001
     const val EXTRA_ARCHIVE_ID = "extra_archive_id"
     const val EXTRA_OPEN_WATCHER = "extra_open_watcher"

@@ -5,6 +5,7 @@ set -euo pipefail
 STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/gh-backup-installer"
 INSTALLED_DB="$STATE_DIR/installed.db"
 CACHE_DB="$STATE_DIR/cache.db"
+NOTIFIED_DB="$STATE_DIR/notified.db"
 
 if [ -d "$HOME/storage/downloads" ] && [ -w "$HOME/storage/downloads" ]; then
   OUT_DIR="$HOME/storage/downloads/gh-builds"
@@ -15,7 +16,7 @@ else
 fi
 
 mkdir -p "$STATE_DIR" "$OUT_DIR"
-touch "$INSTALLED_DB" "$CACHE_DB"
+touch "$INSTALLED_DB" "$CACHE_DB" "$NOTIFIED_DB"
 
 if [ -t 1 ]; then
   R=$'\033[0m' B=$'\033[1m' D=$'\033[2m'
@@ -61,6 +62,16 @@ file_sha() {
   elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | awk '{print $NF}'
   else wc -c < "$1" | tr -d '[:space:]'; fi
 }
+
+send_notif() {
+  local nid="$1" title="$2" body="$3"
+  if command -v termux-notification >/dev/null 2>&1; then
+    termux-notification --id "$nid" --title "$title" --content "$body" --priority high >/dev/null 2>&1 || true
+  fi
+}
+
+notified_has() { grep -Fxq "${1}${SEP}${2}" "$NOTIFIED_DB" 2>/dev/null; }
+notified_add() { printf '%s\x1f%s\n' "$1" "$2" >> "$NOTIFIED_DB"; }
 
 clear 2>/dev/null || true
 printf '%s\n' "${CYN}+========================================+${R}"
@@ -301,7 +312,15 @@ for i in "${!REPOS[@]}"; do
     diff=1; msg="${YEL}[DIFF] #$lrn (${lsha:0:8}) -> #$run_num (${sha:0:8})${R}"
   fi
   printf '%s\n' "  Verify : $msg"
-  [ "$diff" -eq 1 ] && OUTDATED_Q+=("${repo}${SEP}${eff_pkg}${SEP}${vc}${SEP}${vn}${SEP}${run_num}${SEP}${head_sha}${SEP}${art_id}${SEP}${sha}${SEP}${apk}${SEP}${lrn}") || UP_COUNT=$((UP_COUNT + 1))
+  if [ "$diff" -eq 1 ]; then
+    OUTDATED_Q+=("${repo}${SEP}${eff_pkg}${SEP}${vc}${SEP}${vn}${SEP}${run_num}${SEP}${head_sha}${SEP}${art_id}${SEP}${sha}${SEP}${apk}${SEP}${lrn}")
+    if ! notified_has "$repo" "$run_id"; then
+      send_notif "gh-ok-${repo//\//-}" "Build Successful · ${repo#*/}" "Run #$run_num ready to install ($art_name)"
+      notified_add "$repo" "$run_id"
+    fi
+  else
+    UP_COUNT=$((UP_COUNT + 1))
+  fi
 done
 
 printf '\n%s\n' "${CYN}+========= RECENT BUILDS (ALL) =========+${R}"
@@ -336,6 +355,7 @@ if [ "$OUT_N" -gt 0 ]; then
       printf '\n%s\n' "${CYN}[$idx/$OUT_N] $qr (#$qrn)${R}"
       if launch_installer "$qp"; then
         db_save_inst "$qr" "$qpk" "$qvc" "$qvn" "$qrn" "$qsh" "$qai" "$qash" "$qp"
+        send_notif "gh-inst-${qr//\//-}" "Installed · ${qr#*/}" "Updated to run #$qrn"
         continue
       fi
       while true; do
@@ -345,7 +365,11 @@ if [ "$OUT_N" -gt 0 ]; then
           c|C) termux-open --chooser --content-type "application/vnd.android.package-archive" "$qp" || true ;;
           p|P) am start -a android.settings.MANAGE_UNKNOWN_APP_SOURCES -d "package:com.termux" >/dev/null 2>&1 || true ;;
           s|S) break ;;
-          *) db_save_inst "$qr" "$qpk" "$qvc" "$qvn" "$qrn" "$qsh" "$qash" "$qp"; break ;;
+          *)
+            db_save_inst "$qr" "$qpk" "$qvc" "$qvn" "$qrn" "$qsh" "$qai" "$qash" "$qp"
+            send_notif "gh-inst-${qr//\//-}" "Installed · ${qr#*/}" "Updated to run #$qrn"
+            break
+            ;;
         esac
       done
     done

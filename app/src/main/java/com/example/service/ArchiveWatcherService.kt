@@ -2,8 +2,10 @@ package com.example.service
 
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -77,11 +79,64 @@ class ArchiveWatcherService : Service() {
   private lateinit var notificationHelper: NotificationHelper
   private var pollingJob: Job? = null
   private var activeScanJob: Job? = null
+  private var packageReceiverRegistered = false
+
+  private val packageInstalledReceiver =
+    object : BroadcastReceiver() {
+      override fun onReceive(context: Context?, intent: Intent?) {
+        val action = intent?.action ?: return
+        if (action != Intent.ACTION_PACKAGE_ADDED && action != Intent.ACTION_PACKAGE_REPLACED) return
+        val pkgName = intent.data?.schemeSpecificPart ?: return
+        if (pkgName == applicationContext.packageName) return
+        val cfg = repository.config.value
+        val trackedSlugs =
+          (cfg.trackedRepos + listOf(cfg.repoUrl))
+            .mapNotNull { GitHubArtifactFetcher.extractRepoSlug(it) }
+            .distinctBy { it.lowercase() }
+        val normalizedPkg = pkgName.lowercase().replace(Regex("[^a-z0-9]"), "")
+        val matchedSlug =
+          trackedSlugs.firstOrNull { slug ->
+            val repoToken = slug.substringAfter("/").lowercase().replace(Regex("[^a-z0-9]"), "")
+            repoToken.length >= 3 && normalizedPkg.contains(repoToken)
+          } ?: return
+        serviceScope.launch {
+          val latestRun =
+            BuildPipelineBus.workflowRuns.value.firstOrNull {
+              it.repoSlug.equals(matchedSlug, ignoreCase = true)
+            }
+          val versionLabel = latestRun?.runNumber?.takeIf { it > 0 }?.let { "run #$it" }.orEmpty()
+          if (cfg.notificationsEnabled) {
+            notificationHelper.showAppInstalledNotification(
+              packageName = pkgName,
+              repoTitle = matchedSlug,
+              versionLabel = versionLabel,
+            )
+          }
+          repository.log("SUCCESS", "INSTALL", "Detected installed package $pkgName ($matchedSlug)")
+          WidgetStateStore.rebuildAndBroadcast(applicationContext)
+        }
+      }
+    }
 
   override fun onCreate() {
     super.onCreate()
     repository = ArchiveRepository(applicationContext)
     notificationHelper = NotificationHelper(applicationContext)
+    val filter =
+      IntentFilter().apply {
+        addAction(Intent.ACTION_PACKAGE_ADDED)
+        addAction(Intent.ACTION_PACKAGE_REPLACED)
+        addDataScheme("package")
+      }
+    runCatching {
+      ContextCompat.registerReceiver(
+        this,
+        packageInstalledReceiver,
+        filter,
+        ContextCompat.RECEIVER_EXPORTED,
+      )
+      packageReceiverRegistered = true
+    }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -284,6 +339,10 @@ class ArchiveWatcherService : Service() {
   }
 
   override fun onDestroy() {
+    if (packageReceiverRegistered) {
+      runCatching { unregisterReceiver(packageInstalledReceiver) }
+      packageReceiverRegistered = false
+    }
     pollingJob?.cancel()
     activeScanJob?.cancel()
     serviceScope.cancel()
