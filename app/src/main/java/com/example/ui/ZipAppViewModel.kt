@@ -56,18 +56,22 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingInstallAfterPermission: File? = null
   private val pendingInstallQueue = ArrayDeque<File>()
   private var isInstallerSessionOpen = false
+  private var hasRefreshedOnOpen = false
+  private var isAutoRefreshInFlight = false
 
   init {
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
     viewModelScope.launch {
+      WidgetSyncEngine.liveSnapshot.collect { snap ->
+        _uiState.update { it.copy(widgetSnapshot = snap) }
+      }
+    }
+    viewModelScope.launch {
       WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
         _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
       }
       WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-      WidgetSyncEngine.liveSnapshot.collect { snap ->
-        _uiState.update { it.copy(widgetSnapshot = snap) }
-      }
     }
     viewModelScope.launch {
       WidgetSyncService.isMonitorRunning.collect { running ->
@@ -145,14 +149,42 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       enqueueOrLaunchInstall(pending)
     }
 
-    viewModelScope.launch {
-      WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
-        _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+    val shouldForceRefreshOnOpen = !hasRefreshedOnOpen
+    hasRefreshedOnOpen = true
+    val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
+    val shouldStartSync = hasRepos && !isAutoRefreshInFlight
+    if (shouldStartSync) {
+      isAutoRefreshInFlight = true
+      if (shouldForceRefreshOnOpen) {
+        _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
       }
-      val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-      launchNextQueuedInstall(reconciled)
-      WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
-      refreshLocalStorage()
+    }
+
+    viewModelScope.launch {
+      try {
+        WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
+          _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+        }
+        val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
+        launchNextQueuedInstall(reconciled)
+        if (shouldStartSync) {
+          val synced =
+            if (shouldForceRefreshOnOpen) {
+              WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
+            } else {
+              WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
+            }
+          _uiState.update { it.copy(widgetSnapshot = synced) }
+          if (shouldForceRefreshOnOpen) {
+            synced.lastError?.let { emitMessage(it) }
+          }
+        }
+        refreshLocalStorage()
+      } finally {
+        if (shouldStartSync) {
+          isAutoRefreshInFlight = false
+        }
+      }
     }
   }
 

@@ -236,10 +236,11 @@ fun BuildsTab(
               overflow = TextOverflow.Ellipsis,
             )
             val updated =
-              if (state.widgetSnapshot.updatedAt > 0L) {
-                "Updated ${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)}"
-              } else {
-                "Tap Sync to fetch latest build status"
+              when {
+                state.widgetSnapshot.isSyncing -> "Syncing latest build status…"
+                state.widgetSnapshot.updatedAt > 0L ->
+                  "Updated ${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)}"
+                else -> "Tap Sync to fetch latest build status"
               }
             Text(
               text = updated,
