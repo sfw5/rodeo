@@ -127,9 +127,13 @@ class ZipExtractionEngineTest {
     assertTrue(WidgetSyncEngine.isApkArtifactName("app-debug-apk"))
     assertTrue(WidgetSyncEngine.isApkArtifactName("Release APK"))
     assertTrue(WidgetSyncEngine.isApkArtifactName("my-app.apk"))
+    assertTrue(WidgetSyncEngine.isLikelyApkArtifact("custom-launcher", "myorg/custom-launcher"))
+    assertTrue(WidgetSyncEngine.isLikelyApkArtifact("app-release"))
+    assertTrue(WidgetSyncEngine.scoreArtifact("custom-launcher", "myorg/custom-launcher") > 0)
     assertFalse(WidgetSyncEngine.isApkArtifactName("build-logs"))
     assertFalse(WidgetSyncEngine.isApkArtifactName("lint-report"))
     assertFalse(WidgetSyncEngine.isApkArtifactName("mapping-txt"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("unit-test-results"))
 
     assertEquals(
       "sfw5/Rodeo",
@@ -196,5 +200,26 @@ class ZipExtractionEngineTest {
       )
     assertEquals("app-arm64-v8a-debug.apk", pickedFromList?.name)
     dir.deleteRecursively()
+  }
+
+  @Test
+  fun `isPackageInstalledAndUpdated returns false when app not installed`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val result = ApkPackageInstaller.isPackageInstalledAndUpdated(
+      context = context,
+      packageName = "com.nonexistent.app.pkg",
+      requiredVersionCode = 1L,
+    )
+    assertFalse(result)
+
+    val itemReady = RepoWidgetItem(
+      repoSlug = "owner/custom-launcher",
+      runNumber = 42,
+      stage = WidgetRepoStage.READY,
+      badgeText = "NEW",
+      detailText = "NEW · #42 custom-launcher (15 MB)",
+    )
+    assertEquals("NEW", itemReady.badgeText)
+    assertTrue(itemReady.detailText.startsWith("NEW"))
   }
 }

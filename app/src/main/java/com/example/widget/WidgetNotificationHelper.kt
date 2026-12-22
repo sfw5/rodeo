@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.example.InstallTrampolineActivity
 import com.example.MainActivity
 import com.example.R
 
@@ -153,8 +154,8 @@ object WidgetNotificationHelper {
     if (!hasPermission(context) || item.stagedApkPath.isBlank()) return
     ensureChannels(context)
     val installIntent =
-      Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      Intent(context, InstallTrampolineActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK
         putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
         putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
       }

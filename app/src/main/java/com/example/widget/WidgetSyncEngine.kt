@@ -63,6 +63,7 @@ data class RepoWidgetItem(
   val stagedApkCount: Int = 0,
   val apkPackageName: String = "",
   val apkVersionName: String = "",
+  val apkVersionCode: Long = 0L,
 )
 
 data class WidgetSnapshot(
@@ -245,6 +246,7 @@ object WidgetSyncEngine {
                     stagedApkCount = o.optInt("stagedApkCount", 0),
                     apkPackageName = o.optString("apkPackageName"),
                     apkVersionName = o.optString("apkVersionName"),
+                    apkVersionCode = o.optLong("apkVersionCode", 0L),
                   ),
                 )
               }
@@ -289,6 +291,7 @@ object WidgetSyncEngine {
             put("stagedApkCount", item.stagedApkCount)
             put("apkPackageName", item.apkPackageName)
             put("apkVersionName", item.apkVersionName)
+            put("apkVersionCode", item.apkVersionCode)
           },
         )
       }
@@ -318,9 +321,54 @@ object WidgetSyncEngine {
     }
   }
 
-  fun isApkArtifactName(name: String): Boolean {
+  fun scoreArtifact(name: String, repoSlug: String = ""): Int {
     val lower = name.trim().lowercase()
-    return lower.contains("apk")
+    val excluded = listOf(
+      "log", "report", "result", "coverage", "metadata", "surefire",
+      "lint", "checkstyle", "jacoco", "cache", "gradle", "trace", "bundle-tool",
+      "mapping", "symbol", "proguard", "doc", "javadoc"
+    )
+    if (excluded.any { lower.contains(it) }) return -1
+    if (lower.endsWith(".txt") || lower.endsWith(".json") || lower.endsWith(".xml") || lower.endsWith(".md")) {
+      return -1
+    }
+
+    var score = 0
+    if (lower.endsWith(".apk")) score += 100
+    else if (lower.contains("apk")) score += 80
+
+    if (lower.contains("release")) score += 30
+    if (lower.contains("debug")) score += 20
+    if (lower.contains("app")) score += 25
+    if (lower.contains("launcher")) score += 35
+
+    val repoName = repoSlug.substringAfter("/").lowercase().replace(Regex("[^a-z0-9]"), "")
+    val cleanName = lower.replace(Regex("[^a-z0-9]"), "")
+    if (repoName.isNotBlank() && cleanName.contains(repoName)) {
+      score += 40
+    }
+    return score
+  }
+
+  fun isLikelyApkArtifact(name: String, repoSlug: String = ""): Boolean =
+    scoreArtifact(name, repoSlug) > 0
+
+  fun isApkArtifactName(name: String): Boolean =
+    isLikelyApkArtifact(name)
+
+  fun hasRunBeenDownloaded(context: Context, repoSlug: String, runId: Long): Boolean {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val key = "${repoSlug.lowercase()}:$runId"
+    return prefs.getStringSet(KEY_AUTO_DOWNLOADED_RUNS, emptySet())?.contains(key) == true
+  }
+
+  fun markRunDownloaded(context: Context, repoSlug: String, runId: Long) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val key = "${repoSlug.lowercase()}:$runId"
+    val existing = prefs.getStringSet(KEY_AUTO_DOWNLOADED_RUNS, emptySet())?.toMutableSet() ?: mutableSetOf()
+    existing.add(key)
+    val trimmed = if (existing.size > 150) existing.drop(existing.size - 150).toSet() else existing
+    prefs.edit().putStringSet(KEY_AUTO_DOWNLOADED_RUNS, trimmed).apply()
   }
 
   fun extractRepoSlug(raw: String): String? {
@@ -428,7 +476,7 @@ object WidgetSyncEngine {
 
     for (slug in cfg.trackedRepos) {
       val existing = prevBySlug[slug.lowercase()]
-      val result = runCatching { fetchRepoItem(slug, cfg.githubToken, existing) }
+      val result = runCatching { fetchRepoItem(appCtx, slug, cfg.githubToken, existing) }
       result.onSuccess { item ->
         updatedItems.add(item)
         if (
@@ -436,7 +484,7 @@ object WidgetSyncEngine {
           item.downloadUrl.isNotBlank() &&
           item.runId > 0L
         ) {
-          if (allowAutoDownload && cfg.autoDownloadEnabled && markRunIfNew(appCtx, KEY_AUTO_DOWNLOADED_RUNS, slug, item.runId)) {
+          if (allowAutoDownload && cfg.autoDownloadEnabled && !hasRunBeenDownloaded(appCtx, slug, item.runId)) {
             toAutoDownload.add(item)
           } else if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
             WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, item)
@@ -587,37 +635,55 @@ object WidgetSyncEngine {
       }
 
       val pkgInfo = bestApk?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it) }
-      val versionLabel = pkgInfo?.versionName?.takeIf { it.isNotBlank() }?.let { "v$it" } ?: ""
+      val isInstalled =
+        ApkPackageInstaller.isPackageInstalledAndUpdated(
+          context = appCtx,
+          packageName = pkgInfo?.packageName,
+          requiredVersionCode = pkgInfo?.versionCode,
+        )
+      val versionLabel = pkgInfo?.versionName?.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
       val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
       val detail =
         when {
-          bestApk != null && versionLabel.isNotBlank() ->
-            "$runTag$versionLabel ready · Tap to install"
-          bestApk != null ->
-            "$runTag${bestApk.name} ready · Tap to install"
-          else ->
-            "${runTag}No APK inside artifact"
+          bestApk == null -> "${runTag}No APK inside artifact"
+          isInstalled -> "${runTag}${versionLabel}Installed on device"
+          else -> "NEW · ${runTag}${versionLabel}ready · Tap to install"
+        }
+
+      val finalStage =
+        when {
+          bestApk == null -> WidgetRepoStage.STAGED
+          isInstalled -> WidgetRepoStage.INSTALLED
+          else -> WidgetRepoStage.STAGED
+        }
+      val finalBadge =
+        when {
+          bestApk == null -> "NO APK"
+          isInstalled -> "INSTALLED"
+          else -> "NEW"
         }
 
       val stagedItem =
         item.copy(
-          stage = WidgetRepoStage.STAGED,
+          stage = finalStage,
           progressPercent = 100,
-          badgeText = if (bestApk != null) "INSTALL" else "NO APK",
+          badgeText = finalBadge,
           detailText = detail,
           stagedFolderPath = extractedFolderPath,
           stagedApkPath = bestApk?.absolutePath.orEmpty(),
           stagedApkCount = apkCount,
           apkPackageName = pkgInfo?.packageName.orEmpty(),
           apkVersionName = pkgInfo?.versionName.orEmpty(),
+          apkVersionCode = pkgInfo?.versionCode ?: 0L,
         )
       updateRepoItem(appCtx, stagedItem)
 
       if (bestApk != null) {
-        if (cfg.notificationsEnabled) {
+        markRunDownloaded(appCtx, item.repoSlug, item.runId)
+        if (!isInstalled && cfg.notificationsEnabled) {
           WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
         }
-        if (triggerAutoInstall) {
+        if (!isInstalled && triggerAutoInstall) {
           _events.tryEmit(
             AssistantEvent.ReadyForAutoInstall(
               repoSlug = stagedItem.repoSlug,
@@ -682,27 +748,30 @@ object WidgetSyncEngine {
   }
 
   private fun fetchRepoItem(
+    context: Context,
     slug: String,
     token: String,
     existing: RepoWidgetItem?,
   ): RepoWidgetItem {
-    val runsJson = getJson("https://api.github.com/repos/$slug/actions/runs?per_page=3", token)
+    val runsJson = getJson("https://api.github.com/repos/$slug/actions/runs?per_page=15", token)
     val runs = JSONObject(runsJson).optJSONArray("workflow_runs") ?: JSONArray()
     if (runs.length() == 0) {
       return RepoWidgetItem(repoSlug = slug, detailText = "No GitHub Actions runs found")
     }
+
     val latest = runs.getJSONObject(0)
-    val runId = latest.optLong("id", 0L)
-    val runNumber = latest.optInt("run_number", 0)
-    val branch = latest.optString("head_branch")
-    val displayTitle = latest.optString("display_title")
     val status = latest.optString("status")
     val conclusion = latest.optString("conclusion")
-    val htmlUrl = latest.optString("html_url")
-    val runTag = if (runNumber > 0) "#$runNumber " else ""
-    val branchTag = if (branch.isNotBlank()) "$branch · " else ""
 
     if (status == "in_progress" || status == "queued") {
+      val runId = latest.optLong("id", 0L)
+      val runNumber = latest.optInt("run_number", 0)
+      val branch = latest.optString("head_branch")
+      val displayTitle = latest.optString("display_title")
+      val htmlUrl = latest.optString("html_url")
+      val runTag = if (runNumber > 0) "#$runNumber " else ""
+      val branchTag = if (branch.isNotBlank()) "$branch · " else ""
+
       val (pct, stepLabel) =
         runCatching {
           val jobsJson = getJson("https://api.github.com/repos/$slug/actions/runs/$runId/jobs?per_page=20", token)
@@ -724,6 +793,12 @@ object WidgetSyncEngine {
     }
 
     if (conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out") {
+      val runId = latest.optLong("id", 0L)
+      val runNumber = latest.optInt("run_number", 0)
+      val branch = latest.optString("head_branch")
+      val displayTitle = latest.optString("display_title")
+      val htmlUrl = latest.optString("html_url")
+      val runTag = if (runNumber > 0) "#$runNumber " else ""
       return RepoWidgetItem(
         repoSlug = slug,
         runId = runId,
@@ -738,40 +813,94 @@ object WidgetSyncEngine {
       )
     }
 
+    // Find the latest successful run with a valid artifact
+    var targetRun: JSONObject = latest
+    var bestAssetName = ""
+    var bestUrl = ""
+    var bestSize = 0L
+
+    for (rIdx in 0 until runs.length()) {
+      val candRun = runs.optJSONObject(rIdx) ?: continue
+      val cConclusion = candRun.optString("conclusion")
+      if (cConclusion != "success") continue
+      val cRunId = candRun.optLong("id", 0L)
+      if (cRunId <= 0L) continue
+
+      val artifactsJson =
+        runCatching {
+          getJson("https://api.github.com/repos/$slug/actions/runs/$cRunId/artifacts?per_page=30", token)
+        }.getOrNull() ?: continue
+      val artifacts = JSONObject(artifactsJson).optJSONArray("artifacts") ?: JSONArray()
+      var highestScore = 0
+      var foundName = ""
+      var foundUrl = ""
+      var foundSize = 0L
+
+      for (i in 0 until artifacts.length()) {
+        val art = artifacts.optJSONObject(i) ?: continue
+        if (art.optBoolean("expired", false)) continue
+        val name = art.optString("name")
+        val url = art.optString("archive_download_url")
+        if (url.isBlank()) continue
+        val score = scoreArtifact(name, slug)
+        if (score > highestScore) {
+          highestScore = score
+          foundName = name
+          foundUrl = url
+          foundSize = art.optLong("size_in_bytes", 0L)
+        }
+      }
+
+      if (foundUrl.isNotBlank()) {
+        targetRun = candRun
+        bestAssetName = foundName
+        bestUrl = foundUrl
+        bestSize = foundSize
+        break
+      }
+    }
+
+    val runId = targetRun.optLong("id", 0L)
+    val runNumber = targetRun.optInt("run_number", 0)
+    val branch = targetRun.optString("head_branch")
+    val displayTitle = targetRun.optString("display_title")
+    val htmlUrl = targetRun.optString("html_url")
+    val runTag = if (runNumber > 0) "#$runNumber " else ""
+    val branchTag = if (branch.isNotBlank()) "$branch · " else ""
+
     // Preserve STAGED or INSTALLED state for this exact passing runId
     if (existing != null && existing.runId == runId) {
-      if (existing.stage == WidgetRepoStage.INSTALLED) {
-        return existing.copy(workflowTitle = displayTitle.ifBlank { existing.workflowTitle })
+      val isInstalled =
+        ApkPackageInstaller.isPackageInstalledAndUpdated(
+          context = context,
+          packageName = existing.apkPackageName,
+          requiredVersionCode = existing.apkVersionCode.takeIf { it > 0L },
+        )
+      val verTag = existing.apkVersionName.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
+      if (isInstalled) {
+        return existing.copy(
+          stage = WidgetRepoStage.INSTALLED,
+          badgeText = "INSTALLED",
+          detailText = "${runTag}${verTag}Installed on device",
+          workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
+        )
       }
       if (
         existing.stage == WidgetRepoStage.STAGED &&
         existing.stagedApkPath.isNotBlank() &&
         File(existing.stagedApkPath).exists()
       ) {
-        return existing.copy(workflowTitle = displayTitle.ifBlank { existing.workflowTitle })
+        return existing.copy(
+          stage = WidgetRepoStage.STAGED,
+          badgeText = "NEW",
+          detailText = "NEW · ${runTag}${verTag}ready · Tap to install",
+          workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
+        )
       }
     }
 
-    val artifactsJson =
-      getJson("https://api.github.com/repos/$slug/actions/runs/$runId/artifacts?per_page=10", token)
-    val artifacts = JSONObject(artifactsJson).optJSONArray("artifacts") ?: JSONArray()
-    var bestAssetName = ""
-    var bestUrl = ""
-    var bestSize = 0L
-    for (i in 0 until artifacts.length()) {
-      val art = artifacts.optJSONObject(i) ?: continue
-      if (art.optBoolean("expired", false)) continue
-      val name = art.optString("name")
-      val url = art.optString("archive_download_url")
-      // Strictly select only APK artifacts — skip logs, reports, and unrelated ZIPs
-      if (url.isNotBlank() && isApkArtifactName(name)) {
-        bestAssetName = name
-        bestUrl = url
-        bestSize = art.optLong("size_in_bytes", 0L)
-        break
-      }
-    }
     val sizeTag = if (bestSize > 0L) " (${FormatUtils.formatBytes(bestSize)})" else ""
+    val hasValidArtifact = bestUrl.isNotBlank()
     return RepoWidgetItem(
       repoSlug = slug,
       runId = runId,
@@ -780,10 +909,10 @@ object WidgetSyncEngine {
       workflowTitle = displayTitle,
       stage = WidgetRepoStage.READY,
       progressPercent = 100,
-      badgeText = "100%",
+      badgeText = if (hasValidArtifact) "NEW" else "100%",
       detailText =
-        if (bestUrl.isNotBlank()) "$runTag$branchTag${bestAssetName}$sizeTag"
-        else "${runTag}Passed · No APK artifact",
+        if (hasValidArtifact) "NEW · $runTag$branchTag$bestAssetName$sizeTag"
+        else "${runTag}Passed · No artifact found",
       downloadUrl = bestUrl,
       assetName = bestAssetName,
       sizeBytes = bestSize,

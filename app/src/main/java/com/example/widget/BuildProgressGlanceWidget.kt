@@ -41,6 +41,7 @@ import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import com.example.InstallTrampolineActivity
 import com.example.MainActivity
 import com.example.R
 import com.example.engine.FormatUtils
@@ -210,6 +211,14 @@ private fun BuildProgressWidgetContent(
             when {
               item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
                 actionStartActivity(installApkIntent(context, item.stagedApkPath, item.stagedFolderPath))
+              item.stage == WidgetRepoStage.INSTALLED && item.apkPackageName.isNotBlank() -> {
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(item.apkPackageName)
+                if (launchIntent != null) {
+                  actionStartActivity(launchIntent.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
+                } else {
+                  actionStartActivity(openAppIntent(context))
+                }
+              }
               item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() ->
                 actionStartService(
                   intent =
@@ -298,8 +307,8 @@ private fun openAppIntent(context: Context): Intent =
   }
 
 private fun installApkIntent(context: Context, apkPath: String, folderPath: String): Intent =
-  Intent(context, MainActivity::class.java).apply {
-    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+  Intent(context, InstallTrampolineActivity::class.java).apply {
+    flags = Intent.FLAG_ACTIVITY_NEW_TASK
     putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, apkPath)
     if (folderPath.isNotBlank()) {
       putExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH, folderPath)
