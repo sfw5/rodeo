@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -80,7 +79,7 @@ fun BuildsTab(
   onAddRepo: (String) -> Unit,
   onRemoveRepo: (String) -> Unit,
   onDownloadRepo: (String) -> Unit,
-  onDownloadAllReady: () -> Unit,
+  onInstallAllReady: () -> Unit,
   onInstallApk: (File) -> Unit,
   onOpenInstallPermission: () -> Unit,
   onMessage: (String) -> Unit,
@@ -89,10 +88,13 @@ fun BuildsTab(
   val statusColors = LocalStatusColors.current
   var repoInput by remember { mutableStateOf("") }
 
+  // Ready to Install contains only builds that are NOT yet installed on the device.
+  // Once installed, stage becomes INSTALLED and the item is removed from this section.
   val readyToInstallItems =
     remember(state.widgetSnapshot.repos) {
       state.widgetSnapshot.repos.filter {
-        it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()
+        (it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()) ||
+          (it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank())
       }
     }
 
@@ -279,7 +281,7 @@ fun BuildsTab(
                   color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                  text = "Automatically fetch & unzip APK artifacts",
+                  text = "Automatically fetch & prepare APK artifacts",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -303,7 +305,7 @@ fun BuildsTab(
                   color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                  text = "Prompt install immediately when an APK finishes extracting",
+                  text = "Prompt install immediately when an APK finishes preparing",
                   style = MaterialTheme.typography.bodySmall,
                   color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -339,24 +341,53 @@ fun BuildsTab(
       }
     }
 
-    // Highlighted Ready to Install Queue
+    // Ready to Install Section (removed automatically once installed)
     if (readyToInstallItems.isNotEmpty()) {
       item {
-        Text(
-          text = "READY TO INSTALL (${readyToInstallItems.size})",
-          style = MaterialTheme.typography.labelSmall,
-          color = statusColors.success,
-        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Text(
+            text = "READY TO INSTALL (${readyToInstallItems.size})",
+            style = MaterialTheme.typography.labelSmall,
+            color = statusColors.success,
+          )
+          Button(
+            onClick = onInstallAllReady,
+            enabled = !state.isInstallingAll,
+            modifier = Modifier.height(48.dp).testTag("install_all_ready_button"),
+          ) {
+            if (state.isInstallingAll) {
+              CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.onPrimary,
+              )
+            } else {
+              Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Install All (${readyToInstallItems.size})", maxLines = 1)
+          }
+        }
       }
       items(readyToInstallItems, key = { "ready_${it.repoSlug}" }) { item ->
         ReadyToInstallCard(
           item = item,
-          onInstall = { onInstallApk(File(item.stagedApkPath)) },
+          onInstall = {
+            if (item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
+              onInstallApk(File(item.stagedApkPath))
+            } else {
+              onDownloadRepo(item.repoSlug)
+            }
+          },
         )
       }
     }
 
-    // Tracked Repos Header + Add Box
+    // Live Repos Section + Add Repo Box
     item {
       Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -365,27 +396,11 @@ fun BuildsTab(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
       ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Text(
-              text = "TRACKED REPOS (${state.widgetConfig.trackedRepos.size})",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.primary,
-            )
-            if (state.widgetSnapshot.readyToDownloadCount > 0) {
-              TextButton(
-                onClick = onDownloadAllReady,
-                modifier = Modifier.height(48.dp).testTag("download_all_builds_button"),
-              ) {
-                Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Download All (${state.widgetSnapshot.readyToDownloadCount})")
-              }
-            }
-          }
+          Text(
+            text = "LIVE REPOS (${state.widgetConfig.trackedRepos.size})",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+          )
 
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -442,7 +457,7 @@ fun BuildsTab(
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
           Text(
-            text = "Add any GitHub repository above (e.g. owner/app). GitHub Assistant watches its Actions builds, downloads passing APKs automatically, and lets you install with one tap.",
+            text = "Add any GitHub repository above (e.g. owner/app). Archive Watcher tracks live Actions progress and lets you install passing APK builds directly.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(18.dp),
@@ -451,12 +466,8 @@ fun BuildsTab(
       }
     } else {
       items(state.widgetSnapshot.repos, key = { it.repoSlug }) { item ->
-        RepoBuildStatusCard(
+        LiveRepoCard(
           item = item,
-          onDownload = { onDownloadRepo(item.repoSlug) },
-          onInstall = {
-            if (item.stagedApkPath.isNotBlank()) onInstallApk(File(item.stagedApkPath))
-          },
           onOpenLogs = {
             if (item.htmlUrl.isNotBlank()) {
               runCatching {
@@ -478,7 +489,7 @@ private fun ReadyToInstallCard(
 ) {
   val statusColors = LocalStatusColors.current
   Surface(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().testTag("ready_card_${item.repoSlug}"),
     shape = MaterialTheme.shapes.large,
     color = statusColors.successContainer,
     border = BorderStroke(1.dp, statusColors.success.copy(alpha = 0.45f)),
@@ -488,7 +499,7 @@ private fun ReadyToInstallCard(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -512,14 +523,14 @@ private fun ReadyToInstallCard(
             overflow = TextOverflow.Ellipsis,
           )
         }
-        val pkgLine =
+        val subtitle =
           buildList {
             if (item.runNumber > 0) add("#${item.runNumber}")
-            if (item.apkVersionName.isNotBlank()) add("v${item.apkVersionName}")
-            if (item.apkPackageName.isNotBlank()) add(item.apkPackageName)
+            if (item.branch.isNotBlank()) add(item.branch)
+            add("Not installed on device")
           }.joinToString(" · ")
         Text(
-          text = pkgLine.ifBlank { File(item.stagedApkPath).name },
+          text = subtitle,
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
           maxLines = 1,
@@ -539,10 +550,8 @@ private fun ReadyToInstallCard(
 }
 
 @Composable
-private fun RepoBuildStatusCard(
+private fun LiveRepoCard(
   item: RepoWidgetItem,
-  onDownload: () -> Unit,
-  onInstall: () -> Unit,
   onOpenLogs: () -> Unit,
   onRemove: () -> Unit,
 ) {
@@ -556,8 +565,41 @@ private fun RepoBuildStatusCard(
       WidgetRepoStage.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+  val deviceStatusLabel =
+    when (item.stage) {
+      WidgetRepoStage.INSTALLED -> "Latest GitHub artifact is installed on device"
+      WidgetRepoStage.STAGED -> "Not installed on device · Ready to install above"
+      WidgetRepoStage.READY ->
+        if (item.downloadUrl.isNotBlank()) "Not installed on device · Ready to install above"
+        else "No APK artifact found for latest build"
+      WidgetRepoStage.BUILDING, WidgetRepoStage.QUEUED -> "Building latest GitHub artifact…"
+      WidgetRepoStage.DOWNLOADING -> "Downloading & preparing APK to install…"
+      WidgetRepoStage.FAILED -> "Latest GitHub build failed"
+      WidgetRepoStage.IDLE -> "Tap Sync to check latest GitHub artifact"
+    }
+
+  val deviceStatusBg =
+    when (item.stage) {
+      WidgetRepoStage.INSTALLED -> statusColors.successContainer
+      WidgetRepoStage.STAGED, WidgetRepoStage.READY ->
+        if (item.downloadUrl.isNotBlank() || item.stagedApkPath.isNotBlank()) statusColors.warningContainer
+        else MaterialTheme.colorScheme.surfaceVariant
+      WidgetRepoStage.FAILED -> statusColors.errorContainer
+      else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    }
+
+  val deviceStatusColor =
+    when (item.stage) {
+      WidgetRepoStage.INSTALLED -> statusColors.success
+      WidgetRepoStage.STAGED, WidgetRepoStage.READY ->
+        if (item.downloadUrl.isNotBlank() || item.stagedApkPath.isNotBlank()) statusColors.warning
+        else MaterialTheme.colorScheme.onSurfaceVariant
+      WidgetRepoStage.FAILED -> statusColors.error
+      else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
   Surface(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().testTag("repo_card_${item.repoSlug}"),
     shape = MaterialTheme.shapes.medium,
     color = MaterialTheme.colorScheme.surface,
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -612,6 +654,34 @@ private fun RepoBuildStatusCard(
         modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
       )
 
+      Surface(
+        shape = MaterialTheme.shapes.small,
+        color = deviceStatusBg,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          if (item.stage == WidgetRepoStage.INSTALLED) {
+            Icon(
+              imageVector = Icons.Outlined.CheckCircle,
+              contentDescription = null,
+              tint = deviceStatusColor,
+              modifier = Modifier.size(15.dp),
+            )
+          }
+          Text(
+            text = deviceStatusLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = deviceStatusColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
       Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -625,49 +695,14 @@ private fun RepoBuildStatusCard(
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f).padding(end = 8.dp),
         )
-        when {
-          item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() -> {
-            Button(
-              onClick = onInstall,
-              modifier = Modifier.height(48.dp).testTag("install_repo_${item.repoSlug}"),
-            ) {
-              Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Install", maxLines = 1)
-            }
-          }
-
-          item.stage == WidgetRepoStage.INSTALLED && item.stagedApkPath.isNotBlank() -> {
-            OutlinedButton(
-              onClick = onInstall,
-              modifier = Modifier.height(48.dp).testTag("reinstall_repo_${item.repoSlug}"),
-            ) {
-              Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Reinstall", maxLines = 1)
-            }
-          }
-
-          item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() -> {
-            FilledTonalButton(
-              onClick = onDownload,
-              modifier = Modifier.height(48.dp).testTag("download_repo_${item.repoSlug}"),
-            ) {
-              Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Download", maxLines = 1)
-            }
-          }
-
-          item.htmlUrl.isNotBlank() -> {
-            TextButton(
-              onClick = onOpenLogs,
-              modifier = Modifier.height(48.dp).testTag("logs_repo_${item.repoSlug}"),
-            ) {
-              Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
-              Spacer(modifier = Modifier.width(4.dp))
-              Text("Logs", maxLines = 1)
-            }
+        if (item.htmlUrl.isNotBlank()) {
+          TextButton(
+            onClick = onOpenLogs,
+            modifier = Modifier.height(48.dp).testTag("logs_repo_${item.repoSlug}"),
+          ) {
+            Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(4.dp))
+            Text("Logs", maxLines = 1)
           }
         }
       }

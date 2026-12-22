@@ -5,7 +5,6 @@ set -euo pipefail
 STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/gh-backup-installer"
 INSTALLED_DB="$STATE_DIR/installed.db"
 CACHE_DB="$STATE_DIR/cache.db"
-NOTIFIED_DB="$STATE_DIR/notified.db"
 
 if [ -d "$HOME/storage/downloads" ] && [ -w "$HOME/storage/downloads" ]; then
   OUT_DIR="$HOME/storage/downloads/gh-builds"
@@ -16,7 +15,7 @@ else
 fi
 
 mkdir -p "$STATE_DIR" "$OUT_DIR"
-touch "$INSTALLED_DB" "$CACHE_DB" "$NOTIFIED_DB"
+touch "$INSTALLED_DB" "$CACHE_DB"
 
 if [ -t 1 ]; then
   R=$'\033[0m' B=$'\033[1m' D=$'\033[2m'
@@ -27,6 +26,9 @@ fi
 SEP=$'\x1f'
 
 exit_termux() {
+  if command -v termux-wake-unlock >/dev/null 2>&1; then
+    termux-wake-unlock >/dev/null 2>&1 || true
+  fi
   local pid="$PPID" i=0 p="" next="" kills=()
   while [ "$i" -lt 3 ] && [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
     p=""
@@ -62,14 +64,6 @@ file_sha() {
   elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 "$1" | awk '{print $NF}'
   else wc -c < "$1" | tr -d '[:space:]'; fi
 }
-
-send_notif() {
-  # Termux notifications disabled
-  return 0
-}
-
-notified_has() { grep -Fxq "${1}${SEP}${2}" "$NOTIFIED_DB" 2>/dev/null; }
-notified_add() { printf '%s\x1f%s\n' "$1" "$2" >> "$NOTIFIED_DB"; }
 
 clear 2>/dev/null || true
 printf '%s\n' "${CYN}+========================================+${R}"
@@ -130,27 +124,133 @@ fi
 printf '%s\n' "${D}Source : $CFG_USED${R}"
 printf '%s\n' "${D}Output : $OUT_DIR${R}"
 
+detect_abi() {
+  local abi=""
+  if command -v getprop >/dev/null 2>&1; then
+    abi="$(getprop ro.product.cpu.abi 2>/dev/null || true)"
+  fi
+  if [ -z "$abi" ]; then
+    case "$(uname -m 2>/dev/null || true)" in
+      aarch64|arm64) abi="arm64-v8a" ;;
+      armv7*|armhf) abi="armeabi-v7a" ;;
+      x86_64|amd64) abi="x86_64" ;;
+      i*86|x86) abi="x86" ;;
+    esac
+  fi
+  printf '%s' "$abi"
+}
+
+pick_best_apk() {
+  local dir="$1" abi="" f="" best=""
+  abi="$(detect_abi | tr '[:upper:]' '[:lower:]')"
+  local apks=()
+  while IFS= read -r f; do
+    [ -n "$f" ] && apks+=("$f")
+  done < <(find "$dir" -type f -iname '*.apk' | sort)
+  [ "${#apks[@]}" -gt 0 ] || return 1
+  if [ "${#apks[@]}" -eq 1 ]; then
+    printf '%s' "${apks[0]}"
+    return 0
+  fi
+  if [ -n "$abi" ]; then
+    for f in "${apks[@]}"; do
+      case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+        *"$abi"*) printf '%s' "$f"; return 0 ;;
+      esac
+    done
+  fi
+  for f in "${apks[@]}"; do
+    case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+      *universal*) printf '%s' "$f"; return 0 ;;
+    esac
+  done
+  for f in "${apks[@]}"; do
+    case "$(basename "$f" | tr '[:upper:]' '[:lower:]')" in
+      *arm64-v8a*|*armeabi-v7a*|*armeabi*|*x86_64*|*x86*) ;;
+      *) printf '%s' "$f"; return 0 ;;
+    esac
+  done
+  printf '%s' "${apks[0]}"
+}
+
 read_apk_meta() {
-  local out="" pkg="" vc="" vn=""
-  if command -v aapt2 >/dev/null 2>&1; then out="$(aapt2 dump badging "$1" 2>/dev/null | head -n 5 || true)"
-  elif command -v aapt >/dev/null 2>&1; then out="$(aapt dump badging "$1" 2>/dev/null | head -n 5 || true)"; fi
+  local apk="$1" out="" pkg="" vc="" vn=""
+  if command -v aapt2 >/dev/null 2>&1; then out="$(aapt2 dump badging "$apk" 2>/dev/null | head -n 5 || true)"
+  elif command -v aapt >/dev/null 2>&1; then out="$(aapt dump badging "$apk" 2>/dev/null | head -n 5 || true)"; fi
   if [ -n "$out" ]; then
     pkg="$(printf '%s' "$out" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)"
     vc="$(printf '%s' "$out" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
     vn="$(printf '%s' "$out" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
   fi
+  if [ -z "$pkg" ] && command -v apkanalyzer >/dev/null 2>&1; then
+    pkg="$(apkanalyzer manifest application-id "$apk" 2>/dev/null || true)"
+    [ -z "$vc" ] && vc="$(apkanalyzer manifest version-code "$apk" 2>/dev/null || true)"
+    [ -z "$vn" ] && vn="$(apkanalyzer manifest version-name "$apk" 2>/dev/null || true)"
+  fi
+  if [ -z "$pkg" ] && command -v python3 >/dev/null 2>&1; then
+    pkg="$(python3 - "$apk" 2>/dev/null <<'PYEOF' || true
+import re, struct, sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as zf:
+        data = zf.read("AndroidManifest.xml")
+    if len(data) > 24 and struct.unpack_from("<H", data, 0)[0] == 0x0003:
+        chunk_size = struct.unpack_from("<I", data, 12)[0]
+        str_count, _, flags, str_start = struct.unpack_from("<IIII", data, 16)
+        utf8 = bool(flags & (1 << 8))
+        offsets = struct.unpack_from(f"<{str_count}I", data, 36)
+        base = 8 + str_start
+        strings = []
+        for off in offsets:
+            pos = base + off
+            if utf8:
+                u16len = data[pos]; pos += 2 if (u16len & 0x80) else 1
+                u8len = data[pos]; pos += 2 if (u8len & 0x80) else 1
+                strings.append(data[pos:pos+u8len].decode("utf-8", "ignore"))
+            else:
+                u16len = struct.unpack_from("<H", data, pos)[0]; pos += 2
+                strings.append(data[pos:pos+u16len*2].decode("utf-16le", "ignore"))
+        for i, s in enumerate(strings):
+            if s == "package" and i + 1 < len(strings) and "." in strings[i + 1]:
+                print(strings[i + 1]); sys.exit(0)
+        for s in strings:
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+$", s) and not s.startswith(("android.", "http")):
+                print(s); sys.exit(0)
+except Exception:
+    pass
+PYEOF
+)"
+  fi
   printf '%s\x1f%s\x1f%s' "$pkg" "$vc" "$vn"
 }
 
-read_dev_info() {
-  local pkg="$1" lsha="" vc="" vn="" dp="" dump=""
-  [ -n "$pkg" ] || { printf '\x1f\x1f'; return 0; }
-  if command -v pm >/dev/null 2>&1; then
-    dp="$(pm path "$pkg" 2>/dev/null | head -n 1 | sed 's/^package://' || true)"
-    [ -n "$dp" ] && [ -r "$dp" ] && lsha="$(file_sha "$dp" 2>/dev/null || true)"
+run_shell_cmd() {
+  local cmd="$1" out=""
+  out="$(sh -c "$cmd" 2>/dev/null || true)"
+  if [ -z "$out" ] && command -v rish >/dev/null 2>&1; then
+    out="$(rish -c "$cmd" 2>/dev/null || true)"
   fi
-  if command -v dumpsys >/dev/null 2>&1; then
-    dump="$(dumpsys package "$pkg" 2>/dev/null | grep -E 'versionCode=|versionName=' | head -n 4 || true)"
+  if [ -z "$out" ] && command -v su >/dev/null 2>&1; then
+    out="$(su -c "$cmd" 2>/dev/null || true)"
+  fi
+  printf '%s' "$out"
+}
+
+read_dev_info() {
+  local pkg="$1" lsha="" vc="" vn="" paths="" dp="" dump=""
+  [ -n "$pkg" ] || { printf '\x1f\x1f'; return 0; }
+  paths="$(run_shell_cmd "pm path '$pkg'")"
+  dp="$(printf '%s\n' "$paths" | sed 's/^package://' | grep '/base\.apk$' | head -n 1 || true)"
+  [ -n "$dp" ] || dp="$(printf '%s\n' "$paths" | sed 's/^package://' | head -n 1 || true)"
+  if [ -n "$dp" ]; then
+    if [ -r "$dp" ]; then
+      lsha="$(file_sha "$dp" 2>/dev/null || true)"
+    fi
+    if [ -z "$lsha" ]; then
+      lsha="$(run_shell_cmd "sha256sum '$dp'" | awk '{print $1}' || true)"
+    fi
+  fi
+  dump="$(run_shell_cmd "dumpsys package '$pkg'" | grep -E 'versionCode=|versionName=' | head -n 4 || true)"
+  if [ -n "$dump" ]; then
     vc="$(printf '%s' "$dump" | sed -n 's/.*versionCode=\([0-9][0-9]*\).*/\1/p' | head -n 1)"
     vn="$(printf '%s' "$dump" | sed -n 's/.*versionName=\([^ ]*\).*/\1/p' | head -n 1)"
   fi
@@ -255,28 +355,63 @@ for i in "${!REPOS[@]}"; do
       "$ru" "$repo" "$rn" "$rbr" "$rst" "$rco" "$rwf" "$alab" "$dlink" >> "$RECENT_TMP"
   done < <(printf '%s' "$runs_json" | jq -r '.workflow_runs[:4][]|[(.updated_at//.created_at//""),(.id|tostring),(.run_number|tostring),(.head_branch//""),(.status//""),(.conclusion//""),(.name//"Workflow"),(.html_url//"")]|join("\u001f")')
 
-  run_id="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[]|select(.status=="completed" and .conclusion=="success")][0].id // empty')"
-  run_num="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[]|select(.status=="completed" and .conclusion=="success")][0].run_number // 0')"
-  head_sha="$(printf '%s' "$runs_json" | jq -r '[.workflow_runs[]|select(.status=="completed" and .conclusion=="success")][0].head_sha // ""')"
-  [ -n "$run_id" ] || { printf '%s\n' "  Verify : ${D}No passing builds${R}"; continue; }
+  run_id="" run_num="" head_sha="" am=""
+  while IFS="$SEP" read -r cand_id cand_num cand_sha; do
+    [ -n "$cand_id" ] || continue
+    arts="$(gh_get "/repos/$repo/actions/runs/$cand_id/artifacts?per_page=30" 2>/dev/null || true)"
+    [ -n "$arts" ] || continue
+    repo_short="$(printf '%s' "${repo#*/}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
+    cand_am="$(printf '%s' "$arts" | jq -r --arg rn "$repo_short" '
+      [ .artifacts[]
+        | select(.expired == false)
+        | (.name | ascii_downcase) as $n
+        | select(($n | test("log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc")) | not)
+        | select(($n | test("\\.(txt|json|xml|md)$")) | not)
+        | {
+            id: (.id|tostring),
+            name: .name,
+            url: .archive_download_url,
+            score: (
+              (if ($n | endswith(".apk")) then 100 elif ($n | contains("apk")) then 80 else 0 end)
+              + (if ($n | contains("release")) then 30 else 0 end)
+              + (if ($n | contains("debug")) then 20 else 0 end)
+              + (if ($n | contains("app")) then 25 else 0 end)
+              + (if ($n | contains("launcher")) then 35 else 0 end)
+              + (if ($rn != "" and (($n | gsub("[^a-z0-9]"; "")) | contains($rn))) then 40 else 0 end)
+            )
+          }
+        | select(.score > 0)
+      ] | sort_by(-.score) | .[0] | if . then [.id, .name, .url] | join("\u001f") else empty end
+    ' 2>/dev/null || true)"
+    if [ -n "$cand_am" ]; then
+      run_id="$cand_id"; run_num="$cand_num"; head_sha="$cand_sha"; am="$cand_am"
+      break
+    fi
+  done < <(printf '%s' "$runs_json" | jq -r '.workflow_runs[] | select(.status=="completed" and .conclusion=="success") | [(.id|tostring), (.run_number|tostring), (.head_sha//"")] | join("\u001f")' | head -n 5)
 
-  arts="$(gh_get "/repos/$repo/actions/runs/$run_id/artifacts?per_page=20" 2>/dev/null || true)"
-  am="$(printf '%s' "$arts" | jq -r '[.artifacts[]|select(.expired==false)|select(.name|test("apk|debug|release|build|app|bundle";"i"))][0]|if . then [(.id|tostring),.name,.archive_download_url]|join("\u001f") else empty end')"
-  [ -n "$am" ] || { printf '%s\n' "  Verify : ${D}No active APK artifacts${R}"; continue; }
+  [ -n "$am" ] || { printf '%s\n' "  Verify : ${D}No active APK artifacts in recent passing builds${R}"; continue; }
   IFS="$SEP" read -r art_id art_name dl_url <<< "$am"
 
   apk="" sha="" pkg="" vc="" vn=""
   crow="$(db_get_cache "$repo" "$art_id")"
   if [ -n "$crow" ]; then
     IFS="$SEP" read -r _ _ cp cs cpk cvc cvn <<< "$crow"
-    [ -n "$cp" ] && [ -f "$cp" ] && { apk="$cp"; sha="$cs"; pkg="$cpk"; vc="$cvc"; vn="$cvn"; }
+    if [ -n "$cp" ] && [ -f "$cp" ]; then
+      apk="$cp"
+      sha="${cs:-$(file_sha "$cp")}"
+      pkg="$cpk"; vc="$cvc"; vn="$cvn"
+      if [ -z "$pkg" ]; then
+        IFS="$SEP" read -r pkg vc vn <<< "$(read_apk_meta "$apk")"
+        [ -n "$pkg" ] && db_save_cache "$repo" "$art_id" "$apk" "$sha" "$pkg" "$vc" "$vn"
+      fi
+    fi
   fi
   if [ -z "$apk" ]; then
     printf '%s\n' "  Fetch  : ${CYN}Downloading $art_name (#$run_num)...${R}"
     td="$(mktemp -d)"; zp="$td/art.zip"
     if curl -fsSL -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $GITHUB_TOKEN" -H "User-Agent: Termux-Backup-Installer" "$dl_url" -o "$zp"; then
       unzip -q -o "$zp" -d "$td/out"
-      fa="$(find "$td/out" -type f -iname '*.apk' | head -n 1 || true)"
+      fa="$(pick_best_apk "$td/out" || true)"
       if [ -n "$fa" ] && [ -f "$fa" ]; then
         apk="$OUT_DIR/${repo//\//_}_run${run_num}_$(basename "$fa")"
         cp -f "$fa" "$apk"
@@ -299,23 +434,24 @@ for i in "${!REPOS[@]}"; do
 
   diff=0 msg=""
   if [ -n "$dsha" ]; then
-    [ "$dsha" = "$sha" ] && msg="${GRN}[SAME] Matches device APK (${sha:0:8})${R}" || { diff=1; msg="${YEL}[DIFF] Device ${dsha:0:8} -> Build ${sha:0:8}${R}"; }
-  elif [ -n "$dvc" ] && [ -n "$vc" ] && [ "$vc" -gt "$dvc" ] 2>/dev/null; then
-    diff=1; msg="${YEL}[DIFF] Device v$dvn ($dvc) -> v$vn ($vc)${R}"
+    if [ "$dsha" = "$sha" ]; then
+      msg="${GRN}[SAME] Matches device APK (${sha:0:8})${R}"
+    else
+      diff=1
+      msg="${YEL}[DIFF] Device ${dsha:0:8} -> Build ${sha:0:8}${R}"
+    fi
+  elif [ -n "$dvc" ] && [ -n "$vc" ] && [ "$vc" -ne "$dvc" ] 2>/dev/null; then
+    diff=1; msg="${YEL}[DIFF] Device $dvc -> Build $vc${R}"
+  elif [ -n "$lsha" ] && [ "$lsha" = "$sha" ]; then
+    msg="${GRN}[SAME] Matches installed #$lrn (${sha:0:8})${R}"
   elif [ -z "$lsha" ]; then
     diff=1; msg="${YEL}[NEW] Ready (#$run_num, SHA ${sha:0:8})${R}"
-  elif [ "$lsha" = "$sha" ]; then
-    msg="${GRN}[SAME] Matches installed #$lrn (${sha:0:8})${R}"
   else
     diff=1; msg="${YEL}[DIFF] #$lrn (${lsha:0:8}) -> #$run_num (${sha:0:8})${R}"
   fi
   printf '%s\n' "  Verify : $msg"
   if [ "$diff" -eq 1 ]; then
     OUTDATED_Q+=("${repo}${SEP}${eff_pkg}${SEP}${vc}${SEP}${vn}${SEP}${run_num}${SEP}${head_sha}${SEP}${art_id}${SEP}${sha}${SEP}${apk}${SEP}${lrn}")
-    if ! notified_has "$repo" "$run_id"; then
-      send_notif "gh-ok-${repo//\//-}" "Build Successful · ${repo#*/}" "Run #$run_num ready to install ($art_name)"
-      notified_add "$repo" "$run_id"
-    fi
   else
     UP_COUNT=$((UP_COUNT + 1))
   fi
@@ -353,7 +489,6 @@ if [ "$OUT_N" -gt 0 ]; then
       printf '\n%s\n' "${CYN}[$idx/$OUT_N] $qr (#$qrn)${R}"
       if launch_installer "$qp"; then
         db_save_inst "$qr" "$qpk" "$qvc" "$qvn" "$qrn" "$qsh" "$qai" "$qash" "$qp"
-        send_notif "gh-inst-${qr//\//-}" "Installed · ${qr#*/}" "Updated to run #$qrn"
         continue
       fi
       while true; do
@@ -365,7 +500,6 @@ if [ "$OUT_N" -gt 0 ]; then
           s|S) break ;;
           *)
             db_save_inst "$qr" "$qpk" "$qvc" "$qvn" "$qrn" "$qsh" "$qai" "$qash" "$qp"
-            send_notif "gh-inst-${qr//\//-}" "Installed · ${qr#*/}" "Updated to run #$qrn"
             break
             ;;
         esac

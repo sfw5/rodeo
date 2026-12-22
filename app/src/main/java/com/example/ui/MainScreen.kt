@@ -9,10 +9,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -39,7 +37,6 @@ import com.example.widget.WidgetSyncEngine
 
 private enum class AssistantTab(val label: String) {
   BUILDS("Builds"),
-  LOCAL_ZIP(".zip"),
   SETTINGS("Settings"),
 }
 
@@ -74,15 +71,15 @@ fun MainScreen(viewModel: ZipAppViewModel) {
               val iconVector =
                 when (tab) {
                   AssistantTab.BUILDS -> if (selected) Icons.Filled.Build else Icons.Outlined.Build
-                  AssistantTab.LOCAL_ZIP ->
-                    if (selected) Icons.Filled.FolderZip else Icons.Outlined.FolderZip
                   AssistantTab.SETTINGS ->
                     if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
                 }
-              if (tab == AssistantTab.BUILDS && state.widgetSnapshot.readyToInstallCount > 0) {
+              val pendingCount =
+                state.widgetSnapshot.readyToInstallCount + state.widgetSnapshot.readyToDownloadCount
+              if (tab == AssistantTab.BUILDS && pendingCount > 0) {
                 BadgedBox(
                   badge = {
-                    Badge { Text("${state.widgetSnapshot.readyToInstallCount}") }
+                    Badge { Text("$pendingCount") }
                   },
                 ) {
                   Icon(iconVector, contentDescription = tab.label)
@@ -113,21 +110,9 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onAddRepo = viewModel::addTrackedRepo,
             onRemoveRepo = viewModel::removeTrackedRepo,
             onDownloadRepo = viewModel::downloadRepo,
-            onDownloadAllReady = viewModel::downloadAllReadyRepos,
+            onInstallAllReady = viewModel::installAllReadyBuilds,
             onInstallApk = { file -> viewModel.installApkFile(file) },
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
-            onMessage = viewModel::emitMessage,
-          )
-
-        AssistantTab.LOCAL_ZIP ->
-          LocalZipTab(
-            state = state,
-            onPickZip = { uri -> viewModel.extractZip(uri, autoLaunchInstall = true) },
-            onSetOutputTree = viewModel::setOutputTree,
-            onInstallApk = { file -> viewModel.installApkFile(file) },
-            onDeleteApk = viewModel::deleteExtractedApk,
-            onDeleteUsedZip = viewModel::deleteUsedZip,
-            onClearUsedZips = viewModel::clearUsedZips,
             onMessage = viewModel::emitMessage,
           )
 

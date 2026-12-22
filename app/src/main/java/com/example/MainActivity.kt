@@ -46,11 +46,6 @@ class MainActivity : ComponentActivity() {
     }
     if (!installApkPath.isNullOrBlank()) {
       viewModel.installApkByPath(installApkPath)
-      return
-    }
-    if (intent.action == Intent.ACTION_VIEW) {
-      val uri = intent.data ?: return
-      viewModel.extractZip(uri, autoLaunchInstall = true)
     }
   }
 }

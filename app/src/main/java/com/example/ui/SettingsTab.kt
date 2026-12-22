@@ -56,7 +56,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.ui.theme.LocalStatusColors
@@ -395,7 +394,7 @@ fun SettingsTab(
       }
     }
 
-    // Temporary Used .zips Storage Card
+    // Cached Build Archives Card
     item {
       val totalZipBytes = remember(state.usedZips) { state.usedZips.sumOf { it.sizeBytes } }
       Surface(
@@ -417,27 +416,18 @@ fun SettingsTab(
             )
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Temporary .zips Storage",
+                text = "Cached Artifact Archives",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
                 text =
-                  if (state.usedZips.isEmpty()) "0 used .zip files · Folder is empty"
-                  else "${state.usedZips.size} used .zip file(s) · ${FormatUtils.formatBytes(totalZipBytes)}",
+                  if (state.usedZips.isEmpty()) "0 cached archive(s) · Empty"
+                  else "${state.usedZips.size} cached archive(s) · ${FormatUtils.formatBytes(totalZipBytes)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-          }
-          if (state.usedZipsDirPath.isNotBlank()) {
-            Text(
-              text = state.usedZipsDirPath,
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              maxLines = 2,
-              overflow = TextOverflow.Ellipsis,
-            )
           }
           OutlinedButton(
             onClick = onClearUsedZips,
@@ -448,8 +438,8 @@ fun SettingsTab(
             Spacer(modifier = Modifier.width(6.dp))
             Text(
               text =
-                if (state.usedZips.isEmpty()) "No Used .zips to Clear"
-                else "Clear Used .zips (${FormatUtils.formatBytes(totalZipBytes)})",
+                if (state.usedZips.isEmpty()) "No Cached Archives"
+                else "Clear Cache (${FormatUtils.formatBytes(totalZipBytes)})",
               maxLines = 1,
             )
           }

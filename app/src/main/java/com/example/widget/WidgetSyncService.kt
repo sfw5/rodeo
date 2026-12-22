@@ -92,19 +92,29 @@ class WidgetSyncService : Service() {
 
               ACTION_DOWNLOAD_REPO -> {
                 val slug = intent?.getStringExtra(EXTRA_REPO_SLUG).orEmpty()
+                val forceInstall = intent?.getBooleanExtra(EXTRA_FORCE_INSTALL, false) == true
                 if (slug.isNotBlank()) {
-                  WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
+                  WidgetSyncEngine.downloadAndExtractRepo(
+                    context = applicationContext,
+                    repoSlug = slug,
+                    forceInstall = forceInstall,
+                  )
                 }
               }
 
               ACTION_DOWNLOAD_ALL -> {
+                val forceInstall = intent?.getBooleanExtra(EXTRA_FORCE_INSTALL, false) == true
                 val readyRepos =
                   WidgetSyncEngine.loadSnapshot(applicationContext)
                     .repos
                     .filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
                     .map { it.repoSlug }
                 for (slug in readyRepos) {
-                  WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
+                  WidgetSyncEngine.downloadAndExtractRepo(
+                    context = applicationContext,
+                    repoSlug = slug,
+                    forceInstall = forceInstall,
+                  )
                 }
               }
             }
@@ -212,15 +222,22 @@ class WidgetSyncService : Service() {
     const val ACTION_DOWNLOAD_REPO = "com.example.widget.ACTION_DOWNLOAD_REPO"
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
     const val EXTRA_REPO_SLUG = "extra_repo_slug"
+    const val EXTRA_FORCE_INSTALL = "extra_force_install"
 
     private val _isMonitorRunning = MutableStateFlow(false)
     val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()
 
-    fun start(context: Context, action: String, repoSlug: String? = null) {
+    fun start(
+      context: Context,
+      action: String,
+      repoSlug: String? = null,
+      forceInstall: Boolean = false,
+    ) {
       val intent =
         Intent(context, WidgetSyncService::class.java).apply {
           this.action = action
           if (!repoSlug.isNullOrBlank()) putExtra(EXTRA_REPO_SLUG, repoSlug)
+          if (forceInstall) putExtra(EXTRA_FORCE_INSTALL, true)
         }
       ContextCompat.startForegroundService(context, intent)
     }

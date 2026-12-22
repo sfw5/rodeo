@@ -127,6 +127,7 @@ sealed interface AssistantEvent {
     val apkPath: String,
     val folderPath: String,
     val runNumber: Int,
+    val forceInstall: Boolean = false,
   ) : AssistantEvent
 
   data class PackageInstalled(
@@ -595,6 +596,7 @@ object WidgetSyncEngine {
     context: Context,
     repoSlug: String,
     triggerAutoInstall: Boolean = loadConfig(context).autoInstallEnabled,
+    forceInstall: Boolean = false,
     onProgressText: ((String) -> Unit)? = null,
   ): RepoWidgetItem? = withContext(Dispatchers.IO) {
     val appCtx = context.applicationContext
@@ -739,13 +741,12 @@ object WidgetSyncEngine {
             stagedApkFile = bestApk,
             recordedInstalledAtMs = item.installedAtMs,
           )
-      val versionLabel = pkgInfo?.versionName?.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
       val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
       val detail =
         when {
           bestApk == null -> "${runTag}No APK inside artifact"
-          isInstalled -> "${runTag}${versionLabel}Installed on device"
-          else -> "NEW · ${runTag}${versionLabel}ready · Tap to install"
+          isInstalled -> "${runTag}Installed on device"
+          else -> "NEW · ${runTag}Ready · Tap to install"
         }
 
       val finalStage =
@@ -783,13 +784,14 @@ object WidgetSyncEngine {
         if (!isInstalled && cfg.notificationsEnabled) {
           WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
         }
-        if (!isInstalled && triggerAutoInstall) {
+        if (!isInstalled && (triggerAutoInstall || forceInstall)) {
           _events.tryEmit(
             AssistantEvent.ReadyForAutoInstall(
               repoSlug = stagedItem.repoSlug,
               apkPath = bestApk.absolutePath,
               folderPath = extractedFolderPath,
               runNumber = stagedItem.runNumber,
+              forceInstall = forceInstall,
             ),
           )
         }
@@ -826,10 +828,9 @@ object WidgetSyncEngine {
         val stagedFile = item.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
         val hasStagedFile = stagedFile != null && stagedFile.exists()
         val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
-        val verTag = item.apkVersionName.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
 
         when {
-          hasStagedFile && item.apkPackageName.isNotBlank() -> {
+          (hasStagedFile || item.apkSha256.isNotBlank()) && item.apkPackageName.isNotBlank() -> {
             val installedMatch =
               ApkPackageInstaller.isStagedApkCurrentlyInstalled(
                 context = appCtx,
@@ -837,7 +838,7 @@ object WidgetSyncEngine {
                 requiredVersionCode = item.apkVersionCode,
                 requiredVersionName = item.apkVersionName,
                 stagedApkSha256 = item.apkSha256,
-                stagedApkFile = stagedFile,
+                stagedApkFile = if (hasStagedFile) stagedFile else null,
                 recordedInstalledAtMs = item.installedAtMs,
               )
             if (installedMatch) {
@@ -846,22 +847,35 @@ object WidgetSyncEngine {
                   stage = WidgetRepoStage.INSTALLED,
                   progressPercent = 100,
                   badgeText = "INSTALLED",
-                  detailText = "${runTag}${verTag}Installed on device",
+                  detailText = "${runTag}Installed on device",
+                  stagedApkPath = if (hasStagedFile) item.stagedApkPath else "",
                   installedAtMs = item.installedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
                 )
               if (nextItem != item) changed = true
               nextItem
-            } else if (item.stage == WidgetRepoStage.INSTALLED || item.stage == WidgetRepoStage.STAGED) {
+            } else if (hasStagedFile && (item.stage == WidgetRepoStage.INSTALLED || item.stage == WidgetRepoStage.STAGED)) {
               val nextItem =
                 item.copy(
                   stage = WidgetRepoStage.STAGED,
                   progressPercent = 100,
                   badgeText = "NEW",
-                  detailText = "NEW · ${runTag}${verTag}ready · Tap to install",
+                  detailText = "NEW · ${runTag}Ready · Tap to install",
                   installedAtMs = 0L,
                 )
               if (nextItem != item) changed = true
               nextItem
+            } else if (!hasStagedFile && item.downloadUrl.isNotBlank() &&
+              (item.stage == WidgetRepoStage.INSTALLED || item.stage == WidgetRepoStage.STAGED)
+            ) {
+              changed = true
+              item.copy(
+                stage = WidgetRepoStage.READY,
+                progressPercent = 100,
+                badgeText = "NEW",
+                detailText = "NEW · ${runTag}Not installed · Tap to download",
+                stagedApkPath = "",
+                installedAtMs = 0L,
+              )
             } else {
               item
             }
@@ -962,13 +976,12 @@ object WidgetSyncEngine {
     }
 
     val runTag = if (matched.runNumber > 0) "#${matched.runNumber} · " else ""
-    val verTag = matched.apkVersionName.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
     val updated =
       matched.copy(
         stage = WidgetRepoStage.INSTALLED,
         progressPercent = 100,
         badgeText = "INSTALLED",
-        detailText = "${runTag}${verTag}Installed on device",
+        detailText = "${runTag}Installed on device",
         apkPackageName = matched.apkPackageName.ifBlank { packageName },
         installedAtMs = System.currentTimeMillis(),
       )
@@ -1120,7 +1133,7 @@ object WidgetSyncEngine {
     if (sameRunAndArtifact) {
       val stagedFile = existing.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
       val hasStagedFile = stagedFile != null && stagedFile.exists()
-      val verTag = existing.apkVersionName.takeIf { it.isNotBlank() }?.let { "v$it " } ?: ""
+      val stagedRunTag = if (runNumber > 0) "#$runNumber · " else ""
       if (hasStagedFile) {
         val isInstalled =
           ApkPackageInstaller.isStagedApkCurrentlyInstalled(
@@ -1136,7 +1149,7 @@ object WidgetSyncEngine {
           existing.copy(
             stage = WidgetRepoStage.INSTALLED,
             badgeText = "INSTALLED",
-            detailText = "${runTag}· ${verTag}Installed on device",
+            detailText = "${stagedRunTag}Installed on device",
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
             installedAtMs = existing.installedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
@@ -1145,7 +1158,7 @@ object WidgetSyncEngine {
           existing.copy(
             stage = WidgetRepoStage.STAGED,
             badgeText = "NEW",
-            detailText = "NEW · ${runTag}· ${verTag}ready · Tap to install",
+            detailText = "NEW · ${stagedRunTag}Ready · Tap to install",
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
             installedAtMs = 0L,
@@ -1160,6 +1173,60 @@ object WidgetSyncEngine {
           return existing.copy(
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+          )
+        }
+      }
+    }
+
+    // Check if an APK for this exact repo & run already exists in apks/ (e.g. extracted earlier)
+    if (runNumber > 0) {
+      val repoShort = slug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+      val runPrefix = "${repoShort}_r${runNumber}_"
+      val apksDir = ZipExtractionEngine(context).getCentralOutputDir()
+      val existingApks =
+        apksDir.listFiles()
+          ?.filter { it.isFile && it.name.startsWith(runPrefix) && it.name.lowercase().endsWith(".apk") }
+          .orEmpty()
+      val matchedDiskApk = ApkPackageInstaller.pickBestApkFromFiles(existingApks)
+      if (matchedDiskApk != null) {
+        val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, matchedDiskApk)
+        val apkSha = ApkPackageInstaller.computeFileSha256(matchedDiskApk).orEmpty()
+        if (pkgInfo != null) {
+          val isInstalled =
+            ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+              context = context,
+              packageName = pkgInfo.packageName,
+              requiredVersionCode = pkgInfo.versionCode,
+              requiredVersionName = pkgInfo.versionName,
+              stagedApkSha256 = apkSha,
+              stagedApkFile = matchedDiskApk,
+            )
+          val stagedRunTag = "#$runNumber · "
+          return RepoWidgetItem(
+            repoSlug = slug,
+            runId = runId,
+            runNumber = runNumber,
+            branch = branch,
+            workflowTitle = displayTitle,
+            stage = if (isInstalled) WidgetRepoStage.INSTALLED else WidgetRepoStage.STAGED,
+            progressPercent = 100,
+            badgeText = if (isInstalled) "INSTALLED" else "NEW",
+            detailText =
+              if (isInstalled) "${stagedRunTag}Installed on device"
+              else "NEW · ${stagedRunTag}Ready · Tap to install",
+            downloadUrl = bestUrl,
+            assetName = bestAssetName,
+            sizeBytes = bestSize,
+            htmlUrl = htmlUrl,
+            stagedFolderPath = apksDir.absolutePath,
+            stagedApkPath = matchedDiskApk.absolutePath,
+            stagedApkCount = existingApks.size,
+            apkPackageName = pkgInfo.packageName,
+            apkVersionName = pkgInfo.versionName,
+            apkVersionCode = pkgInfo.versionCode,
+            artifactId = bestArtifactId,
+            apkSha256 = apkSha,
+            installedAtMs = if (isInstalled) System.currentTimeMillis() else 0L,
           )
         }
       }

@@ -277,6 +277,7 @@ class ZipExtractionEngineTest {
     assertEquals(WidgetRepoStage.STAGED, item.stage)
     assertEquals("NEW", item.badgeText)
     assertTrue(item.detailText.startsWith("NEW"))
+    assertFalse(item.detailText.contains("v1.0"))
     stagedApk.delete()
   }
 }

@@ -1,16 +1,9 @@
 package com.example.ui
 
 import android.app.Application
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.ApkPackageInstaller
-import com.example.engine.ExtractedApkEntry
-import com.example.engine.ExtractionResult
-import com.example.engine.FormatUtils
 import com.example.engine.InstallLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
@@ -24,7 +17,6 @@ import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
 import com.example.widget.WidgetSyncService
 import java.io.File
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -33,24 +25,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-
-sealed interface ExtractionStatus {
-  data object Idle : ExtractionStatus
-  data class Extracting(val fileName: String) : ExtractionStatus
-  data class Ready(val fileName: String, val result: ExtractionResult, val primaryApkPath: String?) :
-    ExtractionStatus
-  data class Error(val message: String) : ExtractionStatus
-}
 
 data class ZipUiState(
-  val status: ExtractionStatus = ExtractionStatus.Idle,
-  val safOutputTreeUri: String? = null,
-  val safOutputLabel: String? = null,
-  val extractedApks: List<ExtractedApkEntry> = emptyList(),
   val usedZips: List<UsedZipEntry> = emptyList(),
-  val apksDirPath: String = "",
-  val usedZipsDirPath: String = "",
   val isLoadingFiles: Boolean = false,
   val widgetConfig: WidgetConfig = WidgetConfig(),
   val widgetSnapshot: WidgetSnapshot = WidgetSnapshot(),
@@ -59,12 +36,12 @@ data class ZipUiState(
   val isVerifyingToken: Boolean = false,
   val tokenStatusMessage: String? = null,
   val tokenStatusValid: Boolean? = null,
+  val isInstallingAll: Boolean = false,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
   private val engine = ZipExtractionEngine(appContext)
-  private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
   private val _uiState = MutableStateFlow(loadInitialState())
   val uiState: StateFlow<ZipUiState> = _uiState.asStateFlow()
@@ -73,6 +50,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
   private var pendingInstallAfterPermission: File? = null
+  private val pendingInstallQueue = ArrayDeque<File>()
+  private var isInstallerSessionOpen = false
 
   init {
     refreshLocalStorage()
@@ -93,13 +72,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         when (event) {
           is AssistantEvent.ReadyForAutoInstall -> {
             refreshLocalStorage()
-            if (_uiState.value.widgetConfig.autoInstallEnabled) {
-              installApkFile(File(event.apkPath), fromAutoTrigger = true)
+            if (event.forceInstall || _uiState.value.widgetConfig.autoInstallEnabled) {
+              enqueueOrLaunchInstall(File(event.apkPath), fromAutoTrigger = true)
             }
           }
 
           is AssistantEvent.PackageInstalled -> {
-            emitMessage("Installed ${event.repoSlug} (${event.packageName})")
+            emitMessage("Installed ${event.repoSlug}")
           }
         }
       }
@@ -107,13 +86,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   private fun loadInitialState(): ZipUiState {
-    val savedTree = prefs.getString(KEY_SAF_TREE_URI, null)?.takeIf { it.isNotBlank() }
-    val label = savedTree?.let { runCatching { FormatUtils.friendlyTreeLabel(Uri.parse(it)) }.getOrNull() }
     return ZipUiState(
-      safOutputTreeUri = savedTree,
-      safOutputLabel = label,
-      apksDirPath = engine.getCentralOutputDir().absolutePath,
-      usedZipsDirPath = engine.getUsedZipsDir().absolutePath,
       widgetConfig = WidgetSyncEngine.loadConfig(appContext),
       widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
       isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
@@ -123,6 +96,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun onAppResumed() {
     val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
+    isInstallerSessionOpen = false
     _uiState.update {
       it.copy(
         widgetConfig = WidgetSyncEngine.loadConfig(appContext),
@@ -133,14 +107,18 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    viewModelScope.launch {
-      WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
-      refreshLocalStorage()
-    }
+
     val pending = pendingInstallAfterPermission
     if (canInstallNow && pending != null) {
       pendingInstallAfterPermission = null
-      installApkFile(pending)
+      enqueueOrLaunchInstall(pending)
+    }
+
+    viewModelScope.launch {
+      val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
+      launchNextQueuedInstall(reconciled)
+      WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
+      refreshLocalStorage()
     }
   }
 
@@ -155,22 +133,53 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  private fun enqueueOrLaunchInstall(apkFile: File, fromAutoTrigger: Boolean = false) {
+    if (!apkFile.exists()) return
+    if (isInstallerSessionOpen) {
+      if (pendingInstallQueue.none { it.absolutePath == apkFile.absolutePath }) {
+        pendingInstallQueue.addLast(apkFile)
+      }
+      return
+    }
+    installApkFile(apkFile, fromAutoTrigger = fromAutoTrigger)
+  }
+
+  private fun launchNextQueuedInstall(snapshot: WidgetSnapshot) {
+    if (isInstallerSessionOpen) return
+    val stagedPaths =
+      snapshot.repos
+        .filter { it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
+        .map { it.stagedApkPath }
+        .toSet()
+
+    while (pendingInstallQueue.isNotEmpty()) {
+      val next = pendingInstallQueue.removeFirst()
+      if (next.exists() && next.absolutePath in stagedPaths) {
+        installApkFile(next)
+        return
+      }
+    }
+  }
+
   fun installApkFile(apkFile: File, fromAutoTrigger: Boolean = false) {
     when (val result = ApkPackageInstaller.launchPackageInstaller(appContext, apkFile)) {
       InstallLaunchResult.Launched -> {
+        isInstallerSessionOpen = true
         emitMessage(
-          if (fromAutoTrigger) "Auto-launching installer for ${apkFile.name}"
+          if (fromAutoTrigger) "Installing ${apkFile.name}"
           else "Opening installer for ${apkFile.name}",
         )
       }
 
       InstallLaunchResult.PermissionRequired -> {
+        isInstallerSessionOpen = false
         pendingInstallAfterPermission = apkFile
         emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
         ApkPackageInstaller.openUnknownSourcesSettings(appContext)
       }
 
       is InstallLaunchResult.Error -> {
+        isInstallerSessionOpen = false
         emitMessage(result.message)
       }
     }
@@ -179,7 +188,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun installApkByPath(apkPath: String) {
     val file = File(apkPath)
     if (!file.exists()) {
-      emitMessage("Extracted APK no longer exists — download or extract again")
+      emitMessage("APK file no longer exists — sync to download again")
       return
     }
     installApkFile(file)
@@ -225,7 +234,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
     val current = _uiState.value.widgetConfig.trackedRepos
     if (current.any { it.equals(slug, ignoreCase = true) }) {
-      emitMessage("$slug is already tracked")
+      emitMessage("$slug is already in Live Repos")
       return
     }
     val updated = current + slug
@@ -306,126 +315,83 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun downloadRepo(repoSlug: String) {
     viewModelScope.launch {
-      emitMessage("Downloading APK artifact for $repoSlug…")
+      emitMessage("Downloading & installing APK for $repoSlug…")
       val staged =
         WidgetSyncEngine.downloadAndExtractRepo(
           context = appContext,
           repoSlug = repoSlug,
-          triggerAutoInstall = _uiState.value.widgetConfig.autoInstallEnabled,
+          triggerAutoInstall = true,
+          forceInstall = true,
         )
       refreshLocalStorage()
       if (staged == null) {
         emitMessage("Download failed for $repoSlug")
       } else if (staged.stagedApkPath.isBlank()) {
         emitMessage("No .apk found in $repoSlug artifact")
+      } else if (staged.stage == WidgetRepoStage.INSTALLED) {
+        emitMessage("Latest $repoSlug build is already installed on device")
       }
     }
   }
 
-  fun downloadAllReadyRepos() {
-    val ready =
-      _uiState.value.widgetSnapshot.repos.filter {
-        it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank()
-      }
-    if (ready.isEmpty()) {
-      emitMessage("No APK builds waiting to download")
+  fun installAllReadyBuilds() {
+    val repos = _uiState.value.widgetSnapshot.repos
+    val stagedFiles =
+      repos
+        .filter { it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
+        .map { File(it.stagedApkPath) }
+        .filter { it.exists() }
+    val toDownload =
+      repos.filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
+
+    if (stagedFiles.isEmpty() && toDownload.isEmpty()) {
+      emitMessage("No builds ready to install")
       return
     }
-    WidgetSyncService.start(appContext, WidgetSyncService.ACTION_DOWNLOAD_ALL)
-    emitMessage("Downloading ${ready.size} APK build(s) in background…")
+
+    pendingInstallQueue.clear()
+    stagedFiles.forEach { file ->
+      if (pendingInstallQueue.none { it.absolutePath == file.absolutePath }) {
+        pendingInstallQueue.addLast(file)
+      }
+    }
+
+    if (pendingInstallQueue.isNotEmpty() && !isInstallerSessionOpen) {
+      val first = pendingInstallQueue.removeFirst()
+      installApkFile(first)
+    }
+
+    if (toDownload.isNotEmpty()) {
+      viewModelScope.launch {
+        _uiState.update { it.copy(isInstallingAll = true) }
+        emitMessage("Downloading & queuing ${toDownload.size} build(s) to install…")
+        for (item in toDownload) {
+          val staged =
+            WidgetSyncEngine.downloadAndExtractRepo(
+              context = appContext,
+              repoSlug = item.repoSlug,
+              triggerAutoInstall = false,
+              forceInstall = false,
+            )
+          if (staged != null && staged.stage == WidgetRepoStage.STAGED && staged.stagedApkPath.isNotBlank()) {
+            enqueueOrLaunchInstall(File(staged.stagedApkPath), fromAutoTrigger = true)
+          }
+        }
+        refreshLocalStorage()
+        _uiState.update { it.copy(isInstallingAll = false) }
+      }
+    }
   }
 
   fun refreshLocalStorage() {
     viewModelScope.launch {
       _uiState.update { it.copy(isLoadingFiles = true) }
-      val apks = runCatching { engine.listExtractedApks() }.getOrDefault(emptyList())
       val zips = runCatching { engine.listUsedZips() }.getOrDefault(emptyList())
       _uiState.update { state ->
         state.copy(
-          extractedApks = apks,
           usedZips = zips,
-          apksDirPath = engine.getCentralOutputDir().absolutePath,
-          usedZipsDirPath = engine.getUsedZipsDir().absolutePath,
           isLoadingFiles = false,
         )
-      }
-    }
-  }
-
-  fun setOutputTree(uri: Uri?) {
-    if (uri == null) {
-      prefs.edit().remove(KEY_SAF_TREE_URI).apply()
-      _uiState.update { it.copy(safOutputTreeUri = null, safOutputLabel = null) }
-      emitMessage("Mirror folder cleared")
-      return
-    }
-    runCatching {
-      val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-      appContext.contentResolver.takePersistableUriPermission(uri, flags)
-    }
-    val uriStr = uri.toString()
-    prefs.edit().putString(KEY_SAF_TREE_URI, uriStr).apply()
-    val label = FormatUtils.friendlyTreeLabel(uri)
-    _uiState.update { it.copy(safOutputTreeUri = uriStr, safOutputLabel = label) }
-    emitMessage("Extracted APKs will also mirror directly to $label")
-  }
-
-  fun extractZip(uri: Uri, autoLaunchInstall: Boolean = true) {
-    viewModelScope.launch {
-      val fileName = resolveDisplayName(uri)
-      _uiState.update { it.copy(status = ExtractionStatus.Extracting(fileName)) }
-      val treeUri = _uiState.value.safOutputTreeUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
-      runCatching {
-        engine.extractArchive(
-          sourceUri = uri,
-          zipFileName = fileName,
-          maxExtractSizeMb = MAX_EXTRACT_SIZE_MB,
-          safOutputTreeUri = treeUri,
-          keepZipInTempFolder = true,
-        )
-      }.onSuccess { result ->
-        val bestApk = ApkPackageInstaller.pickBestApkFromFiles(result.extractedApkPaths.map(::File))
-        _uiState.update {
-          it.copy(
-            status = ExtractionStatus.Ready(fileName, result, bestApk?.absolutePath),
-          )
-        }
-        refreshLocalStorage()
-        if (bestApk != null && autoLaunchInstall && _uiState.value.widgetConfig.autoInstallEnabled) {
-          installApkFile(bestApk, fromAutoTrigger = true)
-        } else if (bestApk != null) {
-          emitMessage("${bestApk.name} extracted · source .zip kept in used_zips")
-        } else {
-          emitMessage("No .apk found inside $fileName (source .zip kept in used_zips)")
-        }
-      }.onFailure { err ->
-        val msg = err.message?.takeIf { it.isNotBlank() } ?: "Could not extract ZIP archive"
-        _uiState.update { it.copy(status = ExtractionStatus.Error(msg)) }
-        emitMessage(msg)
-      }
-    }
-  }
-
-  fun deleteExtractedApk(apk: ExtractedApkEntry) {
-    viewModelScope.launch {
-      val deleted = engine.deleteExtractedApk(apk.filePath)
-      if (deleted) {
-        emitMessage("Deleted ${apk.fileName}")
-        refreshLocalStorage()
-      } else {
-        emitMessage("Could not delete ${apk.fileName}")
-      }
-    }
-  }
-
-  fun deleteUsedZip(zip: UsedZipEntry) {
-    viewModelScope.launch {
-      val deleted = engine.deleteUsedZip(zip.filePath)
-      if (deleted) {
-        emitMessage("Removed ${zip.fileName}")
-        refreshLocalStorage()
-      } else {
-        emitMessage("Could not remove ${zip.fileName}")
       }
     }
   }
@@ -435,31 +401,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       val removed = engine.clearUsedZips()
       refreshLocalStorage()
       if (removed > 0) {
-        emitMessage("Cleared $removed used .zip file(s)")
+        emitMessage("Cleared $removed cached archive(s)")
       } else {
-        emitMessage("Used .zips folder is already empty")
+        emitMessage("Cache is already empty")
       }
     }
-  }
-
-  private suspend fun resolveDisplayName(uri: Uri): String = withContext(Dispatchers.IO) {
-    if (uri.scheme == "content") {
-      runCatching {
-        appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-          ?.use { cursor ->
-            if (cursor.moveToFirst()) {
-              val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-              if (idx >= 0) cursor.getString(idx) else null
-            } else null
-          }
-      }.getOrNull()?.takeIf { it.isNotBlank() }?.let { return@withContext it }
-    }
-    uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "archive.zip"
-  }
-
-  companion object {
-    private const val PREFS_NAME = "zip_extractor_prefs"
-    private const val KEY_SAF_TREE_URI = "saf_output_tree_uri"
-    private const val MAX_EXTRACT_SIZE_MB = 512
   }
 }
