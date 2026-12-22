@@ -207,6 +207,41 @@
     .badge.failed { background: var(--danger-bg); color: var(--danger); }
     .badge.building { background: var(--primary-bg); color: var(--primary); }
     .badge.idle { background: var(--surface-2); color: var(--muted); }
+    .kind-chip {
+      display: inline-block;
+      margin-left: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      letter-spacing: 0.05em;
+      vertical-align: middle;
+    }
+    .kind-chip.exe { background: #26355a; color: #9ec5ff; }
+    .kind-chip.apk { background: #1d352a; color: #79dba4; }
+    .repo-list-box {
+      max-height: 210px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .repo-check-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .repo-check-item input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--primary);
+    }
     .bottom-bar {
       position: fixed;
       left: 0;
@@ -320,6 +355,7 @@
         <span class="section-title">Target Devices (Check to Install)</span>
         <div class="toolbar">
           <button id="btnShowHidden" style="display:none">Show Hidden (0)</button>
+          <button id="btnWinRepos">EXE Repos</button>
           <button id="btnToggleAll">Select All / None</button>
           <button id="btnRefreshDevices">Refresh Devices</button>
           <button id="btnPair" class="primary">Pair Device</button>
@@ -406,6 +442,29 @@
     </div>
   </div>
 
+  <!-- Windows EXE Repos Modal -->
+  <div id="winReposModal" class="backdrop" role="dialog" aria-modal="true" aria-label="Windows EXE Target Repos">
+    <div class="modal">
+      <h2>Windows EXE Target Repos</h2>
+      <p>Select specific repos whose <code>.exe</code> GitHub Actions artifacts should be delivered to This PC.</p>
+      <label class="repo-check-item">
+        <input id="winAutoDetect" type="checkbox" checked />
+        <span>Also auto-detect <code>.exe</code> artifacts in any tracked repo</span>
+      </label>
+      <div id="winRepoList" class="repo-list-box"></div>
+      <div class="row">
+        <input id="winAddRepoInput" type="text" placeholder="owner/repo" />
+        <button id="btnWinAddRepo">Add</button>
+      </div>
+      <p id="winAppsDirText" class="mono"></p>
+      <div class="modal-actions">
+        <button id="btnOpenAppsDir" style="margin-right:auto">Open Apps Folder</button>
+        <button id="btnSaveWinRepos" class="primary">Save</button>
+        <button id="btnCloseWinRepos">Cancel</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const state = {
       devices: [],
@@ -415,6 +474,8 @@
       hasToken: false,
       tokenSource: "",
       hiddenCount: 0,
+      winAppsDir: "",
+      winConfig: { autoDetect: true, repos: [] },
       adbFound: false,
       busy: false,
     };
@@ -437,6 +498,8 @@
       state.hasToken = Boolean(data.hasToken);
       state.tokenSource = data.tokenSource || "";
       state.hiddenCount = Number(data.hiddenCount || 0);
+      state.winAppsDir = data.winAppsDir || "";
+      state.winConfig = data.winConfig || { autoDetect: true, repos: [] };
       state.adbFound = Boolean(data.adbFound);
       state.devices = Array.isArray(data.devices) ? data.devices : [];
       state.builds = Array.isArray(data.builds) ? data.builds : [];
@@ -466,17 +529,19 @@
       const empty = $("deviceEmpty");
       list.textContent = "";
 
-      if (!state.adbFound) {
-        empty.style.display = "block";
-        empty.textContent = "adb.exe not found — install Android SDK Platform Tools and click Refresh Devices.";
-        return;
-      }
       if (state.devices.length === 0) {
         empty.style.display = "block";
-        empty.textContent = "No ADB devices connected — plug in USB or click Pair Device.";
+        empty.textContent = state.adbFound
+          ? "No devices available — click Show Hidden or Pair Device."
+          : "No devices available — click Show Hidden or install Android SDK Platform Tools for ADB.";
         return;
       }
-      empty.style.display = "none";
+      if (!state.adbFound) {
+        empty.style.display = "block";
+        empty.textContent = "Note: adb.exe not found (Windows .exe updates still work on This PC).";
+      } else {
+        empty.style.display = "none";
+      }
 
       for (const dev of state.devices) {
         const label = document.createElement("label");
@@ -549,10 +614,17 @@
 
       for (const b of state.builds) {
         const tr = document.createElement("tr");
+        const isExe = b.kind === "exe";
 
         const tdRepo = document.createElement("td");
-        tdRepo.textContent = b.repo || "";
         tdRepo.style.fontWeight = "600";
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = b.repo || "";
+        tdRepo.appendChild(nameSpan);
+        const chip = document.createElement("span");
+        chip.className = `kind-chip ${isExe ? "exe" : "apk"}`;
+        chip.textContent = isExe ? "EXE" : "APK";
+        tdRepo.appendChild(chip);
 
         const tdRun = document.createElement("td");
         tdRun.className = "mono";
@@ -567,7 +639,24 @@
 
         const tdDetail = document.createElement("td");
         tdDetail.className = "mono";
-        tdDetail.textContent = b.detail || "";
+        const detailText = document.createElement("span");
+        detailText.textContent = b.detail || "";
+        tdDetail.appendChild(detailText);
+        if (isExe && b.status === "SAME") {
+          const openBtn = document.createElement("button");
+          openBtn.textContent = "Open Folder";
+          openBtn.style.marginLeft = "10px";
+          openBtn.style.padding = "3px 8px";
+          openBtn.style.fontSize = "11px";
+          openBtn.addEventListener("click", async () => {
+            try {
+              await api("/api/open-folder", "POST", { repo: b.repo });
+            } catch (err) {
+              $("statusText").textContent = err.message;
+            }
+          });
+          tdDetail.appendChild(openBtn);
+        }
 
         tr.appendChild(tdRepo);
         tr.appendChild(tdRun);
@@ -578,23 +667,30 @@
     }
 
     function updateButtons() {
-      const outdated = state.builds.filter((b) => b.status === "NEW" || b.status === "DIFF").length;
-      const devCount = state.selectedSerials.size;
+      const selectedDevs = state.devices.filter((d) => state.selectedSerials.has(d.serial));
+      const hasWin = selectedDevs.some((d) => d.isWindows || d.serial === "local-windows");
+      const hasAdb = selectedDevs.some((d) => !(d.isWindows || d.serial === "local-windows"));
+      const outdatedApk = state.builds.filter((b) => b.kind !== "exe" && (b.status === "NEW" || b.status === "DIFF")).length;
+      const outdatedExe = state.builds.filter((b) => b.kind === "exe" && (b.status === "NEW" || b.status === "DIFF")).length;
+      const actionable = (hasAdb ? outdatedApk : 0) + (hasWin ? outdatedExe : 0);
+      const totalOutdated = outdatedApk + outdatedExe;
+      const devCount = selectedDevs.length;
       const installBtn = $("btnInstallAll");
 
       $("btnSync").disabled = state.busy;
       $("btnRefreshDevices").disabled = state.busy;
+      $("btnWinRepos").disabled = state.busy;
       $("btnPair").disabled = state.busy;
 
       if (state.busy) {
         installBtn.disabled = true;
         installBtn.textContent = "Working…";
-      } else if (outdated > 0 && devCount > 0) {
+      } else if (actionable > 0 && devCount > 0) {
         installBtn.disabled = false;
-        installBtn.textContent = `Install All (${outdated}) → ${devCount} device${devCount === 1 ? "" : "s"}`;
-      } else if (outdated > 0) {
+        installBtn.textContent = `Install All (${actionable}) → ${devCount} device${devCount === 1 ? "" : "s"}`;
+      } else if (totalOutdated > 0) {
         installBtn.disabled = true;
-        installBtn.textContent = `Select device(s) to install (${outdated})`;
+        installBtn.textContent = `Select matching device (${totalOutdated})`;
       } else {
         installBtn.disabled = true;
         installBtn.textContent = "Install All (0)";
@@ -694,6 +790,84 @@
 
     $("btnPair").addEventListener("click", () => $("pairModal").classList.add("open"));
     $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("open"));
+
+    function renderWinRepoCheckItem(repo, checked) {
+      const lbl = document.createElement("label");
+      lbl.className = "repo-check-item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = repo;
+      cb.checked = Boolean(checked);
+      const span = document.createElement("span");
+      span.textContent = repo;
+      lbl.appendChild(cb);
+      lbl.appendChild(span);
+      return lbl;
+    }
+
+    $("btnWinRepos").addEventListener("click", async () => {
+      try {
+        const cfg = await api("/api/windows-repos");
+        $("winAutoDetect").checked = Boolean(cfg.autoDetect);
+        $("winAppsDirText").textContent = cfg.appsDir ? `Install folder: ${cfg.appsDir}` : "";
+        const listEl = $("winRepoList");
+        listEl.textContent = "";
+        const pinned = new Set((cfg.repos || []).map((r) => String(r).toLowerCase()));
+        const avail = Array.isArray(cfg.availableRepos) ? cfg.availableRepos : [];
+        if (avail.length === 0) {
+          const msg = document.createElement("div");
+          msg.className = "empty-msg";
+          msg.textContent = "No repos yet — add owner/repo below.";
+          listEl.appendChild(msg);
+        } else {
+          for (const r of avail) {
+            listEl.appendChild(renderWinRepoCheckItem(r, pinned.has(String(r).toLowerCase())));
+          }
+        }
+        $("winAddRepoInput").value = "";
+        $("winReposModal").classList.add("open");
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
+
+    $("btnCloseWinRepos").addEventListener("click", () => $("winReposModal").classList.remove("open"));
+
+    $("btnWinAddRepo").addEventListener("click", () => {
+      const raw = $("winAddRepoInput").value.trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/\/+$/, "");
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw)) return;
+      const listEl = $("winRepoList");
+      const existing = [...listEl.querySelectorAll("input[type='checkbox']")].find((el) => el.value.toLowerCase() === raw.toLowerCase());
+      if (existing) {
+        existing.checked = true;
+      } else {
+        const emptyMsg = listEl.querySelector(".empty-msg");
+        if (emptyMsg) emptyMsg.remove();
+        listEl.appendChild(renderWinRepoCheckItem(raw, true));
+      }
+      $("winAddRepoInput").value = "";
+    });
+
+    $("btnOpenAppsDir").addEventListener("click", async () => {
+      try {
+        await api("/api/open-folder", "POST", {});
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
+
+    $("btnSaveWinRepos").addEventListener("click", async () => {
+      try {
+        const repos = [...$("winRepoList").querySelectorAll("input[type='checkbox']:checked")].map((el) => el.value);
+        applyState(await api("/api/windows-repos", "POST", {
+          autoDetect: $("winAutoDetect").checked,
+          repos,
+        }));
+        $("winReposModal").classList.remove("open");
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
 
     $("btnDoPair").addEventListener("click", async () => {
       const pairAddress = $("pairAddress").value.trim();

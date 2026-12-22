@@ -43,15 +43,18 @@ Add-Type -AssemblyName System.Drawing
 
 $ConfigDir = Join-Path $env:USERPROFILE ".config\gh-android-watcher"
 $CacheDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
+$WinAppsDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\Apps"
 $OutDir = Join-Path $env:USERPROFILE "Downloads\gh-builds"
 $TokenFile = Join-Path $ConfigDir "token"
 $ReposFile = Join-Path $ConfigDir "repos.conf"
+$WinReposFile = Join-Path $ConfigDir "windows_exe_repos.json"
 $HiddenDevicesFile = Join-Path $ConfigDir "hidden_devices.json"
 $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
 $BuildsStateFile = Join-Path $CacheDir "builds_state.json"
+$WinDeviceSerial = "local-windows"
 
-New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
+New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $WinAppsDir, $OutDir | Out-Null
 
 #region Shared helpers (GitHub, repos.conf, APK, ADB)
 
@@ -103,16 +106,23 @@ function Load-BuildsState {
             if (-not $repo) { continue }
             $apkPath = [string]$b.apkPath
             if ($apkPath -and -not (Test-Path $apkPath)) { $apkPath = "" }
+            $stageDir = [string]$b.stageDir
+            if ($stageDir -and -not (Test-Path $stageDir)) { $stageDir = "" }
+            $kind = if ($b.kind) { [string]$b.kind } else { "apk" }
             $items.Add(@{
-              repo    = $repo
-              run     = [string]$b.run
-              status  = if ($b.status) { [string]$b.status } else { "IDLE" }
-              detail  = [string]$b.detail
-              pkg     = [string]$b.pkg
-              sha     = [string]$b.sha
-              artId   = [string]$b.artId
-              apkPath = $apkPath
-              targets = @()
+              repo       = $repo
+              kind       = $kind
+              run        = [string]$b.run
+              status     = if ($b.status) { [string]$b.status } else { "IDLE" }
+              detail     = [string]$b.detail
+              pkg        = [string]$b.pkg
+              sha        = [string]$b.sha
+              artId      = [string]$b.artId
+              apkPath    = $apkPath
+              stageDir   = $stageDir
+              installDir = [string]$b.installDir
+              exeCount   = if ($b.exeCount) { [int]$b.exeCount } else { 0 }
+              targets    = @()
             })
           }
         }
@@ -127,14 +137,18 @@ function Save-BuildsState($Builds) {
   if ($null -ne $Builds) {
     $arr = @($Builds | ForEach-Object {
       @{
-        repo    = [string]$_.repo
-        run     = [string]$_.run
-        status  = [string]$_.status
-        detail  = [string]$_.detail
-        pkg     = [string]$_.pkg
-        sha     = [string]$_.sha
-        artId   = [string]$_.artId
-        apkPath = [string]$_.apkPath
+        repo       = [string]$_.repo
+        kind       = if ($_.kind) { [string]$_.kind } else { "apk" }
+        run        = [string]$_.run
+        status     = [string]$_.status
+        detail     = [string]$_.detail
+        pkg        = [string]$_.pkg
+        sha        = [string]$_.sha
+        artId      = [string]$_.artId
+        apkPath    = [string]$_.apkPath
+        stageDir   = [string]$_.stageDir
+        installDir = [string]$_.installDir
+        exeCount   = if ($_.exeCount) { [int]$_.exeCount } else { 0 }
       }
     })
   }
@@ -379,8 +393,110 @@ function Get-ConnectedAdbDevices([string]$Adb) {
   return $list
 }
 
+function Load-WinReposConfig {
+  $cfg = @{ autoDetect = $true; repos = @() }
+  if (Test-Path $WinReposFile) {
+    try {
+      $obj = Get-Content -Raw -Path $WinReposFile | ConvertFrom-Json
+      if ($null -ne $obj) {
+        if ($null -ne $obj.autoDetect) { $cfg.autoDetect = [bool]$obj.autoDetect }
+        if ($null -ne $obj.repos) {
+          $seen = @{}
+          $clean = New-Object System.Collections.Generic.List[string]
+          foreach ($r in @($obj.repos)) {
+            $slug = Extract-RepoSlug ([string]$r)
+            if ($slug -and -not $seen.ContainsKey($slug.ToLowerInvariant())) {
+              $seen[$slug.ToLowerInvariant()] = $true
+              $clean.Add($slug)
+            }
+          }
+          $cfg.repos = $clean.ToArray()
+        }
+      }
+    } catch {}
+  }
+  return $cfg
+}
+
+function Save-WinReposConfig([bool]$AutoDetect, [string[]]$Repos) {
+  $seen = @{}
+  $clean = New-Object System.Collections.Generic.List[string]
+  foreach ($r in @($Repos)) {
+    $slug = Extract-RepoSlug ([string]$r)
+    if ($slug -and -not $seen.ContainsKey($slug.ToLowerInvariant())) {
+      $seen[$slug.ToLowerInvariant()] = $true
+      $clean.Add($slug)
+    }
+  }
+  $payload = @{
+    autoDetect = $AutoDetect
+    repos      = $clean.ToArray()
+  }
+  Save-JsonMap $WinReposFile $payload
+}
+
+function Get-LocalWindowsDevice {
+  $pcName = if ($env:COMPUTERNAME) { $env:COMPUTERNAME } else { "Windows PC" }
+  $arch = if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" }
+  return @{
+    serial    = $WinDeviceSerial
+    model     = "This PC ($pcName)"
+    abi       = $arch
+    type      = "Windows"
+    isWindows = $true
+    label     = "This PC ($pcName) [Windows] | $WinDeviceSerial ($arch)"
+  }
+}
+
+function Get-AllTargetDevices([string]$Adb) {
+  $list = New-Object System.Collections.Generic.List[hashtable]
+  if (-not ($script:HiddenDevices -and $script:HiddenDevices.ContainsKey($WinDeviceSerial))) {
+    $list.Add((Get-LocalWindowsDevice))
+  }
+  foreach ($d in @(Get-ConnectedAdbDevices -Adb $Adb)) {
+    if ($null -ne $d -and $d -is [System.Collections.IDictionary] -and $null -ne $d.serial) {
+      $d.isWindows = $false
+      $list.Add($d)
+    }
+  }
+  return $list
+}
+
 function Get-FileSha256Lower([string]$Path) {
   return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
+}
+
+function Get-WinRepoInstallDir([string]$Repo) {
+  $safe = $Repo -replace '[/\\:]', '_'
+  return Join-Path $WinAppsDir $safe
+}
+
+function Get-FolderExeDigest([string]$Folder, [switch]$Recurse) {
+  if (-not $Folder -or -not (Test-Path $Folder)) {
+    return @{ files = @(); sha = "" }
+  }
+  $exes = if ($Recurse) {
+    @(Get-ChildItem -Path $Folder -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue | Sort-Object Name)
+  } else {
+    @(Get-ChildItem -Path $Folder -File -Filter "*.exe" -ErrorAction SilentlyContinue | Sort-Object Name)
+  }
+  if ($exes.Count -eq 0) {
+    return @{ files = @(); sha = "" }
+  }
+  if ($exes.Count -eq 1) {
+    return @{ files = $exes; sha = (Get-FileSha256Lower $exes[0].FullName) }
+  }
+  $lines = @($exes | ForEach-Object { "$($_.Name.ToLowerInvariant()):$(Get-FileSha256Lower $_.FullName)" })
+  $joined = $lines -join "`n"
+  $bytes = [Text.Encoding]::UTF8.GetBytes($joined)
+  $shaObj = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hashBytes = $shaObj.ComputeHash($bytes)
+    $hex = -join ($hashBytes | ForEach-Object { $_.ToString("x2") })
+    return @{ files = $exes; sha = $hex }
+  } finally {
+    $shaObj.Dispose()
+  }
 }
 
 function Score-Artifact([string]$Name, [string]$RepoSlug) {
@@ -399,6 +515,31 @@ function Score-Artifact([string]$Name, [string]$RepoSlug) {
   $repoShort = (($RepoSlug -split '/')[-1].ToLowerInvariant()) -replace '[^a-z0-9]', ''
   $normName = $n -replace '[^a-z0-9]', ''
   if ($repoShort -and $normName.Contains($repoShort)) { $score += 40 }
+  return $score
+}
+
+function Score-WinArtifact([string]$Name, [string]$RepoSlug) {
+  $n = $Name.ToLowerInvariant()
+  if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc|source|src|pdb') {
+    return 0
+  }
+  if ($n -match '\.(txt|json|xml|md)$') { return 0 }
+  $hasWinHint = ($n -match 'windows|executables|\.exe|win64|win32|win[-_ ]?x64|win[-_ ]?arm|\bwin\b|desktop')
+  if (($n -match 'apk|aab|android') -and -not $hasWinHint) { return 0 }
+  $score = 0
+  if ($n.EndsWith(".exe")) { $score += 120 }
+  elseif ($n.Contains("exe")) { $score += 65 }
+  if ($n.Contains("windows")) { $score += 85 }
+  if ($n.Contains("executables")) { $score += 75 }
+  if ($n -match 'win64|win32|win[-_ ]?x64|win[-_ ]?arm') { $score += 60 }
+  if ($n -match '\bwin\b') { $score += 45 }
+  if ($n.Contains("desktop")) { $score += 40 }
+  if ($n -match 'installer|setup|portable') { $score += 35 }
+  if ($score -gt 0) {
+    $repoShort = (($RepoSlug -split '/')[-1].ToLowerInvariant()) -replace '[^a-z0-9]', ''
+    $normName = $n -replace '[^a-z0-9]', ''
+    if ($repoShort -and $normName.Contains($repoShort)) { $score += 25 }
+  }
   return $score
 }
 
@@ -565,6 +706,28 @@ function Compare-BuildWithDevices {
   return @{ status = $tag; detail = $detail; targets = $needed.ToArray() }
 }
 
+function Compare-WinBuildWithDevice {
+  param(
+    [string]$Repo,
+    [string]$ExeSha,
+    [int]$ExeCount,
+    [bool]$WinSelected
+  )
+  $installDir = Get-WinRepoInstallDir $Repo
+  $installed = Get-FolderExeDigest -Folder $installDir
+  $shortSha = if ($ExeSha.Length -ge 8) { $ExeSha.Substring(0, 8) } else { $ExeSha }
+  $countNote = if ($ExeCount -gt 1) { "$ExeCount exes" } else { "1 exe" }
+  if ($installed.files.Count -gt 0 -and $installed.sha -eq $ExeSha) {
+    return @{ status = "SAME"; detail = "Installed on This PC ($countNote, $shortSha)"; installDir = $installDir }
+  }
+  if ($installed.files.Count -gt 0) {
+    $note = if ($WinSelected) { "Update ready for This PC" } else { "Update ready | check This PC" }
+    return @{ status = "DIFF"; detail = "$note ($countNote, $shortSha)"; installDir = $installDir }
+  }
+  $note = if ($WinSelected) { "Ready for This PC" } else { "Ready | check This PC" }
+  return @{ status = "NEW"; detail = "$note ($countNote, $shortSha)"; installDir = $installDir }
+}
+
 function Sync-BuildsData {
   param(
     [string]$Token,
@@ -573,146 +736,327 @@ function Sync-BuildsData {
     $TargetDevices,
     [hashtable]$InstalledDb,
     [hashtable]$ArtifactCache,
+    $WinConfig = $null,
     [scriptblock]$OnProgress
   )
   $results = New-Object System.Collections.Generic.List[hashtable]
-  $preferredAbi = ""
-  if ($null -ne $TargetDevices -and $TargetDevices.Count -gt 0 -and $TargetDevices[0].abi) {
-    $preferredAbi = $TargetDevices[0].abi
+  if ($null -eq $WinConfig) { $WinConfig = Load-WinReposConfig }
+  $winRepoSet = @{}
+  foreach ($wr in @($WinConfig.repos)) {
+    if ($wr) { $winRepoSet[$wr.ToLowerInvariant()] = $true }
+  }
+  $trackedSet = @{}
+  foreach ($tr in @($Repos)) {
+    if ($tr) { $trackedSet[$tr.ToLowerInvariant()] = $true }
+  }
+  $allRepos = New-Object System.Collections.Generic.List[string]
+  $seenAll = @{}
+  foreach ($r in @(@($Repos) + @($WinConfig.repos))) {
+    $slug = Extract-RepoSlug ([string]$r)
+    if ($slug -and -not $seenAll.ContainsKey($slug.ToLowerInvariant())) {
+      $seenAll[$slug.ToLowerInvariant()] = $true
+      $allRepos.Add($slug)
+    }
   }
 
-  for ($i = 0; $i -lt $Repos.Count; $i++) {
-    $repo = $Repos[$i]
-    if ($OnProgress) { & $OnProgress "Checking ($($i + 1)/$($Repos.Count)): $repo" ($i) ($Repos.Count) }
+  $targetArr = @($TargetDevices | Where-Object { $null -ne $_ -and $_ -is [System.Collections.IDictionary] })
+  $adbTargets = @($targetArr | Where-Object { -not $_.isWindows })
+  $winSelected = @($targetArr | Where-Object { $_.isWindows }).Count -gt 0
+
+  $preferredAbi = ""
+  if ($adbTargets.Count -gt 0 -and $adbTargets[0].abi) {
+    $preferredAbi = $adbTargets[0].abi
+  }
+
+  for ($i = 0; $i -lt $allRepos.Count; $i++) {
+    $repo = $allRepos[$i]
+    $repoKey = $repo.ToLowerInvariant()
+    $wantApk = $trackedSet.ContainsKey($repoKey)
+    $winListed = $winRepoSet.ContainsKey($repoKey)
+    $wantWin = $winListed -or ($WinConfig.autoDetect -and $winSelected)
+    if ($OnProgress) { & $OnProgress "Checking ($($i + 1)/$($allRepos.Count)): $repo" ($i) ($allRepos.Count) }
+
     $entry = @{
-      repo     = $repo
-      run      = ""
-      status   = "IDLE"
-      detail   = ""
-      pkg      = ""
-      sha      = ""
-      artId    = ""
-      apkPath  = ""
-      targets  = @()
+      repo       = $repo
+      kind       = "apk"
+      run        = ""
+      status     = "IDLE"
+      detail     = ""
+      pkg        = ""
+      sha        = ""
+      artId      = ""
+      apkPath    = ""
+      stageDir   = ""
+      installDir = ""
+      exeCount   = 0
+      targets    = @()
     }
     $runs = $null
     try {
       $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=3" -Token $Token
     } catch {
-      $entry.status = "FAILED"
-      $entry.detail = "Could not fetch workflow runs"
-      $results.Add($entry)
+      if ($wantApk) {
+        $entry.status = "FAILED"
+        $entry.detail = "Could not fetch workflow runs"
+        $results.Add($entry)
+      } elseif ($winListed) {
+        $results.Add(@{
+          repo = $repo; kind = "exe"; run = ""; status = "FAILED"; detail = "Could not fetch workflow runs";
+          pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
+        })
+      }
       continue
     }
     $latest = $runs.workflow_runs | Select-Object -First 1
     if ($null -eq $latest) {
-      $entry.status = "IDLE"
-      $entry.detail = "No workflow runs"
-      $results.Add($entry)
+      if ($wantApk) {
+        $entry.status = "IDLE"
+        $entry.detail = "No workflow runs"
+        $results.Add($entry)
+      } elseif ($winListed) {
+        $results.Add(@{
+          repo = $repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No workflow runs";
+          pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
+        })
+      }
       continue
     }
     $entry.run = "#$($latest.run_number)"
+    $latestStatus = "IDLE"
+    $latestDetail = ""
     if ($latest.status -ne "completed") {
-      $entry.status = "BUILDING"
-      $entry.detail = "$($latest.head_branch) | $($latest.status)"
+      $latestStatus = "BUILDING"
+      $latestDetail = "$($latest.head_branch) | $($latest.status)"
     } elseif ($latest.conclusion -ne "success") {
-      $entry.status = "FAILED"
-      $entry.detail = "$($latest.head_branch) | $($latest.conclusion)"
+      $latestStatus = "FAILED"
+      $latestDetail = "$($latest.head_branch) | $($latest.conclusion)"
     }
+    $entry.status = $latestStatus
+    $entry.detail = $latestDetail
 
     $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
-    $chosenRun = $null
-    $chosenArt = $null
+    $artsByRunId = @{}
+    $chosenApkRun = $null; $chosenApkArt = $null
+    $chosenWinRun = $null; $chosenWinArt = $null
+
     foreach ($cand in $passing) {
-      try {
-        $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $Token
-        $scored = @(
-          $artsResp.artifacts |
-            Where-Object { -not $_.expired } |
+      $artsResp = $null
+      if ($artsByRunId.ContainsKey("$($cand.id)")) {
+        $artsResp = $artsByRunId["$($cand.id)"]
+      } else {
+        try {
+          $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $Token
+          $artsByRunId["$($cand.id)"] = $artsResp
+        } catch {
+          $artsByRunId["$($cand.id)"] = $null
+        }
+      }
+      if ($null -eq $artsResp -or $null -eq $artsResp.artifacts) { continue }
+      $liveArts = @($artsResp.artifacts | Where-Object { -not $_.expired })
+
+      if ($wantApk -and $null -eq $chosenApkArt) {
+        $scoredApk = @(
+          $liveArts |
             ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } |
             Where-Object { $_.score -gt 0 } |
             Sort-Object -Property score -Descending
         )
-        if ($scored.Count -gt 0) {
-          $chosenRun = $cand
-          $chosenArt = $scored[0].art
-          break
+        if ($scoredApk.Count -gt 0) {
+          $chosenApkRun = $cand
+          $chosenApkArt = $scoredApk[0].art
         }
-      } catch {}
-    }
-
-    if ($null -eq $chosenArt) {
-      if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
-      $results.Add($entry)
-      continue
-    }
-
-    $entry.run = "#$($chosenRun.run_number)"
-    $entry.artId = "$($chosenArt.id)"
-    $cacheKey = "$repo|$($chosenArt.id)"
-    $apkPath = ""
-    $apkSha = ""
-    $pkgName = ""
-    if ($ArtifactCache.ContainsKey($cacheKey)) {
-      $c = $ArtifactCache[$cacheKey]
-      if ($c.apkPath -and (Test-Path $c.apkPath)) {
-        $apkPath = $c.apkPath
-        $apkSha = $c.sha
-        $pkgName = $c.pkg
+      }
+      if ($wantWin -and $null -eq $chosenWinArt) {
+        $scoredWin = @(
+          $liveArts |
+            ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-WinArtifact $_.name $repo) } } |
+            Where-Object { $_.score -gt 0 } |
+            Sort-Object -Property score -Descending
+        )
+        if ($scoredWin.Count -gt 0) {
+          $chosenWinRun = $cand
+          $chosenWinArt = $scoredWin[0].art
+        }
+      }
+      if (($null -ne $chosenApkArt -or -not $wantApk) -and ($null -ne $chosenWinArt -or -not $wantWin)) {
+        break
       }
     }
 
-    if (-not $apkPath) {
-      if ($OnProgress) { & $OnProgress "Downloading $($chosenArt.name) ($repo)..." ($i) ($Repos.Count) }
-      $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
-      $zipPath = Join-Path $tmpDir "artifact.zip"
-      New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-      try {
-        Invoke-WebRequest -Uri $chosenArt.archive_download_url -TimeoutSec 90 -Headers @{
-          "Accept"        = "application/vnd.github+json"
-          "Authorization" = "Bearer $Token"
-          "User-Agent"    = "ArchiveWatcher-Windows/1.1"
-        } -OutFile $zipPath -UseBasicParsing
-        $extractDir = Join-Path $tmpDir "out"
-        [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-        $bestApk = Pick-BestApk -Folder $extractDir -Abi $preferredAbi
-        if ($bestApk) {
-          $safeRepo = $repo -replace '[/\\:]', '_'
-          $apkName = "${safeRepo}_run$($chosenRun.run_number)_$([IO.Path]::GetFileName($bestApk))"
-          $apkPath = Join-Path $OutDir $apkName
-          Copy-Item -Path $bestApk -Destination $apkPath -Force
-          $apkSha = Get-FileSha256Lower $apkPath
-          $pkgName = Read-ApkPackageName $apkPath
-          $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
-          Save-JsonMap $ArtifactCacheFile $ArtifactCache
-        }
-      } catch {
-        $entry.status = "FAILED"
-        $entry.detail = "Download failed"
+    # --- Android APK entry ---
+    if ($wantApk) {
+      if ($null -eq $chosenApkArt) {
+        if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
         $results.Add($entry)
-        continue
-      } finally {
-        Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+      } else {
+        $entry.run = "#$($chosenApkRun.run_number)"
+        $entry.artId = "$($chosenApkArt.id)"
+        $cacheKey = "$repo|$($chosenApkArt.id)"
+        $apkPath = ""
+        $apkSha = ""
+        $pkgName = ""
+        if ($ArtifactCache.ContainsKey($cacheKey)) {
+          $c = $ArtifactCache[$cacheKey]
+          if ($c.apkPath -and (Test-Path $c.apkPath)) {
+            $apkPath = $c.apkPath
+            $apkSha = $c.sha
+            $pkgName = $c.pkg
+          }
+        }
+        $apkFailed = $false
+        if (-not $apkPath) {
+          if ($OnProgress) { & $OnProgress "Downloading $($chosenApkArt.name) ($repo)..." ($i) ($allRepos.Count) }
+          $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
+          $zipPath = Join-Path $tmpDir "artifact.zip"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            Invoke-WebRequest -Uri $chosenApkArt.archive_download_url -TimeoutSec 90 -Headers @{
+              "Accept"        = "application/vnd.github+json"
+              "Authorization" = "Bearer $Token"
+              "User-Agent"    = "ArchiveWatcher-Windows/1.2"
+            } -OutFile $zipPath -UseBasicParsing
+            $extractDir = Join-Path $tmpDir "out"
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+            $bestApk = Pick-BestApk -Folder $extractDir -Abi $preferredAbi
+            if ($bestApk) {
+              $safeRepo = $repo -replace '[/\\:]', '_'
+              $apkName = "${safeRepo}_run$($chosenApkRun.run_number)_$([IO.Path]::GetFileName($bestApk))"
+              $apkPath = Join-Path $OutDir $apkName
+              Copy-Item -Path $bestApk -Destination $apkPath -Force
+              $apkSha = Get-FileSha256Lower $apkPath
+              $pkgName = Read-ApkPackageName $apkPath
+              $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
+              Save-JsonMap $ArtifactCacheFile $ArtifactCache
+            }
+          } catch {
+            $entry.status = "FAILED"
+            $entry.detail = "APK download failed"
+            $apkFailed = $true
+          } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if (-not $apkFailed) {
+          if (-not $apkPath -or -not (Test-Path $apkPath)) {
+            if ($entry.status -eq "IDLE") { $entry.detail = "No .apk inside artifact" }
+          } else {
+            if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
+            $entry.apkPath = $apkPath
+            $entry.sha = $apkSha
+            $entry.pkg = $pkgName
+            $cmp = Compare-BuildWithDevices -Repo $repo -Pkg $pkgName -ApkSha $apkSha -Adb $Adb -TargetDevices $adbTargets -InstalledDb $InstalledDb
+            if ($entry.status -ne "BUILDING") {
+              $entry.status = $cmp.status
+            }
+            $entry.detail = $cmp.detail
+            $entry.targets = $cmp.targets
+          }
+        }
+        $results.Add($entry)
       }
     }
 
-    if (-not $apkPath -or -not (Test-Path $apkPath)) {
-      $entry.detail = "No .apk inside artifact"
-      $results.Add($entry)
-      continue
+    # --- Windows EXE entry ---
+    if ($wantWin) {
+      $installDir = Get-WinRepoInstallDir $repo
+      if ($null -eq $chosenWinArt) {
+        if ($winListed) {
+          $results.Add(@{
+            repo = $repo; kind = "exe"; run = "#$($latest.run_number)"; status = $latestStatus;
+            detail = if ($latestStatus -eq "IDLE") { "No active .exe artifact" } else { $latestDetail };
+            pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0; targets = @()
+          })
+        }
+      } else {
+        $winEntry = @{
+          repo       = $repo
+          kind       = "exe"
+          run        = "#$($chosenWinRun.run_number)"
+          status     = $latestStatus
+          detail     = $latestDetail
+          pkg        = ""
+          sha        = ""
+          artId      = "$($chosenWinArt.id)"
+          apkPath    = ""
+          stageDir   = ""
+          installDir = $installDir
+          exeCount   = 0
+          targets    = @()
+        }
+        $winCacheKey = "$repo|win|$($chosenWinArt.id)"
+        $stageDir = ""
+        $exeSha = ""
+        $exeCount = 0
+        if ($ArtifactCache.ContainsKey($winCacheKey)) {
+          $wc = $ArtifactCache[$winCacheKey]
+          if ($wc.stageDir -and (Test-Path $wc.stageDir)) {
+            $checkDigest = Get-FolderExeDigest -Folder $wc.stageDir
+            if ($checkDigest.files.Count -gt 0) {
+              $stageDir = $wc.stageDir
+              $exeSha = $checkDigest.sha
+              $exeCount = $checkDigest.files.Count
+            }
+          }
+        }
+        $winFailed = $false
+        if (-not $stageDir) {
+          if ($OnProgress) { & $OnProgress "Downloading EXE $($chosenWinArt.name) ($repo)..." ($i) ($allRepos.Count) }
+          $tmpDir = Join-Path $CacheDir ("tmpw_" + [Guid]::NewGuid().ToString("N"))
+          $zipPath = Join-Path $tmpDir "win_artifact.zip"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            Invoke-WebRequest -Uri $chosenWinArt.archive_download_url -TimeoutSec 90 -Headers @{
+              "Accept"        = "application/vnd.github+json"
+              "Authorization" = "Bearer $Token"
+              "User-Agent"    = "ArchiveWatcher-Windows/1.2"
+            } -OutFile $zipPath -UseBasicParsing
+            $extractDir = Join-Path $tmpDir "out"
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+            $foundExes = @(Get-ChildItem -Path $extractDir -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue)
+            if ($foundExes.Count -gt 0) {
+              $safeRepo = $repo -replace '[/\\:]', '_'
+              $stageDir = Join-Path $OutDir "win_${safeRepo}_run$($chosenWinRun.run_number)"
+              if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+              New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+              foreach ($ef in $foundExes) {
+                Copy-Item -Path $ef.FullName -Destination (Join-Path $stageDir $ef.Name) -Force
+              }
+              $digest = Get-FolderExeDigest -Folder $stageDir
+              $exeSha = $digest.sha
+              $exeCount = $digest.files.Count
+              $ArtifactCache[$winCacheKey] = @{ stageDir = $stageDir; sha = $exeSha; exeCount = $exeCount }
+              Save-JsonMap $ArtifactCacheFile $ArtifactCache
+            }
+          } catch {
+            $winEntry.status = "FAILED"
+            $winEntry.detail = "EXE download failed"
+            $winFailed = $true
+          } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if (-not $winFailed) {
+          if (-not $stageDir -or $exeCount -eq 0) {
+            if ($winListed) {
+              $winEntry.detail = "No .exe inside artifact"
+              $results.Add($winEntry)
+            }
+          } else {
+            $winEntry.stageDir = $stageDir
+            $winEntry.sha = $exeSha
+            $winEntry.exeCount = $exeCount
+            $wcmp = Compare-WinBuildWithDevice -Repo $repo -ExeSha $exeSha -ExeCount $exeCount -WinSelected $winSelected
+            if ($winEntry.status -ne "BUILDING") {
+              $winEntry.status = $wcmp.status
+            }
+            $winEntry.detail = $wcmp.detail
+            $results.Add($winEntry)
+          }
+        } else {
+          $results.Add($winEntry)
+        }
+      }
     }
-    if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
-    $entry.apkPath = $apkPath
-    $entry.sha = $apkSha
-    $entry.pkg = $pkgName
-
-    $cmp = Compare-BuildWithDevices -Repo $repo -Pkg $pkgName -ApkSha $apkSha -Adb $Adb -TargetDevices $TargetDevices -InstalledDb $InstalledDb
-    if ($entry.status -ne "BUILDING") {
-      $entry.status = $cmp.status
-    }
-    $entry.detail = $cmp.detail
-    $entry.targets = $cmp.targets
-    $results.Add($entry)
   }
   return $results
 }
@@ -728,22 +1072,94 @@ function Install-BuildsToDevices {
   $okCount = 0
   $failCount = 0
   $firstErr = ""
-  $pending = @($BuildItems | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF" -or $_.status -eq "FAILED") -and $_.apkPath -and (Test-Path $_.apkPath) })
-  $totalSteps = $pending.Count * $SelectedDevices.Count
+  $devArr = @($SelectedDevices | Where-Object { $null -ne $_ -and $_ -is [System.Collections.IDictionary] })
+  $adbTargets = @($devArr | Where-Object { -not $_.isWindows })
+  $winSelected = @($devArr | Where-Object { $_.isWindows }).Count -gt 0
+
+  $pendingApk = @($BuildItems | Where-Object { ($_.kind -ne "exe") -and ($_.status -eq "NEW" -or $_.status -eq "DIFF" -or $_.status -eq "FAILED") -and $_.apkPath -and (Test-Path $_.apkPath) })
+  $pendingExe = @()
+  if ($winSelected) {
+    $pendingExe = @($BuildItems | Where-Object { ($_.kind -eq "exe") -and ($_.status -eq "NEW" -or $_.status -eq "DIFF" -or $_.status -eq "FAILED") -and $_.stageDir -and (Test-Path $_.stageDir) })
+  }
+
+  $totalSteps = ($pendingApk.Count * $adbTargets.Count) + $pendingExe.Count
+  if ($totalSteps -le 0) { return @{ ok = 0; failed = 0; firstError = "" } }
   $step = 0
-  foreach ($item in $pending) {
+
+  foreach ($item in $pendingExe) {
+    $step++
+    if ($OnProgress) { & $OnProgress "Updating EXE $($item.repo) ($($item.run)) -> This PC ($step/$totalSteps)..." $step $totalSteps }
+    $installDir = if ($item.installDir) { $item.installDir } else { Get-WinRepoInstallDir $item.repo }
+    New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+    $srcExes = @(Get-ChildItem -Path $item.stageDir -File -Filter "*.exe" -ErrorAction SilentlyContinue)
     $itemErr = ""
-    foreach ($dev in $SelectedDevices) {
+    $deferred = @()
+    foreach ($ef in $srcExes) {
+      $dest = Join-Path $installDir $ef.Name
+      try {
+        Copy-Item -Path $ef.FullName -Destination $dest -Force -ErrorAction Stop
+      } catch {
+        try {
+          Copy-Item -Path $ef.FullName -Destination "${dest}.new" -Force -ErrorAction Stop
+          $deferred += "$($ef.Name).new"
+        } catch {
+          $itemErr = "Could not copy $($ef.Name): $($_.Exception.Message)"
+        }
+      }
+    }
+    if ($itemErr) {
+      $failCount++
+      $item.status = "FAILED"
+      $item.detail = $itemErr
+      if (-not $firstErr) { $firstErr = "$($item.repo) [EXE]: $itemErr" }
+    } elseif ($deferred.Count -gt 0) {
+      $okCount++
+      $item.status = "DIFF"
+      $item.detail = "Saved $($deferred -join ', ') (close running app to finish)"
+    } else {
+      $okCount++
+      $rec = @{
+        kind       = "exe"
+        run        = $item.run
+        artId      = $item.artId
+        sha        = $item.sha
+        installDir = $installDir
+        exeCount   = $srcExes.Count
+      }
+      $InstalledDb["${WinDeviceSerial}|$($item.repo)"] = $rec
+      Save-JsonMap $InstalledDbFile $InstalledDb
+      $wcmp = Compare-WinBuildWithDevice -Repo $item.repo -ExeSha $item.sha -ExeCount $srcExes.Count -WinSelected $true
+      $item.status = $wcmp.status
+      $item.detail = $wcmp.detail
+    }
+  }
+
+  foreach ($item in $pendingApk) {
+    if ($adbTargets.Count -eq 0) { continue }
+    $itemErr = ""
+    foreach ($dev in $adbTargets) {
       $step++
       $serial = $dev.serial
       if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
       $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
       $out = ($ir.text | Out-String).Trim()
       $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
+      $overwrote = $false
+      if (-not $succeeded -and $out -match 'INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|SHARED_USER_INCOMPATIBLE|CONFLICTING_PROVIDER|ALREADY_EXISTS|DUPLICATE_PERMISSION|TEST_ONLY)') {
+        $pkgToReplace = if ($item.pkg) { $item.pkg } else { Read-ApkPackageName $item.apkPath }
+        if ($pkgToReplace) {
+          if ($OnProgress) { & $OnProgress "Overwriting existing $($pkgToReplace) on $($dev.model)..." $step $totalSteps }
+          [void](Invoke-Native $Adb @("-s", $serial, "uninstall", $pkgToReplace))
+          $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+          $out = ($ir.text | Out-String).Trim()
+          $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
+          if ($succeeded) { $overwrote = $true }
+        }
+      }
       if ($succeeded) {
         $okCount++
         $rec = @{
-          pkg     = $item.pkg
+          pkg     = if ($item.pkg) { $item.pkg } else { Read-ApkPackageName $item.apkPath }
           run     = $item.run
           artId   = $item.artId
           sha     = $item.sha
@@ -752,10 +1168,12 @@ function Install-BuildsToDevices {
         $InstalledDb["${serial}|$($item.repo)"] = $rec
         $InstalledDb[$item.repo] = $rec
         Save-JsonMap $InstalledDbFile $InstalledDb
+        if ($overwrote -and $OnProgress) {
+          & $OnProgress "Overwrote $($item.repo) on $($dev.model)" $step $totalSteps
+        }
       } else {
         $failCount++
         $reason = if ($out -match 'Failure\s*\[([^\]]+)\]') { $matches[1] } elseif ($out) { ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim() } else { "exit $($ir.exitCode)" }
-        if ($reason -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') { $reason = "$reason (signature mismatch - uninstall existing app first)" }
         $itemErr = "Install failed on $($dev.model): $reason"
         if (-not $firstErr) { $firstErr = "$($item.repo): $itemErr" }
         if ($OnProgress) { & $OnProgress $itemErr $step $totalSteps }
@@ -780,22 +1198,25 @@ if ($Headless -or $AutoInstall) {
     exit 1
   }
   $adbExe = Find-Adb
-  $devs = Get-ConnectedAdbDevices -Adb $adbExe
+  $script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
+  $devs = @(Get-AllTargetDevices -Adb $adbExe)
   if ($Device) {
     $devs = @($devs | Where-Object { $_.serial -eq $Device })
   }
   $loaded = Load-RepoList -Token $tok
+  $winCfg = Load-WinReposConfig
   $instDb = Load-JsonMap $InstalledDbFile
   $artCache = Load-JsonMap $ArtifactCacheFile
-  $builds = Sync-BuildsData -Token $tok -Repos $loaded.repos -Adb $adbExe -TargetDevices $devs -InstalledDb $instDb -ArtifactCache $artCache -OnProgress {
+  $builds = @(Sync-BuildsData -Token $tok -Repos $loaded.repos -Adb $adbExe -TargetDevices $devs -InstalledDb $instDb -ArtifactCache $artCache -WinConfig $winCfg -OnProgress {
     param($msg, $cur, $tot)
     Write-Host $msg -ForegroundColor DarkGray
-  }
+  })
   Save-BuildsState $builds
   foreach ($b in $builds) {
-    Write-Host ("[{0,-8}] {1} {2} - {3}" -f $b.status, $b.repo, $b.run, $b.detail)
+    $tag = if ($b.kind -eq "exe") { " [EXE]" } else { "" }
+    Write-Host ("[{0,-8}] {1}{2} {3} - {4}" -f $b.status, $b.repo, $tag, $b.run, $b.detail)
   }
-  if ($AutoInstall -and $adbExe -and $devs.Count -gt 0) {
+  if ($AutoInstall -and $devs.Count -gt 0) {
     $res = Install-BuildsToDevices -Adb $adbExe -BuildItems $builds -SelectedDevices $devs -InstalledDb $instDb -OnProgress {
       param($msg, $cur, $tot)
       Write-Host $msg -ForegroundColor Cyan
@@ -817,6 +1238,7 @@ $script:Devices = New-Object System.Collections.Generic.List[hashtable]
 $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
 $script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
+$script:WinConfig = Load-WinReposConfig
 $savedBuildsData = Load-BuildsState
 $script:Builds = $savedBuildsData.builds
 $script:SavedBuildsAt = $savedBuildsData.savedAt
@@ -891,7 +1313,7 @@ $HeaderPanel.Controls.Add($HeaderButtons)
 # Target Devices Checklist + Pairing Panel
 $DevGroup = New-Object System.Windows.Forms.Panel
 $DevGroup.Dock = "Top"
-$DevGroup.Height = 186
+$DevGroup.Height = 194
 $DevGroup.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 6)
 $DevGroup.BackColor = $BgDark
 
@@ -904,7 +1326,7 @@ $DevTitle.Location = New-Object System.Drawing.Point(16, 8)
 
 $DevList = New-Object System.Windows.Forms.CheckedListBox
 $DevList.Location = New-Object System.Drawing.Point(16, 28)
-$DevList.Size = New-Object System.Drawing.Size(700, 146)
+$DevList.Size = New-Object System.Drawing.Size(700, 152)
 $DevList.Anchor = "Top,Left,Right"
 $DevList.CheckOnClick = $true
 $DevList.BackColor = $CardDark
@@ -912,7 +1334,7 @@ $DevList.ForeColor = $TextMain
 $DevList.BorderStyle = "FixedSingle"
 
 $DevEmptyLabel = New-Object System.Windows.Forms.Label
-$DevEmptyLabel.Text = "No ADB devices connected - plug in USB or click Pair Device."
+$DevEmptyLabel.Text = "No devices available."
 $DevEmptyLabel.ForeColor = $TextSub
 $DevEmptyLabel.AutoSize = $true
 $DevEmptyLabel.Location = New-Object System.Drawing.Point(26, 68)
@@ -920,24 +1342,30 @@ $DevEmptyLabel.BackColor = $CardDark
 
 $BtnPairDevice = New-DarkButton "Pair Device..." 148 ([System.Drawing.Color]::FromArgb(36, 98, 178))
 $BtnPairDevice.Location = New-Object System.Drawing.Point(736, 28)
+$BtnPairDevice.Height = 28
 $BtnPairDevice.Anchor = "Top,Right"
 
+$BtnWinRepos = New-DarkButton "EXE Repos..." 148 ([System.Drawing.Color]::FromArgb(62, 76, 118))
+$BtnWinRepos.Location = New-Object System.Drawing.Point(736, 59)
+$BtnWinRepos.Height = 28
+$BtnWinRepos.Anchor = "Top,Right"
+
 $BtnRefreshDevs = New-DarkButton "Refresh Devices" 148
-$BtnRefreshDevs.Location = New-Object System.Drawing.Point(736, 66)
-$BtnRefreshDevs.Height = 32
+$BtnRefreshDevs.Location = New-Object System.Drawing.Point(736, 90)
+$BtnRefreshDevs.Height = 28
 $BtnRefreshDevs.Anchor = "Top,Right"
 
 $BtnCheckAllDevs = New-DarkButton "Select All / None" 148
-$BtnCheckAllDevs.Location = New-Object System.Drawing.Point(736, 102)
-$BtnCheckAllDevs.Height = 32
+$BtnCheckAllDevs.Location = New-Object System.Drawing.Point(736, 121)
+$BtnCheckAllDevs.Height = 28
 $BtnCheckAllDevs.Anchor = "Top,Right"
 
 $BtnRemoveDev = New-DarkButton "Delete Device" 148 ([System.Drawing.Color]::FromArgb(132, 46, 52))
-$BtnRemoveDev.Location = New-Object System.Drawing.Point(736, 138)
-$BtnRemoveDev.Height = 32
+$BtnRemoveDev.Location = New-Object System.Drawing.Point(736, 152)
+$BtnRemoveDev.Height = 28
 $BtnRemoveDev.Anchor = "Top,Right"
 
-$DevGroup.Controls.AddRange(@($DevTitle, $DevList, $DevEmptyLabel, $BtnPairDevice, $BtnRefreshDevs, $BtnCheckAllDevs, $BtnRemoveDev))
+$DevGroup.Controls.AddRange(@($DevTitle, $DevList, $DevEmptyLabel, $BtnPairDevice, $BtnWinRepos, $BtnRefreshDevs, $BtnCheckAllDevs, $BtnRemoveDev))
 
 # Bottom Install All Bar (replaces the old list of artifacts at the bottom)
 $BottomBar = New-Object System.Windows.Forms.Panel
@@ -1024,14 +1452,22 @@ function Get-CheckedDevices {
 }
 
 function Update-InstallAllButton {
-  $outdatedCount = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
-  $checkedCount = (Get-CheckedDevices).Count
-  if ($outdatedCount -gt 0 -and $checkedCount -gt 0) {
+  $checked = @(Get-CheckedDevices)
+  $checkedCount = $checked.Count
+  $hasWin = @($checked | Where-Object { $_.isWindows }).Count -gt 0
+  $hasAdb = @($checked | Where-Object { -not $_.isWindows }).Count -gt 0
+  $outdatedApk = @($script:Builds | Where-Object { $_.kind -ne "exe" -and ($_.status -eq "NEW" -or $_.status -eq "DIFF") }).Count
+  $outdatedExe = @($script:Builds | Where-Object { $_.kind -eq "exe" -and ($_.status -eq "NEW" -or $_.status -eq "DIFF") }).Count
+  $apkAct = if ($hasAdb) { $outdatedApk } else { 0 }
+  $exeAct = if ($hasWin) { $outdatedExe } else { 0 }
+  $actionable = $apkAct + $exeAct
+  $totalOutdated = $outdatedApk + $outdatedExe
+  if ($actionable -gt 0 -and $checkedCount -gt 0) {
     $BtnInstallAll.Enabled = $true
-    $BtnInstallAll.Text = "Install All ($outdatedCount) -> $checkedCount device(s)"
-  } elseif ($outdatedCount -gt 0) {
+    $BtnInstallAll.Text = "Install All ($actionable) -> $checkedCount device(s)"
+  } elseif ($totalOutdated -gt 0) {
     $BtnInstallAll.Enabled = $false
-    $BtnInstallAll.Text = "Select device(s) to install ($outdatedCount)"
+    $BtnInstallAll.Text = "Select matching device ($totalOutdated)"
   } else {
     $BtnInstallAll.Enabled = $false
     $BtnInstallAll.Text = "Install All (0)"
@@ -1042,10 +1478,12 @@ function Render-Builds {
   $BuildView.BeginUpdate()
   $BuildView.Items.Clear()
   foreach ($b in $script:Builds) {
-    $lvi = New-Object System.Windows.Forms.ListViewItem($b.repo)
+    $displayRepo = if ($b.kind -eq "exe") { "$($b.repo) [EXE]" } else { $b.repo }
+    $lvi = New-Object System.Windows.Forms.ListViewItem($displayRepo)
     [void]$lvi.SubItems.Add($b.run)
     [void]$lvi.SubItems.Add($b.status)
     [void]$lvi.SubItems.Add($b.detail)
+    $lvi.Tag = $b
     switch ($b.status) {
       "SAME"     { $lvi.ForeColor = $SuccessCol }
       "NEW"      { $lvi.ForeColor = $WarnCol }
@@ -1062,17 +1500,16 @@ function Render-Builds {
 
 function Refresh-DeviceList {
   $prevChecked = @{}
-  foreach ($d in (Get-CheckedDevices)) { $prevChecked[$d.serial] = $true }
+  foreach ($d in @(Get-CheckedDevices)) {
+    if ($null -ne $d -and $d.serial) { $prevChecked[$d.serial] = $true }
+  }
   $firstLoad = ($DevList.Items.Count -eq 0)
 
   $script:AdbPath = Find-Adb
-  $script:Devices = Get-ConnectedAdbDevices -Adb $script:AdbPath
+  $script:Devices = @(Get-AllTargetDevices -Adb $script:AdbPath)
   $DevList.Items.Clear()
-  if (-not $script:AdbPath) {
-    $DevEmptyLabel.Text = "adb.exe not found - install Android SDK Platform Tools."
-    $DevEmptyLabel.Visible = $true
-  } elseif ($script:Devices.Count -eq 0) {
-    $DevEmptyLabel.Text = "No ADB devices connected - plug in USB or click Pair Device."
+  if ($script:Devices.Count -eq 0) {
+    $DevEmptyLabel.Text = "No devices available - click Delete Device with none selected to restore hidden devices."
     $DevEmptyLabel.Visible = $true
   } else {
     $DevEmptyLabel.Visible = $false
@@ -1080,10 +1517,135 @@ function Refresh-DeviceList {
       $d = $script:Devices[$i]
       $isChecked = if ($firstLoad) { $true } else { $prevChecked.ContainsKey($d.serial) }
       if ($Device -and $d.serial -eq $Device) { $isChecked = $true }
-      [void]$DevList.Items.Add($d.label, $isChecked)
+      $itemLabel = if (-not [string]::IsNullOrWhiteSpace([string]$d.label)) { [string]$d.label } else { [string]$d.serial }
+      [void]$DevList.Items.Add($itemLabel, $isChecked)
     }
   }
   Update-InstallAllButton
+}
+
+function Show-WinReposDialog {
+  $script:WinConfig = Load-WinReposConfig
+  $loadedRepos = @()
+  try {
+    if ($script:Token) { $loadedRepos = @((Load-RepoList -Token $script:Token).repos) }
+  } catch {}
+  $merged = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  foreach ($r in @(@($script:WinConfig.repos) + @($loadedRepos) + @($script:Repos))) {
+    $slug = Extract-RepoSlug ([string]$r)
+    if ($slug -and -not $seen.ContainsKey($slug.ToLowerInvariant())) {
+      $seen[$slug.ToLowerInvariant()] = $true
+      $merged.Add($slug)
+    }
+  }
+  $selectedSet = @{}
+  foreach ($r in @($script:WinConfig.repos)) {
+    if ($r) { $selectedSet[$r.ToLowerInvariant()] = $true }
+  }
+
+  $dlg = New-Object System.Windows.Forms.Form
+  $dlg.Text = "Windows EXE Target Repos"
+  $dlg.Size = New-Object System.Drawing.Size(480, 440)
+  $dlg.StartPosition = "CenterParent"
+  $dlg.FormBorderStyle = "FixedDialog"
+  $dlg.MaximizeBox = $false
+  $dlg.MinimizeBox = $false
+  $dlg.BackColor = $BgDark
+  $dlg.ForeColor = $TextMain
+
+  $lblInfo = New-Object System.Windows.Forms.Label
+  $lblInfo.Text = "Select specific repos whose .exe GitHub Actions artifacts should be delivered to This PC:"
+  $lblInfo.ForeColor = $TextSub
+  $lblInfo.Location = New-Object System.Drawing.Point(16, 12)
+  $lblInfo.Size = New-Object System.Drawing.Size(432, 34)
+
+  $chkAuto = New-Object System.Windows.Forms.CheckBox
+  $chkAuto.Text = "Also auto-detect .exe artifacts in any tracked repo"
+  $chkAuto.Checked = [bool]$script:WinConfig.autoDetect
+  $chkAuto.Location = New-Object System.Drawing.Point(16, 48)
+  $chkAuto.Size = New-Object System.Drawing.Size(432, 24)
+  $chkAuto.ForeColor = $TextMain
+
+  $repoChecks = New-Object System.Windows.Forms.CheckedListBox
+  $repoChecks.Location = New-Object System.Drawing.Point(16, 78)
+  $repoChecks.Size = New-Object System.Drawing.Size(432, 196)
+  $repoChecks.CheckOnClick = $true
+  $repoChecks.BackColor = $CardDark
+  $repoChecks.ForeColor = $TextMain
+  $repoChecks.BorderStyle = "FixedSingle"
+  foreach ($r in $merged) {
+    [void]$repoChecks.Items.Add($r, $selectedSet.ContainsKey($r.ToLowerInvariant()))
+  }
+
+  $txtAdd = New-Object System.Windows.Forms.TextBox
+  $txtAdd.Location = New-Object System.Drawing.Point(16, 286)
+  $txtAdd.Size = New-Object System.Drawing.Size(336, 24)
+  $txtAdd.BackColor = $CardDark
+  $txtAdd.ForeColor = $TextMain
+
+  $btnAdd = New-DarkButton "Add Repo" 88
+  $btnAdd.Location = New-Object System.Drawing.Point(360, 284)
+  $btnAdd.Height = 28
+
+  $lblDir = New-Object System.Windows.Forms.Label
+  $lblDir.Text = "Install folder: $WinAppsDir"
+  $lblDir.ForeColor = $TextSub
+  $lblDir.Location = New-Object System.Drawing.Point(16, 322)
+  $lblDir.Size = New-Object System.Drawing.Size(432, 20)
+
+  $btnOpenDir = New-DarkButton "Open Apps Folder" 142
+  $btnOpenDir.Location = New-Object System.Drawing.Point(16, 352)
+  $btnOpenDir.Height = 32
+
+  $btnSave = New-DarkButton "Save" 90 ([System.Drawing.Color]::FromArgb(38, 138, 86))
+  $btnSave.Location = New-Object System.Drawing.Point(262, 352)
+  $btnSave.Height = 32
+
+  $btnCancel = New-DarkButton "Cancel" 90
+  $btnCancel.Location = New-Object System.Drawing.Point(358, 352)
+  $btnCancel.Height = 32
+
+  $btnAdd.Add_Click({
+    $slug = Extract-RepoSlug $txtAdd.Text
+    if (-not $slug) { return }
+    $existsIdx = -1
+    for ($i = 0; $i -lt $repoChecks.Items.Count; $i++) {
+      if (([string]$repoChecks.Items[$i]).Equals($slug, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $existsIdx = $i
+        break
+      }
+    }
+    if ($existsIdx -ge 0) {
+      $repoChecks.SetItemChecked($existsIdx, $true)
+    } else {
+      [void]$repoChecks.Items.Add($slug, $true)
+    }
+    $txtAdd.Text = ""
+  })
+
+  $btnOpenDir.Add_Click({
+    New-Item -ItemType Directory -Force -Path $WinAppsDir | Out-Null
+    Start-Process "explorer.exe" $WinAppsDir
+  })
+
+  $btnSave.Add_Click({
+    $picked = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $repoChecks.Items.Count; $i++) {
+      if ($repoChecks.GetItemChecked($i)) {
+        $picked.Add([string]$repoChecks.Items[$i])
+      }
+    }
+    Save-WinReposConfig -AutoDetect $chkAuto.Checked -Repos $picked.ToArray()
+    $script:WinConfig = Load-WinReposConfig
+    Set-Status "Saved Windows EXE settings ($($script:WinConfig.repos.Count) pinned repo(s), auto-detect: $($script:WinConfig.autoDetect))."
+    $dlg.Close()
+  })
+
+  $btnCancel.Add_Click({ $dlg.Close() })
+
+  $dlg.Controls.AddRange(@($lblInfo, $chkAuto, $repoChecks, $txtAdd, $btnAdd, $lblDir, $btnOpenDir, $btnSave, $btnCancel))
+  [void]$dlg.ShowDialog($Form)
 }
 
 function Show-PairDeviceDialog {
@@ -1285,19 +1847,20 @@ function Run-Sync {
   $BtnInstallAll.Enabled = $false
   try {
     Refresh-DeviceList
-    $checked = Get-CheckedDevices
+    $checked = @(Get-CheckedDevices)
     $loaded = Load-RepoList -Token $script:Token
+    $script:WinConfig = Load-WinReposConfig
     $script:Repos = $loaded.repos
     Set-Status "Loaded $($script:Repos.Count) repos from $($loaded.source)..." 0 1
-    $script:Builds = Sync-BuildsData -Token $script:Token -Repos $script:Repos -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb -ArtifactCache $script:ArtifactCache -OnProgress {
+    $script:Builds = @(Sync-BuildsData -Token $script:Token -Repos $script:Repos -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb -ArtifactCache $script:ArtifactCache -WinConfig $script:WinConfig -OnProgress {
       param($msg, $cur, $tot)
       Set-Status $msg $cur ([Math]::Max($tot, 1))
-    }
+    })
     Save-BuildsState $script:Builds
     Render-Builds
     $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
     $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
-    Set-Status "Synced $($script:Repos.Count) repos | $sameN up to date | $outN ready to install" $Progress.Maximum $Progress.Maximum
+    Set-Status "Synced $($script:Builds.Count) build item(s) | $sameN up to date | $outN ready to install" $Progress.Maximum $Progress.Maximum
   } finally {
     $BtnSync.Enabled = $true
     Update-InstallAllButton
@@ -1310,10 +1873,23 @@ $DevList.Add_ItemCheck({
   }) | Out-Null
 })
 
+$BuildView.Add_DoubleClick({
+  if ($BuildView.SelectedItems.Count -eq 0) { return }
+  $item = $BuildView.SelectedItems[0].Tag
+  if ($null -ne $item -and $item.kind -eq "exe") {
+    $dir = if ($item.installDir) { $item.installDir } else { Get-WinRepoInstallDir $item.repo }
+    if (-not (Test-Path $dir)) { $dir = $WinAppsDir }
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Start-Process "explorer.exe" $dir
+  }
+})
+
 $BtnRefreshDevs.Add_Click({
   Refresh-DeviceList
-  Set-Status "Found $($script:Devices.Count) connected ADB device(s)."
+  Set-Status "Found $($script:Devices.Count) target device(s)."
 })
+
+$BtnWinRepos.Add_Click({ Show-WinReposDialog })
 
 $BtnCheckAllDevs.Add_Click({
   if ($DevList.Items.Count -eq 0) { return }
@@ -1339,14 +1915,14 @@ $BtnRemoveDev.Add_Click({
       $script:HiddenDevices = @{}
       Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
       Refresh-DeviceList
-      Set-Status "Restored hidden devices. Found $($script:Devices.Count) connected ADB device(s)."
+      Set-Status "Restored hidden devices. Found $($script:Devices.Count) target device(s)."
     } else {
       Set-Status "Select or check a device to delete/hide."
     }
     return
   }
   foreach ($d in $targets) {
-    if ($script:AdbPath -and ($d.serial -match ':\d+$' -or $d.serial -match '_adb-tls-connect\._tcp')) {
+    if (-not $d.isWindows -and $script:AdbPath -and ($d.serial -match ':\d+$' -or $d.serial -match '_adb-tls-connect\._tcp')) {
       [void](Invoke-Native $script:AdbPath @("disconnect", $d.serial))
     }
     $script:HiddenDevices[$d.serial] = $true
@@ -1361,9 +1937,15 @@ $BtnSettings.Add_Click({ Show-SettingsDialog })
 $BtnSync.Add_Click({ Run-Sync })
 
 $BtnInstallAll.Add_Click({
-  $checked = Get-CheckedDevices
-  if (-not $script:AdbPath -or $checked.Count -eq 0) {
-    Set-Status "Connect and check at least one ADB device first."
+  $checked = @(Get-CheckedDevices)
+  if ($checked.Count -eq 0) {
+    Set-Status "Check at least one target device first."
+    return
+  }
+  $adbChecked = @($checked | Where-Object { -not $_.isWindows })
+  $winChecked = @($checked | Where-Object { $_.isWindows }).Count -gt 0
+  if ($adbChecked.Count -gt 0 -and -not $script:AdbPath -and -not $winChecked) {
+    Set-Status "adb.exe not found - install Android SDK Platform Tools or check This PC for .exe updates."
     return
   }
   $BtnInstallAll.Enabled = $false
@@ -1374,8 +1956,8 @@ $BtnInstallAll.Add_Click({
       Set-Status $msg $cur ([Math]::Max($tot, 1))
     }
     foreach ($b in $script:Builds) {
-      if ($b.status -ne "FAILED" -and ($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
-        $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb
+      if ($b.kind -ne "exe" -and $adbChecked.Count -gt 0 -and $b.status -ne "FAILED" -and ($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
+        $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -Adb $script:AdbPath -TargetDevices $adbChecked -InstalledDb $script:InstalledDb
         $b.status = $cmp.status
         $b.detail = $cmp.detail
       }
