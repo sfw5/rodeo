@@ -46,6 +46,21 @@ New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-N
 
 #region Shared helpers (GitHub, repos.conf, APK, ADB)
 
+function Invoke-Native([string]$Exe, [string[]]$CmdArgs) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $raw = @(& $Exe @CmdArgs 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+    return @{ lines = $raw; text = ($raw -join "`n"); exitCode = $code }
+  } catch {
+    return @{ lines = @("$($_.Exception.Message)"); text = "$($_.Exception.Message)"; exitCode = 1 }
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
 function Load-JsonMap([string]$Path) {
   $map = @{}
   if (Test-Path $Path) {
@@ -89,7 +104,7 @@ function Read-SavedToken {
   if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
     try {
-      $ghTok = Normalize-Token ((& gh auth token 2>$null) -join "")
+      $r = Invoke-Native "gh" @("auth", "token"); $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
       if (-not [string]::IsNullOrWhiteSpace($ghTok)) { return $ghTok }
     } catch {}
   }
@@ -215,16 +230,16 @@ function Find-Adb {
 function Get-ConnectedAdbDevices([string]$Adb) {
   $list = New-Object System.Collections.Generic.List[hashtable]
   if (-not $Adb) { return $list }
-  $lines = @(& $Adb devices -l 2>$null | Select-Object -Skip 1)
+  $lines = (Invoke-Native $Adb @("devices", "-l")).lines
   foreach ($l in $lines) {
     if ($l -match '^(\S+)\s+device\b(.*)$') {
       $serial = $matches[1]
       $meta = $matches[2]
       $model = ""
       if ($meta -match 'model:(\S+)') { $model = ($matches[1] -replace '_', ' ') }
-      $abi = ((& $Adb -s $serial shell getprop ro.product.cpu.abi 2>$null) -join "").Trim()
+      $abi = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.cpu.abi")).lines -join "").Trim()
       if (-not $model) {
-        $model = ((& $Adb -s $serial shell getprop ro.product.model 2>$null) -join "").Trim()
+        $model = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.model")).lines -join "").Trim()
       }
       if (-not $model) { $model = "Android Device" }
       $connType = if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$' -or $serial -match '_adb-tls-connect\._tcp') { "Wi-Fi" } else { "USB" }
@@ -285,15 +300,15 @@ function Pick-BestApk([string]$Folder, [string]$Abi) {
 
 function Read-ApkPackageName([string]$ApkPath) {
   if (Get-Command aapt2 -ErrorAction SilentlyContinue) {
-    $out = (& aapt2 dump badging $ApkPath 2>$null | Select-Object -First 5) -join "`n"
+    $out = ((Invoke-Native "aapt2" @("dump", "badging", $ApkPath)).lines | Select-Object -First 5) -join "`n"
     if ($out -match "package: name='([^']+)'") { return $matches[1] }
   }
   if (Get-Command aapt -ErrorAction SilentlyContinue) {
-    $out = (& aapt dump badging $ApkPath 2>$null | Select-Object -First 5) -join "`n"
+    $out = ((Invoke-Native "aapt" @("dump", "badging", $ApkPath)).lines | Select-Object -First 5) -join "`n"
     if ($out -match "package: name='([^']+)'") { return $matches[1] }
   }
   if (Get-Command apkanalyzer -ErrorAction SilentlyContinue) {
-    $pkg = (& apkanalyzer manifest application-id $ApkPath 2>$null) -join ""
+    $pkg = (Invoke-Native "apkanalyzer" @("manifest", "application-id", $ApkPath)).text
     if ($pkg.Trim()) { return $pkg.Trim() }
   }
   try {
@@ -345,13 +360,13 @@ function Read-ApkPackageName([string]$ApkPath) {
 
 function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  $paths = @((& $Adb -s $Serial shell pm path $Pkg 2>$null) -split "`r?`n" | Where-Object { $_ -like "package:*" })
+  $paths = @((Invoke-Native $Adb @("-s", $Serial, "shell", "pm", "path", $Pkg)).lines | Where-Object { $_ -like "package:*" })
   $basePath = ($paths | Where-Object { $_ -match '/base\.apk$' } | Select-Object -First 1)
   if (-not $basePath) { $basePath = ($paths | Select-Object -First 1) }
   if (-not $basePath) { return "" }
   $remoteApk = $basePath.Substring(8).Trim()
   if (-not $remoteApk) { return "" }
-  $out = (& $Adb -s $Serial shell sha256sum "$remoteApk" 2>$null) -join ""
+  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", "sha256sum", $remoteApk)).text
   if ($out -match '^([0-9a-fA-F]{64})\b') {
     return $matches[1].ToLowerInvariant()
   }
@@ -604,8 +619,9 @@ function Install-BuildsToDevices {
       $step++
       $serial = $dev.serial
       if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
-      $out = (& $Adb -s $serial install -r -d $item.apkPath 2>&1) -join " "
-      if ($LASTEXITCODE -eq 0) {
+      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", $item.apkPath)
+      $out = $ir.text
+      if ($ir.exitCode -eq 0) {
         $okCount++
         $rec = @{
           pkg     = $item.pkg
@@ -1034,10 +1050,10 @@ function Show-PairDeviceDialog {
     }
     $txtOut.Text = "Pairing with ${h}:${pp}..."
     [System.Windows.Forms.Application]::DoEvents()
-    $pairRes = (& $script:AdbPath pair "${h}:${pp}" $cd 2>&1) -join "`r`n"
+    $pairRes = ((Invoke-Native $script:AdbPath @("pair", "${h}:${pp}", $cd)).lines -join "`r`n")
     $txtOut.Text = $pairRes
     if ($cp) {
-      $connRes = (& $script:AdbPath connect "${h}:${cp}" 2>&1) -join "`r`n"
+      $connRes = ((Invoke-Native $script:AdbPath @("connect", "${h}:${cp}")).lines -join "`r`n")
       $txtOut.Text = "$pairRes`r`n$connRes"
     }
     Refresh-DeviceList
@@ -1052,7 +1068,7 @@ function Show-PairDeviceDialog {
     }
     $txtOut.Text = "Connecting to ${h}:${cp}..."
     [System.Windows.Forms.Application]::DoEvents()
-    $connRes = (& $script:AdbPath connect "${h}:${cp}" 2>&1) -join "`r`n"
+    $connRes = ((Invoke-Native $script:AdbPath @("connect", "${h}:${cp}")).lines -join "`r`n")
     $txtOut.Text = $connRes
     Refresh-DeviceList
   })

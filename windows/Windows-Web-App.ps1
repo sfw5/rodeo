@@ -39,6 +39,21 @@ $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
 New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
 
+function Invoke-Native([string]$Exe, [string[]]$CmdArgs) {
+  $prev = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    $raw = @(& $Exe @CmdArgs 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+    return @{ lines = $raw; text = ($raw -join "`n"); exitCode = $code }
+  } catch {
+    return @{ lines = @("$($_.Exception.Message)"); text = "$($_.Exception.Message)"; exitCode = 1 }
+  } finally {
+    $ErrorActionPreference = $prev
+  }
+}
+
 function Load-JsonMap([string]$Path) {
   $map = @{}
   if (Test-Path $Path) {
@@ -74,7 +89,7 @@ function Read-SavedToken {
   if ($t) { return $t }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
     try {
-      $ghTok = Normalize-Token ((& gh auth token 2>$null) -join "")
+      $r = Invoke-Native "gh" @("auth", "token"); $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
       if ($ghTok) { return $ghTok }
     } catch {}
   }
@@ -153,12 +168,12 @@ function Find-Adb {
 function Get-ConnectedAdbDevices([string]$Adb) {
   $list = New-Object System.Collections.Generic.List[hashtable]
   if (-not $Adb) { return $list }
-  foreach ($l in @(& $Adb devices -l 2>$null | Select-Object -Skip 1)) {
+  foreach ($l in (Invoke-Native $Adb @("devices", "-l")).lines) {
     if ($l -match '^(\S+)\s+device\b(.*)$') {
       $serial = $matches[1]; $meta = $matches[2]
       $model = if ($meta -match 'model:(\S+)') { ($matches[1] -replace '_', ' ') } else { "" }
-      $abi = ((& $Adb -s $serial shell getprop ro.product.cpu.abi 2>$null) -join "").Trim()
-      if (-not $model) { $model = ((& $Adb -s $serial shell getprop ro.product.model 2>$null) -join "").Trim() }
+      $abi = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.cpu.abi")).lines -join "").Trim()
+      if (-not $model) { $model = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.model")).lines -join "").Trim() }
       if (-not $model) { $model = "Android Device" }
       $connType = if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$' -or $serial -match '_adb-tls-connect\._tcp') { "Wi-Fi" } else { "USB" }
       $list.Add(@{ serial = $serial; model = $model; abi = $abi; type = $connType })
@@ -195,11 +210,11 @@ function Pick-BestApk([string]$Folder, [string]$Abi) {
 
 function Read-ApkPackageName([string]$ApkPath) {
   if (Get-Command aapt2 -ErrorAction SilentlyContinue) {
-    $out = (& aapt2 dump badging $ApkPath 2>$null | Select-Object -First 5) -join "`n"
+    $out = ((Invoke-Native "aapt2" @("dump", "badging", $ApkPath)).lines | Select-Object -First 5) -join "`n"
     if ($out -match "package: name='([^']+)'") { return $matches[1] }
   }
   if (Get-Command apkanalyzer -ErrorAction SilentlyContinue) {
-    $pkg = (& apkanalyzer manifest application-id $ApkPath 2>$null) -join ""
+    $pkg = (Invoke-Native "apkanalyzer" @("manifest", "application-id", $ApkPath)).text
     if ($pkg.Trim()) { return $pkg.Trim() }
   }
   try {
@@ -240,11 +255,11 @@ function Read-ApkPackageName([string]$ApkPath) {
 
 function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  $paths = @((& $Adb -s $Serial shell pm path $Pkg 2>$null) -split "`r?`n" | Where-Object { $_ -like "package:*" })
+  $paths = @((Invoke-Native $Adb @("-s", $Serial, "shell", "pm", "path", $Pkg)).lines | Where-Object { $_ -like "package:*" })
   $basePath = ($paths | Where-Object { $_ -match '/base\.apk$' } | Select-Object -First 1)
   if (-not $basePath) { $basePath = ($paths | Select-Object -First 1) }
   if (-not $basePath) { return "" }
-  $out = (& $Adb -s $Serial shell sha256sum "$($basePath.Substring(8).Trim())" 2>$null) -join ""
+  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", "sha256sum", $basePath.Substring(8).Trim())).text
   if ($out -match '^([0-9a-fA-F]{64})\b') { return $matches[1].ToLowerInvariant() }
   return ""
 }
@@ -462,9 +477,9 @@ try {
         if ($ip -notmatch '^[A-Za-z0-9._:-]+$' -or $pp -notmatch '^\d{1,5}$' -or $cd -notmatch '^\d{4,10}$') {
           throw "Enter a valid IP address, pairing port, and pairing code."
         }
-        $out = (& $script:State.adbPath pair "${ip}:${pp}" $cd 2>&1) -join "`n"
+        $out = (Invoke-Native $script:State.adbPath @("pair", "${ip}:${pp}", $cd)).text
         if ($cp -match '^\d{1,5}$') {
-          $cout = (& $script:State.adbPath connect "${ip}:${cp}" 2>&1) -join "`n"
+          $cout = (Invoke-Native $script:State.adbPath @("connect", "${ip}:${cp}")).text
           $out = "$out`n$cout"
         }
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
@@ -479,7 +494,7 @@ try {
         if ($ip -notmatch '^[A-Za-z0-9._:-]+$' -or $cp -notmatch '^\d{1,5}$') {
           throw "Enter a valid IP address and connect port."
         }
-        $out = (& $script:State.adbPath connect "${ip}:${cp}" 2>&1) -join "`n"
+        $out = (Invoke-Native $script:State.adbPath @("connect", "${ip}:${cp}")).text
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
         Send-Json $resp 200 @{ ok = $true; output = $out; state = (Get-PublicState) }
       }
@@ -594,8 +609,8 @@ try {
         $pending = @($script:State.builds | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF") -and $_.apkPath -and (Test-Path $_.apkPath) })
         foreach ($item in $pending) {
           foreach ($d in $targets) {
-            & $script:State.adbPath -s $d.serial install -r -d $item.apkPath | Out-Null
-            if ($LASTEXITCODE -eq 0) {
+            $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", $item.apkPath)
+            if ($ir.exitCode -eq 0) {
               $ok++
               $rec = @{ pkg = $item.pkg; run = $item.run; artId = $item.artId; sha = $item.sha; apkPath = $item.apkPath }
               $script:InstalledDb["$($d.serial)|$($item.repo)"] = $rec
