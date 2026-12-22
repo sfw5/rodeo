@@ -36,6 +36,7 @@ $OutDir = Join-Path $env:USERPROFILE "Downloads\gh-builds"
 $TokenFile = Join-Path $ConfigDir "token"
 $ReposFile = Join-Path $ConfigDir "repos.conf"
 $SyncCfgFile = Join-Path $ConfigDir "sync.json"
+$HiddenDevicesFile = Join-Path $ConfigDir "hidden_devices.json"
 $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
 New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
@@ -267,6 +268,7 @@ function Get-ConnectedAdbDevices([string]$Adb) {
   # Fallback dedup: drop mDNS entry if same-model IP:Port/USB transport exists and either lacks hwSerial
   $kept = @($byHwId.Values)
   foreach ($v in $kept) {
+    if ($script:HiddenDevices -and $script:HiddenDevices.ContainsKey($v.serial)) { continue }
     if ($v.isMdns) {
       $shadowed = $kept | Where-Object {
         $_.serial -ne $v.serial -and $_._rank -gt $v._rank -and $_.model.Equals($v.model, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $_.hwSerial -or -not $v.hwSerial -or $_.hwSerial -eq $v.hwSerial)
@@ -401,6 +403,7 @@ $script:State = @{
 }
 $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
+$script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
 $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
 
 function Get-PublicState {
@@ -415,6 +418,7 @@ function Get-PublicState {
     syncPath    = $script:State.syncPath
     adbFound    = [bool](-not [string]::IsNullOrWhiteSpace($script:State.adbPath))
     devices     = @($script:State.devices)
+    hiddenCount = if ($script:HiddenDevices) { $script:HiddenDevices.Count } else { 0 }
     builds      = $publicBuilds
     status      = $script:State.status
     progress    = $script:State.progress
@@ -871,10 +875,21 @@ try {
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/devices/disconnect") {
         $body = Read-JsonBody $req
         $ser = ([string]$body.serial).Trim()
-        if (-not $script:State.adbPath -or -not $ser) { throw "Missing device serial." }
-        $out = (Invoke-Native $script:State.adbPath @("disconnect", $ser)).text
+        if (-not $ser) { throw "Missing device serial." }
+        if ($script:State.adbPath -and ($ser -match ':\d+$' -or $ser -match '_adb-tls-connect\._tcp')) {
+          [void](Invoke-Native $script:State.adbPath @("disconnect", $ser))
+        }
+        $script:HiddenDevices[$ser] = $true
+        Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
-        $script:State.status = if ($out.Trim()) { $out.Trim() } else { "Disconnected $ser." }
+        $script:State.status = "Removed $ser (click Show Hidden to restore)."
+        Send-Json $resp 200 (Get-PublicState)
+      }
+      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/devices/unhide") {
+        $script:HiddenDevices = @{}
+        Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
+        $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
+        $script:State.status = "Restored hidden devices. Found $($script:State.devices.Count) device(s)."
         Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/install-all") {

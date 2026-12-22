@@ -40,6 +40,7 @@ $OutDir = Join-Path $env:USERPROFILE "Downloads\gh-builds"
 $TokenFile = Join-Path $ConfigDir "token"
 $ReposFile = Join-Path $ConfigDir "repos.conf"
 $SyncCfgFile = Join-Path $ConfigDir "sync.json"
+$HiddenDevicesFile = Join-Path $ConfigDir "hidden_devices.json"
 $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
 
@@ -337,6 +338,7 @@ function Get-ConnectedAdbDevices([string]$Adb) {
   }
   $kept = @($byHwId.Values)
   foreach ($v in $kept) {
+    if ($script:HiddenDevices -and $script:HiddenDevices.ContainsKey($v.serial)) { continue }
     if ($v.isMdns) {
       $shadowed = $kept | Where-Object {
         $_.serial -ne $v.serial -and $_._rank -gt $v._rank -and $_.model.Equals($v.model, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $_.hwSerial -or -not $v.hwSerial -or $_.hwSerial -eq $v.hwSerial)
@@ -800,6 +802,7 @@ $script:SyncPath = if ($SyncPath) { $SyncPath } else { "repos.conf" }
 $script:Devices = New-Object System.Collections.Generic.List[hashtable]
 $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
+$script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
 $script:Builds = New-Object System.Collections.Generic.List[hashtable]
 $script:Repos = @()
 
@@ -874,7 +877,7 @@ $HeaderPanel.Controls.Add($HeaderButtons)
 # Target Devices Checklist + Pairing Panel
 $DevGroup = New-Object System.Windows.Forms.Panel
 $DevGroup.Dock = "Top"
-$DevGroup.Height = 148
+$DevGroup.Height = 186
 $DevGroup.Padding = New-Object System.Windows.Forms.Padding(16, 10, 16, 6)
 $DevGroup.BackColor = $BgDark
 
@@ -887,7 +890,7 @@ $DevTitle.Location = New-Object System.Drawing.Point(16, 8)
 
 $DevList = New-Object System.Windows.Forms.CheckedListBox
 $DevList.Location = New-Object System.Drawing.Point(16, 28)
-$DevList.Size = New-Object System.Drawing.Size(700, 108)
+$DevList.Size = New-Object System.Drawing.Size(700, 146)
 $DevList.Anchor = "Top,Left,Right"
 $DevList.CheckOnClick = $true
 $DevList.BackColor = $CardDark
@@ -906,15 +909,21 @@ $BtnPairDevice.Location = New-Object System.Drawing.Point(736, 28)
 $BtnPairDevice.Anchor = "Top,Right"
 
 $BtnRefreshDevs = New-DarkButton "Refresh Devices" 148
-$BtnRefreshDevs.Location = New-Object System.Drawing.Point(736, 68)
+$BtnRefreshDevs.Location = New-Object System.Drawing.Point(736, 66)
+$BtnRefreshDevs.Height = 32
 $BtnRefreshDevs.Anchor = "Top,Right"
 
 $BtnCheckAllDevs = New-DarkButton "Select All / None" 148
-$BtnCheckAllDevs.Location = New-Object System.Drawing.Point(736, 104)
+$BtnCheckAllDevs.Location = New-Object System.Drawing.Point(736, 102)
 $BtnCheckAllDevs.Height = 32
 $BtnCheckAllDevs.Anchor = "Top,Right"
 
-$DevGroup.Controls.AddRange(@($DevTitle, $DevList, $DevEmptyLabel, $BtnPairDevice, $BtnRefreshDevs, $BtnCheckAllDevs))
+$BtnRemoveDev = New-DarkButton "Delete Device" 148 ([System.Drawing.Color]::FromArgb(132, 46, 52))
+$BtnRemoveDev.Location = New-Object System.Drawing.Point(736, 138)
+$BtnRemoveDev.Height = 32
+$BtnRemoveDev.Anchor = "Top,Right"
+
+$DevGroup.Controls.AddRange(@($DevTitle, $DevList, $DevEmptyLabel, $BtnPairDevice, $BtnRefreshDevs, $BtnCheckAllDevs, $BtnRemoveDev))
 
 # Bottom Install All Bar (replaces the old list of artifacts at the bottom)
 $BottomBar = New-Object System.Windows.Forms.Panel
@@ -1329,6 +1338,35 @@ $BtnCheckAllDevs.Add_Click({
     $DevList.SetItemChecked($i, $anyUnchecked)
   }
   Update-InstallAllButton
+})
+
+$BtnRemoveDev.Add_Click({
+  $targets = @()
+  if ($DevList.SelectedIndex -ge 0 -and $DevList.SelectedIndex -lt $script:Devices.Count) {
+    $targets = @($script:Devices[$DevList.SelectedIndex])
+  } else {
+    $targets = @(Get-CheckedDevices)
+  }
+  if ($targets.Count -eq 0) {
+    if ($script:HiddenDevices.Count -gt 0) {
+      $script:HiddenDevices = @{}
+      Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
+      Refresh-DeviceList
+      Set-Status "Restored hidden devices. Found $($script:Devices.Count) connected ADB device(s)."
+    } else {
+      Set-Status "Select or check a device to delete/hide."
+    }
+    return
+  }
+  foreach ($d in $targets) {
+    if ($script:AdbPath -and ($d.serial -match ':\d+$' -or $d.serial -match '_adb-tls-connect\._tcp')) {
+      [void](Invoke-Native $script:AdbPath @("disconnect", $d.serial))
+    }
+    $script:HiddenDevices[$d.serial] = $true
+  }
+  Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
+  Refresh-DeviceList
+  Set-Status "Removed $($targets.Count) device(s). Click Delete Device with none selected to restore hidden devices."
 })
 
 $BtnPairDevice.Add_Click({ Show-PairDeviceDialog })

@@ -321,6 +321,7 @@
       <div class="section-head">
         <span class="section-title">Target Devices (Check to Install)</span>
         <div class="toolbar">
+          <button id="btnShowHidden" style="display:none">Show Hidden (0)</button>
           <button id="btnToggleAll">Select All / None</button>
           <button id="btnRefreshDevices">Refresh Devices</button>
           <button id="btnPair" class="primary">Pair Device</button>
@@ -422,6 +423,7 @@
       initializedSelection: false,
       hasToken: false,
       tokenSource: "",
+      hiddenCount: 0,
       syncRepo: "",
       syncPath: "repos.conf",
       adbFound: false,
@@ -445,6 +447,7 @@
     function applyState(data) {
       state.hasToken = Boolean(data.hasToken);
       state.tokenSource = data.tokenSource || "";
+      state.hiddenCount = Number(data.hiddenCount || 0);
       state.syncRepo = data.syncRepo || "";
       state.syncPath = data.syncPath || "repos.conf";
       state.adbFound = Boolean(data.adbFound);
@@ -516,25 +519,32 @@
         meta.appendChild(sub);
         label.appendChild(cb);
         label.appendChild(meta);
-        if (dev.type === "Wi-Fi") {
-          const disc = document.createElement("button");
-          disc.textContent = "Remove";
-          disc.title = `Disconnect ${dev.serial}`;
-          disc.style.padding = "4px 8px";
-          disc.style.fontSize = "11px";
-          disc.addEventListener("click", async (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            try {
-              state.selectedSerials.delete(dev.serial);
-              applyState(await api("/api/devices/disconnect", "POST", { serial: dev.serial }));
-            } catch (err) {
-              $("statusText").textContent = err.message;
-            }
-          });
-          label.appendChild(disc);
-        }
+        const disc = document.createElement("button");
+        disc.textContent = "Delete";
+        disc.title = `Disconnect and hide ${dev.serial}`;
+        disc.style.padding = "4px 10px";
+        disc.style.fontSize = "11px";
+        disc.style.minHeight = "28px";
+        disc.style.color = "var(--danger)";
+        disc.addEventListener("click", async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            state.selectedSerials.delete(dev.serial);
+            applyState(await api("/api/devices/disconnect", "POST", { serial: dev.serial }));
+          } catch (err) {
+            $("statusText").textContent = err.message;
+          }
+        });
+        label.appendChild(disc);
         list.appendChild(label);
+      }
+      const showBtn = $("btnShowHidden");
+      if (state.hiddenCount > 0) {
+        showBtn.style.display = "inline-flex";
+        showBtn.textContent = `Show Hidden (${state.hiddenCount})`;
+      } else {
+        showBtn.style.display = "none";
       }
     }
 
@@ -617,6 +627,14 @@
     $("btnRefreshDevices").addEventListener("click", async () => {
       try {
         applyState(await api("/api/devices", "POST", {}));
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
+
+    $("btnShowHidden").addEventListener("click", async () => {
+      try {
+        applyState(await api("/api/devices/unhide", "POST", {}));
       } catch (err) {
         $("statusText").textContent = err.message;
       }
