@@ -17,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 trap {
   Write-Host ""
   Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
@@ -86,7 +87,11 @@ function Normalize-Token([string]$Raw) {
   if ($t.StartsWith("Bearer ", [System.StringComparison]::OrdinalIgnoreCase)) {
     $t = $t.Substring(7).Trim()
   }
-  return $t.Trim('"').Trim("'")
+  if ($t.StartsWith("token ", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $t = $t.Substring(6).Trim()
+  }
+  $t = $t.Trim('"').Trim("'")
+  return ($t -replace '\s+', '')
 }
 
 function Extract-RepoSlug([string]$Raw) {
@@ -101,20 +106,24 @@ function Extract-RepoSlug([string]$Raw) {
   return $null
 }
 
-function Read-SavedToken {
+function Get-TokenInfo {
   if (Test-Path $TokenFile) {
     $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
-    if (-not [string]::IsNullOrWhiteSpace($fTok)) { return $fTok }
+    if (-not [string]::IsNullOrWhiteSpace($fTok)) { return @{ token = $fTok; source = "saved token" } }
   }
   $t = Normalize-Token $env:GITHUB_TOKEN
-  if (-not [string]::IsNullOrWhiteSpace($t)) { return $t }
+  if (-not [string]::IsNullOrWhiteSpace($t)) { return @{ token = $t; source = "GITHUB_TOKEN env" } }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
     try {
       $r = Invoke-Native "gh" @("auth", "token"); $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
-      if (-not [string]::IsNullOrWhiteSpace($ghTok)) { return $ghTok }
+      if (-not [string]::IsNullOrWhiteSpace($ghTok)) { return @{ token = $ghTok; source = "gh CLI" } }
     } catch {}
   }
-  return ""
+  return @{ token = ""; source = "" }
+}
+
+function Read-SavedToken {
+  return (Get-TokenInfo).token
 }
 
 function Save-TokenValue([string]$Raw) {
@@ -133,12 +142,13 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
   $headers = @{
     "Accept"        = "application/vnd.github+json"
     "Authorization" = "Bearer $Token"
-    "User-Agent"    = "ArchiveWatcher-Windows/1.1"
+    "User-Agent"    = "ArchiveWatcher-Windows/1.0"
   }
   $params = @{
-    Uri     = $url
-    Method  = $Method
-    Headers = $headers
+    Uri        = $url
+    Method     = $Method
+    TimeoutSec = 15
+    Headers    = $headers
   }
   if ($null -ne $Body) {
     $params["ContentType"] = "application/json"
@@ -148,23 +158,45 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
     return Invoke-RestMethod @params
   } catch {
     $msg = $_.Exception.Message
+    $statusCode = 0
     try {
-      if ($_.Exception.Response) {
-        $stream = $_.Exception.Response.GetResponseStream()
-        if ($stream) {
-          $sr = New-Object System.IO.StreamReader($stream)
-          $errBody = $sr.ReadToEnd()
-          $sr.Dispose()
-          if ($errBody) {
-            $errJson = $errBody | ConvertFrom-Json
-            if ($errJson -and $errJson.message) {
-              $code = [int]$_.Exception.Response.StatusCode
-              $msg = "GitHub API ${code}: $($errJson.message)"
-            }
-          }
-        }
+      if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+        $statusCode = [int]$_.Exception.Response.StatusCode
       }
     } catch {}
+    $errBody = ""
+    try {
+      if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+        $errBody = [string]$_.ErrorDetails.Message
+      }
+    } catch {}
+    if (-not $errBody) {
+      try {
+        if ($_.Exception.Response) {
+          $stream = $_.Exception.Response.GetResponseStream()
+          if ($stream) {
+            if ($stream.CanSeek) { $stream.Position = 0 }
+            $sr = New-Object System.IO.StreamReader($stream)
+            $errBody = $sr.ReadToEnd()
+            $sr.Dispose()
+          }
+        }
+      } catch {}
+    }
+    if ($errBody) {
+      try {
+        $errJson = $errBody | ConvertFrom-Json
+        if ($errJson -and $errJson.message) {
+          $prefix = if ($statusCode -gt 0) { "GitHub API ${statusCode}" } else { "GitHub API" }
+          $msg = "${prefix}: $($errJson.message)"
+        }
+      } catch {}
+    }
+    if ($statusCode -eq 401) {
+      $src = (Get-TokenInfo).source
+      $srcNote = if ($src) { " (current source: $src)" } else { "" }
+      $msg = "$msg. Open Settings and save a valid GitHub token$srcNote."
+    }
     throw $msg
   }
 }
@@ -256,6 +288,7 @@ function Find-Adb {
 function Get-ConnectedAdbDevices([string]$Adb) {
   $list = New-Object System.Collections.Generic.List[hashtable]
   if (-not $Adb) { return $list }
+  $rawItems = New-Object System.Collections.Generic.List[hashtable]
   $lines = (Invoke-Native $Adb @("devices", "-l")).lines
   foreach ($l in $lines) {
     if ($l -match '^(\S+)\s+device\b(.*)$') {
@@ -263,20 +296,60 @@ function Get-ConnectedAdbDevices([string]$Adb) {
       $meta = $matches[2]
       $model = ""
       if ($meta -match 'model:(\S+)') { $model = ($matches[1] -replace '_', ' ') }
-      $abi = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.cpu.abi")).lines -join "").Trim()
-      if (-not $model) {
-        $model = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.model")).lines -join "").Trim()
+      $hwSerial = ""; $bootSerial = ""; $abi = ""
+      $propLines = (Invoke-Native $Adb @("-s", $serial, "shell", 'echo HW=$(getprop ro.serialno); echo BHW=$(getprop ro.boot.serialno); echo ABI=$(getprop ro.product.cpu.abi); echo MOD=$(getprop ro.product.model)')).lines
+      foreach ($pl in $propLines) {
+        if ($pl -match '^HW=(.*)$') { $hwSerial = $matches[1].Trim() }
+        elseif ($pl -match '^BHW=(.*)$') { $bootSerial = $matches[1].Trim() }
+        elseif ($pl -match '^ABI=(.*)$') { $abi = $matches[1].Trim() }
+        elseif ($pl -match '^MOD=(.*)$' -and -not $model) { $model = $matches[1].Trim() }
+      }
+      if (-not $hwSerial) { $hwSerial = $bootSerial }
+      if (-not $hwSerial -and $serial -match '^adb-([A-Za-z0-9]+)-[A-Za-z0-9]+\._adb-tls-connect\._tcp') {
+        $hwSerial = $matches[1]
+      }
+      if (-not $hwSerial -and $serial -match '^adb-([A-Za-z0-9]+)\b') {
+        $hwSerial = $matches[1]
       }
       if (-not $model) { $model = "Android Device" }
-      $connType = if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$' -or $serial -match '_adb-tls-connect\._tcp') { "Wi-Fi" } else { "USB" }
-      $list.Add(@{
-        serial = $serial
-        model  = $model
-        abi    = $abi
-        type   = $connType
-        label  = "$model [$connType] | $serial" + $(if ($abi) { " ($abi)" } else { "" })
+      $isMdns = ($serial -match '_adb-tls-connect\._tcp' -or $serial -match '^adb-')
+      $isIpPort = ($serial -match '^(\d+\.\d+\.\d+\.\d+|\[[0-9a-fA-F:]+\]):\d+$')
+      $connType = if ($isIpPort -or $isMdns) { "Wi-Fi" } else { "USB" }
+      $rank = if ($connType -eq "USB") { 3 } elseif ($isIpPort) { 2 } else { 1 }
+      $rawItems.Add(@{
+        serial   = $serial
+        model    = $model
+        abi      = $abi
+        type     = $connType
+        hwSerial = $hwSerial.ToUpperInvariant()
+        isMdns   = $isMdns
+        label    = "$model [$connType] | $serial" + $(if ($abi) { " ($abi)" } else { "" })
+        _rank    = $rank
       })
     }
+  }
+  $byHwId = @{}
+  foreach ($item in $rawItems) {
+    $dedupKey = if ($item.hwSerial) { "HW:$($item.hwSerial)" } else { "SER:$($item.serial)" }
+    if (-not $byHwId.ContainsKey($dedupKey) -or $item._rank -gt $byHwId[$dedupKey]._rank) {
+      $byHwId[$dedupKey] = $item
+    }
+  }
+  $kept = @($byHwId.Values)
+  foreach ($v in $kept) {
+    if ($v.isMdns) {
+      $shadowed = $kept | Where-Object {
+        $_.serial -ne $v.serial -and $_._rank -gt $v._rank -and $_.model.Equals($v.model, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $_.hwSerial -or -not $v.hwSerial -or $_.hwSerial -eq $v.hwSerial)
+      } | Select-Object -First 1
+      if ($shadowed) { continue }
+    }
+    $list.Add(@{
+      serial = $v.serial
+      model  = $v.model
+      abi    = $v.abi
+      type   = $v.type
+      label  = $v.label
+    })
   }
   return $list
 }
@@ -386,14 +459,10 @@ function Read-ApkPackageName([string]$ApkPath) {
 
 function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  $paths = @((Invoke-Native $Adb @("-s", $Serial, "shell", "pm", "path", $Pkg)).lines | Where-Object { $_ -like "package:*" })
-  $basePath = ($paths | Where-Object { $_ -match '/base\.apk$' } | Select-Object -First 1)
-  if (-not $basePath) { $basePath = ($paths | Select-Object -First 1) }
-  if (-not $basePath) { return "" }
-  $remoteApk = $basePath.Substring(8).Trim()
-  if (-not $remoteApk) { return "" }
-  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", "sha256sum", $remoteApk)).text
-  if ($out -match '^([0-9a-fA-F]{64})\b') {
+  if ($Pkg -notmatch '^[A-Za-z0-9_.]+$') { return "" }
+  $cmd = "pm path $Pkg 2>/dev/null | sed -n 's/^package://p' | head -n 1 | xargs sha256sum 2>/dev/null"
+  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", $cmd)).text
+  if ($out -match '([0-9a-fA-F]{64})\b') {
     return $matches[1].ToLowerInvariant()
   }
   return ""
@@ -507,7 +576,7 @@ function Sync-BuildsData {
     }
     $runs = $null
     try {
-      $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=6" -Token $Token
+      $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=3" -Token $Token
     } catch {
       $entry.status = "FAILED"
       $entry.detail = "Could not fetch workflow runs"
@@ -530,12 +599,12 @@ function Sync-BuildsData {
       $entry.detail = "$($latest.head_branch) | $($latest.conclusion)"
     }
 
-    $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)
+    $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
     $chosenRun = $null
     $chosenArt = $null
     foreach ($cand in $passing) {
       try {
-        $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=30" -Token $Token
+        $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $Token
         $scored = @(
           $artsResp.artifacts |
             Where-Object { -not $_.expired } |
@@ -578,7 +647,7 @@ function Sync-BuildsData {
       $zipPath = Join-Path $tmpDir "artifact.zip"
       New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
       try {
-        Invoke-WebRequest -Uri $chosenArt.archive_download_url -Headers @{
+        Invoke-WebRequest -Uri $chosenArt.archive_download_url -TimeoutSec 90 -Headers @{
           "Accept"        = "application/vnd.github+json"
           "Authorization" = "Bearer $Token"
           "User-Agent"    = "ArchiveWatcher-Windows/1.1"
@@ -637,17 +706,20 @@ function Install-BuildsToDevices {
   )
   $okCount = 0
   $failCount = 0
-  $pending = @($BuildItems | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF") -and $_.apkPath -and (Test-Path $_.apkPath) })
+  $firstErr = ""
+  $pending = @($BuildItems | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF" -or $_.status -eq "FAILED") -and $_.apkPath -and (Test-Path $_.apkPath) })
   $totalSteps = $pending.Count * $SelectedDevices.Count
   $step = 0
   foreach ($item in $pending) {
+    $itemErr = ""
     foreach ($dev in $SelectedDevices) {
       $step++
       $serial = $dev.serial
       if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
-      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", $item.apkPath)
-      $out = $ir.text
-      if ($ir.exitCode -eq 0) {
+      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+      $out = ($ir.text | Out-String).Trim()
+      $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
+      if ($succeeded) {
         $okCount++
         $rec = @{
           pkg     = $item.pkg
@@ -661,11 +733,19 @@ function Install-BuildsToDevices {
         Save-JsonMap $InstalledDbFile $InstalledDb
       } else {
         $failCount++
-        if ($OnProgress) { & $OnProgress "Failed on $($dev.model): $($out.Trim())" $step $totalSteps }
+        $reason = if ($out -match 'Failure\s*\[([^\]]+)\]') { $matches[1] } elseif ($out) { ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim() } else { "exit $($ir.exitCode)" }
+        if ($reason -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') { $reason = "$reason (signature mismatch - uninstall existing app first)" }
+        $itemErr = "Install failed on $($dev.model): $reason"
+        if (-not $firstErr) { $firstErr = "$($item.repo): $itemErr" }
+        if ($OnProgress) { & $OnProgress $itemErr $step $totalSteps }
       }
     }
+    if ($itemErr) {
+      $item.status = "FAILED"
+      $item.detail = $itemErr
+    }
   }
-  return @{ ok = $okCount; failed = $failCount }
+  return @{ ok = $okCount; failed = $failCount; firstError = $firstErr }
 }
 
 #endregion
@@ -1167,14 +1247,26 @@ function Show-SettingsDialog {
       }
       $cleanPath = $txtPath.Text.Trim().Replace('\', '/').TrimStart('/')
       if (-not $cleanPath) { $cleanPath = "repos.conf" }
-      $script:Token = Save-TokenValue $txtTok.Text
+      $cleanTok = Normalize-Token $txtTok.Text
+      $loginNote = ""
+      if ($cleanTok -and $cleanTok -ne $script:Token) {
+        $lblErr.ForeColor = $TextSub
+        $lblErr.Text = "Verifying token with GitHub..."
+        [System.Windows.Forms.Application]::DoEvents()
+        $userObj = Invoke-GitHubApi -PathOrUrl "/user" -Token $cleanTok
+        if ($userObj -and $userObj.login) { $loginNote = " Signed in as @$($userObj.login)." }
+        $lblErr.ForeColor = [System.Drawing.Color]::FromArgb(245, 108, 108)
+        $lblErr.Text = ""
+      }
+      $script:Token = Save-TokenValue $cleanTok
       $script:SyncRepo = $cleanRepo
       $script:SyncPath = $cleanPath
       Save-JsonMap $SyncCfgFile @{ repo = $script:SyncRepo; path = $script:SyncPath }
-      Set-Status "Settings saved."
+      Set-Status "Settings saved.$loginNote"
       $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
       $dlg.Close()
     } catch {
+      $lblErr.ForeColor = [System.Drawing.Color]::FromArgb(245, 108, 108)
       $lblErr.Text = "Save failed: $($_.Exception.Message)"
     }
   })
@@ -1312,14 +1404,16 @@ $BtnInstallAll.Add_Click({
       Set-Status $msg $cur ([Math]::Max($tot, 1))
     }
     foreach ($b in $script:Builds) {
-      if (($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
+      if ($b.status -ne "FAILED" -and ($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
         $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb
         $b.status = $cmp.status
         $b.detail = $cmp.detail
       }
     }
     Render-Builds
-    Set-Status "Install All complete | $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)." $Progress.Maximum $Progress.Maximum
+    $summary = "Install All complete | $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)."
+    if ($res.firstError) { $summary = "$summary $($res.firstError)" }
+    Set-Status $summary $Progress.Maximum $Progress.Maximum
   } finally {
     $BtnSync.Enabled = $true
     Update-InstallAllButton
@@ -1329,7 +1423,13 @@ $BtnInstallAll.Add_Click({
 $Form.Add_Shown({
   Refresh-DeviceList
   if ($script:Token) {
-    Set-Status "Ready - click Sync Builds to compare APKs against selected device(s)."
+    Set-Status "Auto-syncing GitHub Actions builds..."
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+      Run-Sync
+    } catch {
+      Set-Status "Sync failed: $($_.Exception.Message)"
+    }
   } else {
     Set-Status "Click Settings to save your GitHub token, then Sync Builds."
   }

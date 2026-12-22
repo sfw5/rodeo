@@ -407,6 +407,7 @@
       </div>
       <p id="settingsError" style="color:var(--danger);display:none"></p>
       <div class="modal-actions">
+        <button id="btnClearToken" style="margin-right:auto;display:none">Clear Saved Token</button>
         <button id="btnSaveSettings" class="primary">Save</button>
         <button id="btnCloseSettings">Cancel</button>
       </div>
@@ -420,6 +421,7 @@
       selectedSerials: new Set(),
       initializedSelection: false,
       hasToken: false,
+      tokenSource: "",
       syncRepo: "",
       syncPath: "repos.conf",
       adbFound: false,
@@ -442,6 +444,7 @@
 
     function applyState(data) {
       state.hasToken = Boolean(data.hasToken);
+      state.tokenSource = data.tokenSource || "";
       state.syncRepo = data.syncRepo || "";
       state.syncPath = data.syncPath || "repos.conf";
       state.adbFound = Boolean(data.adbFound);
@@ -513,6 +516,24 @@
         meta.appendChild(sub);
         label.appendChild(cb);
         label.appendChild(meta);
+        if (dev.type === "Wi-Fi") {
+          const disc = document.createElement("button");
+          disc.textContent = "Remove";
+          disc.title = `Disconnect ${dev.serial}`;
+          disc.style.padding = "4px 8px";
+          disc.style.fontSize = "11px";
+          disc.addEventListener("click", async (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            try {
+              state.selectedSerials.delete(dev.serial);
+              applyState(await api("/api/devices/disconnect", "POST", { serial: dev.serial }));
+            } catch (err) {
+              $("statusText").textContent = err.message;
+            }
+          });
+          label.appendChild(disc);
+        }
         list.appendChild(label);
       }
     }
@@ -609,22 +630,50 @@
       updateButtons();
     });
 
-    $("btnSync").addEventListener("click", async () => {
+    async function syncBuilds({ silentMissingToken = false } = {}) {
       if (!state.hasToken) {
-        openSettings();
+        if (!silentMissingToken) openSettings();
         return;
       }
+      if (state.busy) return;
       state.busy = true;
       updateButtons();
-      $("statusText").textContent = "Syncing GitHub Actions builds & comparing SHA-256…";
+      $("statusText").textContent = "Loading repository list…";
+      $("progressFill").style.width = "0%";
       try {
-        applyState(await api("/api/sync", "POST", { selectedSerials: [...state.selectedSerials] }));
+        const start = await api("/api/sync/start", "POST", {});
+        applyState(start.state);
+        state.busy = true;
+        updateButtons();
+        const repos = Array.isArray(start.repos) ? start.repos : [];
+        if (repos.length === 0) {
+          $("statusText").textContent = "No repositories found. Add repos to repos.conf or Pull from Settings.";
+          return;
+        }
+        const selected = [...state.selectedSerials];
+        for (let i = 0; i < repos.length; i++) {
+          $("statusText").textContent = `Checking (${i + 1}/${repos.length}): ${repos[i]}…`;
+          const updated = await api("/api/sync/repo", "POST", {
+            repo: repos[i],
+            index: i,
+            total: repos.length,
+            selectedSerials: selected,
+          });
+          applyState(updated);
+          if (i < repos.length - 1) {
+            state.busy = true;
+            updateButtons();
+          }
+        }
       } catch (err) {
         $("statusText").textContent = `Sync failed: ${err.message}`;
+      } finally {
         state.busy = false;
         updateButtons();
       }
-    });
+    }
+
+    $("btnSync").addEventListener("click", () => syncBuilds());
 
     $("btnInstallAll").addEventListener("click", async () => {
       if (state.selectedSerials.size === 0) return;
@@ -712,14 +761,35 @@
       $("cfgPath").value = state.syncPath || "repos.conf";
       $("settingsError").textContent = "";
       $("settingsError").style.display = "none";
+      const src = state.tokenSource ? ` (source: ${state.tokenSource})` : "";
       $("tokenHint").textContent = state.hasToken
-        ? "A GitHub token is already saved locally. Leave blank to keep it."
+        ? `A GitHub token is active${src}. Leave blank to keep it, or paste a new one to verify and replace it.`
         : "Enter a GitHub Personal Access Token (repo scope) to sync builds.";
+      $("btnClearToken").style.display = state.tokenSource === "saved token" ? "inline-flex" : "none";
       $("settingsModal").classList.add("open");
     }
 
     $("btnSettings").addEventListener("click", openSettings);
     $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.remove("open"));
+
+    $("btnClearToken").addEventListener("click", async () => {
+      const errEl = $("settingsError");
+      errEl.textContent = "";
+      errEl.style.display = "none";
+      try {
+        const updated = await api("/api/settings", "POST", {
+          clearToken: true,
+          token: "",
+          syncRepo: $("cfgRepo").value.trim(),
+          syncPath: $("cfgPath").value.trim() || "repos.conf",
+        });
+        applyState(updated);
+        openSettings();
+      } catch (err) {
+        errEl.textContent = err.message || "Could not clear token.";
+        errEl.style.display = "block";
+      }
+    });
 
     $("btnSaveSettings").addEventListener("click", async () => {
       const btn = $("btnSaveSettings");
@@ -727,7 +797,7 @@
       errEl.textContent = "";
       errEl.style.display = "none";
       btn.disabled = true;
-      btn.textContent = "Saving…";
+      btn.textContent = $("cfgToken").value.trim() ? "Verifying…" : "Saving…";
       try {
         const payload = {
           token: $("cfgToken").value.trim(),
@@ -747,7 +817,12 @@
       }
     });
 
-    refreshState();
+    (async () => {
+      await refreshState();
+      if (state.hasToken && !state.busy) {
+        await syncBuilds({ silentMissingToken: true });
+      }
+    })();
   </script>
 </body>
 </html>

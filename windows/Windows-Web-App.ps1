@@ -10,6 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 trap {
   Write-Host ""
   Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
@@ -75,7 +76,9 @@ function Normalize-Token([string]$Raw) {
   if ([string]::IsNullOrWhiteSpace($Raw)) { return "" }
   $t = $Raw.Trim()
   if ($t.StartsWith("Bearer ", [System.StringComparison]::OrdinalIgnoreCase)) { $t = $t.Substring(7).Trim() }
-  return $t.Trim('"').Trim("'")
+  if ($t.StartsWith("token ", [System.StringComparison]::OrdinalIgnoreCase)) { $t = $t.Substring(6).Trim() }
+  $t = $t.Trim('"').Trim("'")
+  return ($t -replace '\s+', '')
 }
 
 function Extract-RepoSlug([string]$Raw) {
@@ -86,20 +89,24 @@ function Extract-RepoSlug([string]$Raw) {
   return $null
 }
 
-function Read-SavedToken {
+function Get-TokenInfo {
   if (Test-Path $TokenFile) {
     $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
-    if ($fTok) { return $fTok }
+    if ($fTok) { return @{ token = $fTok; source = "saved token" } }
   }
   $t = Normalize-Token $env:GITHUB_TOKEN
-  if ($t) { return $t }
+  if ($t) { return @{ token = $t; source = "GITHUB_TOKEN env" } }
   if (Get-Command gh -ErrorAction SilentlyContinue) {
     try {
       $r = Invoke-Native "gh" @("auth", "token"); $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
-      if ($ghTok) { return $ghTok }
+      if ($ghTok) { return @{ token = $ghTok; source = "gh CLI" } }
     } catch {}
   }
-  return ""
+  return @{ token = ""; source = "" }
+}
+
+function Read-SavedToken {
+  return (Get-TokenInfo).token
 }
 
 function Save-TokenValue([string]$Raw) {
@@ -111,12 +118,17 @@ function Save-TokenValue([string]$Raw) {
   return $clean
 }
 
+function Clear-SavedToken {
+  if (Test-Path $TokenFile) { Remove-Item -Path $TokenFile -Force -ErrorAction SilentlyContinue }
+}
+
 function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = "GET", $Body = $null) {
   $url = if ($PathOrUrl.StartsWith("http")) { $PathOrUrl } else { "https://api.github.com$PathOrUrl" }
   $params = @{
-    Uri     = $url
-    Method  = $Method
-    Headers = @{
+    Uri        = $url
+    Method     = $Method
+    TimeoutSec = 15
+    Headers    = @{
       "Accept"        = "application/vnd.github+json"
       "Authorization" = "Bearer $Token"
       "User-Agent"    = "ArchiveWatcher-WindowsWeb/1.0"
@@ -130,23 +142,45 @@ function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = 
     return Invoke-RestMethod @params
   } catch {
     $msg = $_.Exception.Message
+    $statusCode = 0
     try {
-      if ($_.Exception.Response) {
-        $stream = $_.Exception.Response.GetResponseStream()
-        if ($stream) {
-          $sr = New-Object System.IO.StreamReader($stream)
-          $errBody = $sr.ReadToEnd()
-          $sr.Dispose()
-          if ($errBody) {
-            $errJson = $errBody | ConvertFrom-Json
-            if ($errJson -and $errJson.message) {
-              $code = [int]$_.Exception.Response.StatusCode
-              $msg = "GitHub API ${code}: $($errJson.message)"
-            }
-          }
-        }
+      if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+        $statusCode = [int]$_.Exception.Response.StatusCode
       }
     } catch {}
+    $errBody = ""
+    try {
+      if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+        $errBody = [string]$_.ErrorDetails.Message
+      }
+    } catch {}
+    if (-not $errBody) {
+      try {
+        if ($_.Exception.Response) {
+          $stream = $_.Exception.Response.GetResponseStream()
+          if ($stream) {
+            if ($stream.CanSeek) { $stream.Position = 0 }
+            $sr = New-Object System.IO.StreamReader($stream)
+            $errBody = $sr.ReadToEnd()
+            $sr.Dispose()
+          }
+        }
+      } catch {}
+    }
+    if ($errBody) {
+      try {
+        $errJson = $errBody | ConvertFrom-Json
+        if ($errJson -and $errJson.message) {
+          $prefix = if ($statusCode -gt 0) { "GitHub API ${statusCode}" } else { "GitHub API" }
+          $msg = "${prefix}: $($errJson.message)"
+        }
+      } catch {}
+    }
+    if ($statusCode -eq 401) {
+      $src = (Get-TokenInfo).source
+      $srcNote = if ($src) { " (current source: $src)" } else { "" }
+      $msg = "$msg. Open Settings and save a valid GitHub token$srcNote."
+    }
     throw $msg
   }
 }
@@ -195,16 +229,51 @@ function Find-Adb {
 function Get-ConnectedAdbDevices([string]$Adb) {
   $list = New-Object System.Collections.Generic.List[hashtable]
   if (-not $Adb) { return $list }
+  $rawItems = New-Object System.Collections.Generic.List[hashtable]
   foreach ($l in (Invoke-Native $Adb @("devices", "-l")).lines) {
     if ($l -match '^(\S+)\s+device\b(.*)$') {
       $serial = $matches[1]; $meta = $matches[2]
       $model = if ($meta -match 'model:(\S+)') { ($matches[1] -replace '_', ' ') } else { "" }
-      $abi = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.cpu.abi")).lines -join "").Trim()
-      if (-not $model) { $model = ((Invoke-Native $Adb @("-s", $serial, "shell", "getprop", "ro.product.model")).lines -join "").Trim() }
+      $hwSerial = ""; $bootSerial = ""; $abi = ""
+      $propLines = (Invoke-Native $Adb @("-s", $serial, "shell", 'echo HW=$(getprop ro.serialno); echo BHW=$(getprop ro.boot.serialno); echo ABI=$(getprop ro.product.cpu.abi); echo MOD=$(getprop ro.product.model)')).lines
+      foreach ($pl in $propLines) {
+        if ($pl -match '^HW=(.*)$') { $hwSerial = $matches[1].Trim() }
+        elseif ($pl -match '^BHW=(.*)$') { $bootSerial = $matches[1].Trim() }
+        elseif ($pl -match '^ABI=(.*)$') { $abi = $matches[1].Trim() }
+        elseif ($pl -match '^MOD=(.*)$' -and -not $model) { $model = $matches[1].Trim() }
+      }
+      if (-not $hwSerial) { $hwSerial = $bootSerial }
+      if (-not $hwSerial -and $serial -match '^adb-([A-Za-z0-9]+)-[A-Za-z0-9]+\._adb-tls-connect\._tcp') {
+        $hwSerial = $matches[1]
+      }
+      if (-not $hwSerial -and $serial -match '^adb-([A-Za-z0-9]+)\b') {
+        $hwSerial = $matches[1]
+      }
       if (-not $model) { $model = "Android Device" }
-      $connType = if ($serial -match '^\d+\.\d+\.\d+\.\d+:\d+$' -or $serial -match '_adb-tls-connect\._tcp') { "Wi-Fi" } else { "USB" }
-      $list.Add(@{ serial = $serial; model = $model; abi = $abi; type = $connType })
+      $isMdns = ($serial -match '_adb-tls-connect\._tcp' -or $serial -match '^adb-')
+      $isIpPort = ($serial -match '^(\d+\.\d+\.\d+\.\d+|\[[0-9a-fA-F:]+\]):\d+$')
+      $connType = if ($isIpPort -or $isMdns) { "Wi-Fi" } else { "USB" }
+      $rank = if ($connType -eq "USB") { 3 } elseif ($isIpPort) { 2 } else { 1 }
+      $rawItems.Add(@{ serial = $serial; model = $model; abi = $abi; type = $connType; hwSerial = $hwSerial.ToUpperInvariant(); isMdns = $isMdns; isIpPort = $isIpPort; _rank = $rank })
     }
+  }
+  $byHwId = @{}
+  foreach ($item in $rawItems) {
+    $dedupKey = if ($item.hwSerial) { "HW:$($item.hwSerial)" } else { "SER:$($item.serial)" }
+    if (-not $byHwId.ContainsKey($dedupKey) -or $item._rank -gt $byHwId[$dedupKey]._rank) {
+      $byHwId[$dedupKey] = $item
+    }
+  }
+  # Fallback dedup: drop mDNS entry if same-model IP:Port/USB transport exists and either lacks hwSerial
+  $kept = @($byHwId.Values)
+  foreach ($v in $kept) {
+    if ($v.isMdns) {
+      $shadowed = $kept | Where-Object {
+        $_.serial -ne $v.serial -and $_._rank -gt $v._rank -and $_.model.Equals($v.model, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $_.hwSerial -or -not $v.hwSerial -or $_.hwSerial -eq $v.hwSerial)
+      } | Select-Object -First 1
+      if ($shadowed) { continue }
+    }
+    $list.Add(@{ serial = $v.serial; model = $v.model; abi = $v.abi; type = $v.type })
   }
   return $list
 }
@@ -282,12 +351,10 @@ function Read-ApkPackageName([string]$ApkPath) {
 
 function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  $paths = @((Invoke-Native $Adb @("-s", $Serial, "shell", "pm", "path", $Pkg)).lines | Where-Object { $_ -like "package:*" })
-  $basePath = ($paths | Where-Object { $_ -match '/base\.apk$' } | Select-Object -First 1)
-  if (-not $basePath) { $basePath = ($paths | Select-Object -First 1) }
-  if (-not $basePath) { return "" }
-  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", "sha256sum", $basePath.Substring(8).Trim())).text
-  if ($out -match '^([0-9a-fA-F]{64})\b') { return $matches[1].ToLowerInvariant() }
+  if ($Pkg -notmatch '^[A-Za-z0-9_.]+$') { return "" }
+  $cmd = "pm path $Pkg 2>/dev/null | sed -n 's/^package://p' | head -n 1 | xargs sha256sum 2>/dev/null"
+  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", $cmd)).text
+  if ($out -match '([0-9a-fA-F]{64})\b') { return $matches[1].ToLowerInvariant() }
   return ""
 }
 
@@ -337,12 +404,13 @@ $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
 $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
 
 function Get-PublicState {
-  $tok = Read-SavedToken
+  $tokInfo = Get-TokenInfo
   $publicBuilds = @($script:State.builds | ForEach-Object {
     @{ repo = $_.repo; run = $_.run; status = $_.status; detail = $_.detail }
   })
   return @{
-    hasToken    = [bool](-not [string]::IsNullOrWhiteSpace($tok))
+    hasToken    = [bool](-not [string]::IsNullOrWhiteSpace($tokInfo.token))
+    tokenSource = $tokInfo.source
     syncRepo    = $script:State.syncRepo
     syncPath    = $script:State.syncPath
     adbFound    = [bool](-not [string]::IsNullOrWhiteSpace($script:State.adbPath))
@@ -512,9 +580,16 @@ try {
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/settings") {
         $body = Read-JsonBody $req
+        $loginNote = ""
+        if ($body.clearToken -eq $true) {
+          Clear-SavedToken
+        }
         $rawTok = [string]$body.token
         if (-not [string]::IsNullOrWhiteSpace($rawTok)) {
-          [void](Save-TokenValue $rawTok)
+          $cleanTok = Normalize-Token $rawTok
+          $userObj = Invoke-GitHubApi -PathOrUrl "/user" -Token $cleanTok
+          [void](Save-TokenValue $cleanTok)
+          if ($userObj -and $userObj.login) { $loginNote = " Signed in as @$($userObj.login)." }
         }
         $rawRepo = ([string]$body.syncRepo).Trim()
         if ($rawRepo) {
@@ -529,7 +604,7 @@ try {
         $sp = ([string]$body.syncPath).Trim().Replace('\', '/').TrimStart('/')
         $script:State.syncPath = if ($sp) { $sp } else { "repos.conf" }
         Save-JsonMap $SyncCfgFile @{ repo = $script:State.syncRepo; path = $script:State.syncPath }
-        $script:State.status = "Settings saved."
+        $script:State.status = "Settings saved.$loginNote"
         Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/pair") {
@@ -595,6 +670,121 @@ try {
         $script:State.status = "Pushed $($script:State.repos.Count) repo(s) to $($script:State.syncRepo)/$($script:State.syncPath)."
         Send-Json $resp 200 (Get-PublicState)
       }
+      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/sync/start") {
+        $tok = Read-SavedToken
+        if (-not $tok) { throw "Save a GitHub token in Settings first." }
+        $script:State.adbPath = Find-Adb
+        $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
+        $repos = @(Resolve-Repos $tok)
+        $script:State.repos = $repos
+        $script:State.progress = 0
+        $script:State.progressMax = [Math]::Max($repos.Count, 1)
+        $existing = @{}
+        foreach ($b in $script:State.builds) { $existing[$b.repo.ToLowerInvariant()] = $b }
+        $initBuilds = New-Object System.Collections.Generic.List[hashtable]
+        foreach ($r in $repos) {
+          $k = $r.ToLowerInvariant()
+          if ($existing.ContainsKey($k)) { $initBuilds.Add($existing[$k]) }
+          else { $initBuilds.Add(@{ repo = $r; run = ""; status = "IDLE"; detail = "Queued..."; pkg = ""; sha = ""; artId = ""; apkPath = "" }) }
+        }
+        $script:State.builds = $initBuilds.ToArray()
+        $script:State.status = "Checking $($repos.Count) repo(s)..."
+        Send-Json $resp 200 @{ repos = $repos; state = (Get-PublicState) }
+      }
+      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/sync/repo") {
+        $tok = Read-SavedToken
+        if (-not $tok) { throw "Save a GitHub token in Settings first." }
+        $body = Read-JsonBody $req
+        $repo = Extract-RepoSlug ([string]$body.repo)
+        if (-not $repo) { throw "Invalid repo slug." }
+        $idx = [int]$body.index
+        $total = [Math]::Max([int]$body.total, 1)
+        $selSet = @{}
+        if ($body.selectedSerials) { foreach ($s in $body.selectedSerials) { $selSet[[string]$s] = $true } }
+        $targets = @($script:State.devices | Where-Object { $selSet.ContainsKey($_.serial) })
+        $abi = if ($targets.Count -gt 0) { $targets[0].abi } else { "" }
+
+        $entry = @{ repo = $repo; run = ""; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = ""; apkPath = "" }
+        try {
+          $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=3" -Token $tok
+          $latest = $runs.workflow_runs | Select-Object -First 1
+          if ($null -eq $latest) {
+            $entry.detail = "No workflow runs"
+          } else {
+            $entry.run = "#$($latest.run_number)"
+            if ($latest.status -ne "completed") { $entry.status = "BUILDING"; $entry.detail = "$($latest.head_branch) | $($latest.status)" }
+            elseif ($latest.conclusion -ne "success") { $entry.status = "FAILED"; $entry.detail = "$($latest.head_branch) | $($latest.conclusion)" }
+
+            $chosenRun = $null; $chosenArt = $null
+            foreach ($cand in @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)) {
+              $arts = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $tok
+              $scored = @($arts.artifacts | Where-Object { -not $_.expired } | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } | Where-Object { $_.score -gt 0 } | Sort-Object -Property score -Descending)
+              if ($scored.Count -gt 0) { $chosenRun = $cand; $chosenArt = $scored[0].art; break }
+            }
+            if ($null -eq $chosenArt) {
+              if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
+            } else {
+              $entry.run = "#$($chosenRun.run_number)"; $entry.artId = "$($chosenArt.id)"
+              $ck = "$repo|$($chosenArt.id)"
+              $apkPath = ""; $apkSha = ""; $pkg = ""
+              if ($script:ArtifactCache.ContainsKey($ck)) {
+                $c = $script:ArtifactCache[$ck]
+                if ($c.apkPath -and (Test-Path $c.apkPath)) { $apkPath = $c.apkPath; $apkSha = $c.sha; $pkg = $c.pkg }
+              }
+              if (-not $apkPath) {
+                $tmp = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
+                $zp = Join-Path $tmp "art.zip"
+                New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+                try {
+                  Invoke-WebRequest -Uri $chosenArt.archive_download_url -TimeoutSec 90 -Headers @{ "Accept" = "application/vnd.github+json"; "Authorization" = "Bearer $tok"; "User-Agent" = "ArchiveWatcher-WindowsWeb/1.0" } -OutFile $zp -UseBasicParsing
+                  $ex = Join-Path $tmp "out"
+                  [System.IO.Compression.ZipFile]::ExtractToDirectory($zp, $ex)
+                  $best = Pick-BestApk -Folder $ex -Abi $abi
+                  if ($best) {
+                    $safe = $repo -replace '[/\\:]', '_'
+                    $apkPath = Join-Path $OutDir "${safe}_run$($chosenRun.run_number)_$([IO.Path]::GetFileName($best))"
+                    Copy-Item -Path $best -Destination $apkPath -Force
+                    $apkSha = (Get-FileHash -Algorithm SHA256 -Path $apkPath).Hash.ToLowerInvariant()
+                    $pkg = Read-ApkPackageName $apkPath
+                    $script:ArtifactCache[$ck] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkg }
+                    Save-JsonMap $ArtifactCacheFile $script:ArtifactCache
+                  }
+                } finally { Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+              }
+              if ($apkPath -and (Test-Path $apkPath)) {
+                if (-not $pkg) { $pkg = Read-ApkPackageName $apkPath }
+                $entry.apkPath = $apkPath; $entry.sha = $apkSha; $entry.pkg = $pkg
+                $cmp = Compare-Build $repo $pkg $apkSha $script:State.adbPath $targets $script:InstalledDb
+                if ($entry.status -ne "BUILDING") { $entry.status = $cmp.status }
+                $entry.detail = $cmp.detail
+              }
+            }
+          }
+        } catch {
+          $entry.status = "FAILED"
+          $entry.detail = "$($_.Exception.Message)"
+        }
+
+        $updatedList = New-Object System.Collections.Generic.List[hashtable]
+        $replaced = $false
+        foreach ($b in $script:State.builds) {
+          if ($b.repo.Equals($repo, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $updatedList.Add($entry); $replaced = $true
+          } else { $updatedList.Add($b) }
+        }
+        if (-not $replaced) { $updatedList.Add($entry) }
+        $script:State.builds = $updatedList.ToArray()
+        $script:State.progressMax = $total
+        $script:State.progress = [Math]::Min($idx + 1, $total)
+        if ($script:State.progress -ge $total) {
+          $outN = @($script:State.builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
+          $sameN = @($script:State.builds | Where-Object { $_.status -eq "SAME" }).Count
+          $script:State.status = "Synced $total repo(s) | $sameN up to date | $outN ready to install"
+        } else {
+          $script:State.status = "Checked ($($script:State.progress)/$total): $repo"
+        }
+        Send-Json $resp 200 (Get-PublicState)
+      }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/sync") {
         $tok = Read-SavedToken
         if (-not $tok) { throw "Save a GitHub token in Settings first." }
@@ -615,7 +805,7 @@ try {
           $repo = $repos[$i]
           $entry = @{ repo = $repo; run = ""; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = ""; apkPath = "" }
           try {
-            $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=6" -Token $tok
+            $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=3" -Token $tok
             $latest = $runs.workflow_runs | Select-Object -First 1
             if ($null -eq $latest) { $entry.detail = "No workflow runs"; $builds.Add($entry); continue }
             $entry.run = "#$($latest.run_number)"
@@ -623,8 +813,8 @@ try {
             elseif ($latest.conclusion -ne "success") { $entry.status = "FAILED"; $entry.detail = "$($latest.head_branch) | $($latest.conclusion)" }
 
             $chosenRun = $null; $chosenArt = $null
-            foreach ($cand in @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 5)) {
-              $arts = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=30" -Token $tok
+            foreach ($cand in @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)) {
+              $arts = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $tok
               $scored = @($arts.artifacts | Where-Object { -not $_.expired } | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } | Where-Object { $_.score -gt 0 } | Sort-Object -Property score -Descending)
               if ($scored.Count -gt 0) { $chosenRun = $cand; $chosenArt = $scored[0].art; break }
             }
@@ -642,7 +832,7 @@ try {
               $zp = Join-Path $tmp "art.zip"
               New-Item -ItemType Directory -Force -Path $tmp | Out-Null
               try {
-                Invoke-WebRequest -Uri $chosenArt.archive_download_url -Headers @{ "Accept" = "application/vnd.github+json"; "Authorization" = "Bearer $tok"; "User-Agent" = "ArchiveWatcher-WindowsWeb/1.0" } -OutFile $zp -UseBasicParsing
+                Invoke-WebRequest -Uri $chosenArt.archive_download_url -TimeoutSec 90 -Headers @{ "Accept" = "application/vnd.github+json"; "Authorization" = "Bearer $tok"; "User-Agent" = "ArchiveWatcher-WindowsWeb/1.0" } -OutFile $zp -UseBasicParsing
                 $ex = Join-Path $tmp "out"
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($zp, $ex)
                 $best = Pick-BestApk -Folder $ex -Abi $abi
@@ -666,7 +856,7 @@ try {
             }
           } catch {
             $entry.status = "FAILED"
-            $entry.detail = "Sync error"
+            $entry.detail = "$($_.Exception.Message)"
           }
           $builds.Add($entry)
         }
@@ -678,6 +868,15 @@ try {
         $script:State.status = "Synced $($repos.Count) repo(s) | $sameN up to date | $outN ready to install"
         Send-Json $resp 200 (Get-PublicState)
       }
+      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/devices/disconnect") {
+        $body = Read-JsonBody $req
+        $ser = ([string]$body.serial).Trim()
+        if (-not $script:State.adbPath -or -not $ser) { throw "Missing device serial." }
+        $out = (Invoke-Native $script:State.adbPath @("disconnect", $ser)).text
+        $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
+        $script:State.status = if ($out.Trim()) { $out.Trim() } else { "Disconnected $ser." }
+        Send-Json $resp 200 (Get-PublicState)
+      }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/install-all") {
         $body = Read-JsonBody $req
         $selSet = @{}
@@ -687,24 +886,40 @@ try {
         $targets = @($script:State.devices | Where-Object { $selSet.ContainsKey($_.serial) })
         if (-not $script:State.adbPath -or $targets.Count -eq 0) { throw "Connect and check at least one ADB device." }
 
-        $ok = 0; $fail = 0
-        $pending = @($script:State.builds | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF") -and $_.apkPath -and (Test-Path $_.apkPath) })
+        $ok = 0; $fail = 0; $firstErr = ""
+        $pending = @($script:State.builds | Where-Object { ($_.status -eq "NEW" -or $_.status -eq "DIFF" -or $_.status -eq "FAILED") -and $_.apkPath -and (Test-Path $_.apkPath) })
         foreach ($item in $pending) {
+          $itemErr = ""
           foreach ($d in $targets) {
-            $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", $item.apkPath)
-            if ($ir.exitCode -eq 0) {
+            $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", "-t", $item.apkPath)
+            $outText = ($ir.text | Out-String).Trim()
+            $succeeded = ($ir.exitCode -eq 0 -and $outText -match '\bSuccess\b' -and $outText -notmatch 'Failure\s*\[')
+            if ($succeeded) {
               $ok++
               $rec = @{ pkg = $item.pkg; run = $item.run; artId = $item.artId; sha = $item.sha; apkPath = $item.apkPath }
               $script:InstalledDb["$($d.serial)|$($item.repo)"] = $rec
               $script:InstalledDb[$item.repo] = $rec
               Save-JsonMap $InstalledDbFile $script:InstalledDb
-            } else { $fail++ }
+            } else {
+              $fail++
+              $reason = if ($outText -match 'Failure\s*\[([^\]]+)\]') { $matches[1] } elseif ($outText) { ($outText -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim() } else { "exit $($ir.exitCode)" }
+              if ($reason -match 'INSTALL_FAILED_UPDATE_INCOMPATIBLE') { $reason = "$reason (signature mismatch - uninstall existing app first)" }
+              $itemErr = "Install failed on $($d.model): $reason"
+              if (-not $firstErr) { $firstErr = "$($item.repo): $itemErr" }
+            }
           }
-          $cmp = Compare-Build $item.repo $item.pkg $item.sha $script:State.adbPath $targets $script:InstalledDb
-          $item.status = $cmp.status
-          $item.detail = $cmp.detail
+          if ($itemErr) {
+            $item.status = "FAILED"
+            $item.detail = $itemErr
+          } else {
+            $cmp = Compare-Build $item.repo $item.pkg $item.sha $script:State.adbPath $targets $script:InstalledDb
+            $item.status = $cmp.status
+            $item.detail = $cmp.detail
+          }
         }
-        $script:State.status = "Install All complete | $ok succeeded, $fail failed across $($targets.Count) device(s)."
+        $summary = "Install All complete | $ok succeeded, $fail failed across $($targets.Count) device(s)."
+        if ($firstErr) { $summary = "$summary $firstErr" }
+        $script:State.status = $summary
         Send-Json $resp 200 (Get-PublicState)
       }
       else {

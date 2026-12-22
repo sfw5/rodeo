@@ -78,18 +78,13 @@ jobs:
         run: |
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ]; then
             printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > my-upload-key.jks
+            echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
           else
             rm -f my-upload-key.jks
-            keytool -genkeypair -noprompt -keystore my-upload-key.jks \
-              -storepass android -alias upload -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Archive Watcher CI,O=ArchiveWatcher,C=US"
-            echo "STORE_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
+            echo "No UPLOAD_KEYSTORE_BASE64 secret set; falling back to debug.keystore for consistent in-place updates."
           fi
-          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
 
       - name: Build Release APK
         run: ./gradlew assembleRelease --stacktrace
