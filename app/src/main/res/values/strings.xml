@@ -30,5 +30,7 @@
     <string name="widget_preview_badge_building">65%</string>
     <string name="widget_preview_detail_building">#18 main · Building APK…</string>
     <string name="notif_channel_sync_name">GitHub Assistant Monitor</string>
-    <string name="notif_channel_sync_desc">Silent background build sync</string>
+    <string name="notif_channel_sync_desc">Live background monitoring and build artifact downloads</string>
+    <string name="notif_channel_builds_name">Build &amp; Install Alerts</string>
+    <string name="notif_channel_builds_desc">Notifications for passing builds, ready-to-install APKs, and completed installs</string>
 </resources>

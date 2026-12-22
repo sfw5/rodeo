@@ -109,7 +109,7 @@ data class WidgetSnapshot(
 data class WidgetConfig(
   val trackedRepos: List<String> = emptyList(),
   val githubToken: String = "",
-  val notificationsEnabled: Boolean = false,
+  val notificationsEnabled: Boolean = true,
   val autoDownloadEnabled: Boolean = true,
   val autoInstallEnabled: Boolean = true,
   val pollIntervalSeconds: Int = 30,
@@ -158,7 +158,7 @@ object WidgetSyncEngine {
     return WidgetConfig(
       trackedRepos = repos,
       githubToken = normalizeToken(prefs.getString(KEY_TOKEN, "") ?: ""),
-      notificationsEnabled = false,
+      notificationsEnabled = prefs.getBoolean(KEY_NOTIFS, true),
       autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
@@ -438,6 +438,8 @@ object WidgetSyncEngine {
         ) {
           if (allowAutoDownload && cfg.autoDownloadEnabled && markRunIfNew(appCtx, KEY_AUTO_DOWNLOADED_RUNS, slug, item.runId)) {
             toAutoDownload.add(item)
+          } else if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
+            WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, item)
           }
         }
       }.onFailure { err ->
@@ -611,15 +613,20 @@ object WidgetSyncEngine {
         )
       updateRepoItem(appCtx, stagedItem)
 
-      if (bestApk != null && triggerAutoInstall) {
-        _events.tryEmit(
-          AssistantEvent.ReadyForAutoInstall(
-            repoSlug = stagedItem.repoSlug,
-            apkPath = bestApk.absolutePath,
-            folderPath = extractedFolderPath,
-            runNumber = stagedItem.runNumber,
-          ),
-        )
+      if (bestApk != null) {
+        if (cfg.notificationsEnabled) {
+          WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
+        }
+        if (triggerAutoInstall) {
+          _events.tryEmit(
+            AssistantEvent.ReadyForAutoInstall(
+              repoSlug = stagedItem.repoSlug,
+              apkPath = bestApk.absolutePath,
+              folderPath = extractedFolderPath,
+              runNumber = stagedItem.runNumber,
+            ),
+          )
+        }
       }
       stagedItem
     }.getOrElse { err ->
@@ -660,6 +667,10 @@ object WidgetSyncEngine {
         apkPackageName = matched.apkPackageName.ifBlank { packageName },
       )
     updateRepoItem(appCtx, updated)
+
+    if (loadConfig(appCtx).notificationsEnabled) {
+      WidgetNotificationHelper.showInstalledNotification(appCtx, packageName, matched.repoSlug)
+    }
     _events.tryEmit(AssistantEvent.PackageInstalled(matched.repoSlug, packageName))
   }
 

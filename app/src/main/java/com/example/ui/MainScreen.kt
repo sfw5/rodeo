@@ -135,6 +135,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
           SettingsTab(
             state = state,
             onSaveToken = viewModel::saveAndVerifyToken,
+            onToggleNotifications = viewModel::setNotificationsEnabled,
+            onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onClearUsedZips = viewModel::clearUsedZips,
             onMessage = viewModel::emitMessage,
