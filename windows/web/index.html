@@ -1,0 +1,725 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Windows APK Manager — Archive Watcher</title>
+  <style>
+    :root {
+      --bg: #0f131a;
+      --surface: #171d27;
+      --surface-2: #1f2735;
+      --border: #2c3749;
+      --text: #ecf0f6;
+      --muted: #98a6bb;
+      --primary: #5aa9ff;
+      --primary-bg: #1e4273;
+      --success: #48c986;
+      --success-bg: #163726;
+      --warn: #f5b848;
+      --warn-bg: #3b2d12;
+      --danger: #f26c6c;
+      --danger-bg: #3d1a1a;
+      --radius: 12px;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      height: 100%;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    button {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+    }
+    button:hover:not(:disabled) {
+      border-color: var(--primary);
+      background: #263144;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    button.primary {
+      background: var(--primary-bg);
+      border-color: #356bb3;
+    }
+    button.primary:hover:not(:disabled) {
+      background: #27538e;
+    }
+    button.install-all {
+      background: #1f7a4b;
+      border-color: #2c9f64;
+      padding: 10px 20px;
+      font-size: 14px;
+    }
+    button.install-all:hover:not(:disabled) {
+      background: #259159;
+    }
+    main {
+      flex: 1;
+      max-width: 1120px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 18px 20px 104px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--primary);
+      text-transform: uppercase;
+    }
+    .device-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 10px;
+    }
+    .device-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .device-item input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--primary);
+      cursor: pointer;
+    }
+    .device-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .device-name {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .device-sub {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, Consolas, monospace;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .empty-msg {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 10px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    th {
+      text-align: left;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 11px 10px;
+      border-bottom: 1px solid #222a38;
+      font-size: 13px;
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      letter-spacing: 0.04em;
+    }
+    .badge.same { background: var(--success-bg); color: var(--success); }
+    .badge.new, .badge.diff { background: var(--warn-bg); color: var(--warn); }
+    .badge.failed { background: var(--danger-bg); color: var(--danger); }
+    .badge.building { background: var(--primary-bg); color: var(--primary); }
+    .badge.idle { background: var(--surface-2); color: var(--muted); }
+    .bottom-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .status-wrap {
+      flex: 1;
+      min-width: 0;
+    }
+    .progress-track {
+      height: 6px;
+      background: var(--surface-2);
+      border-radius: 99px;
+      overflow: hidden;
+      margin-bottom: 6px;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--primary);
+      transition: width 0.18s;
+    }
+    .status-text {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 12, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 20;
+    }
+    .backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      width: 100%;
+      max-width: 440px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal h2 { margin: 0; font-size: 16px; }
+    .modal p { margin: 0; font-size: 12px; color: var(--muted); }
+    .row { display: flex; gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    .field label { font-size: 11px; color: var(--muted); }
+    input[type="text"], input[type="password"] {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      width: 100%;
+    }
+    pre.console {
+      margin: 0;
+      padding: 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 11px;
+      color: var(--muted);
+      max-height: 110px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 4px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Windows APK Manager</h1>
+      <p>Shared Archive Watcher · Exact SHA-256 ADB Push</p>
+    </div>
+    <div class="toolbar">
+      <button id="btnSync" class="primary">Sync Builds</button>
+      <button id="btnPull">Pull Repos</button>
+      <button id="btnPush">Push Repos</button>
+      <button id="btnSettings">Settings</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <div class="section-head">
+        <span class="section-title">Target Devices (Check to Install)</span>
+        <div class="toolbar">
+          <button id="btnToggleAll">Select All / None</button>
+          <button id="btnRefreshDevices">Refresh Devices</button>
+          <button id="btnPair" class="primary">Pair Device</button>
+        </div>
+      </div>
+      <div id="deviceList" class="device-list"></div>
+      <div id="deviceEmpty" class="empty-msg" style="display:none;"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <span class="section-title">Live Repos &amp; Install Status</span>
+        <span id="repoCount" class="mono">0 repos</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Repository</th>
+              <th>Run</th>
+              <th>Status</th>
+              <th>Device Check (SHA-256)</th>
+            </tr>
+          </thead>
+          <tbody id="buildRows"></tbody>
+        </table>
+      </div>
+      <div id="buildEmpty" class="empty-msg">Click Sync Builds to fetch the latest passing GitHub Actions APK builds and compare them with your checked device(s).</div>
+    </section>
+  </main>
+
+  <div class="bottom-bar">
+    <div class="status-wrap">
+      <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+      <div id="statusText" class="status-text">Ready.</div>
+    </div>
+    <button id="btnInstallAll" class="install-all" disabled>Install All (0)</button>
+  </div>
+
+  <!-- Device Pairing Modal -->
+  <div id="pairModal" class="backdrop" role="dialog" aria-modal="true" aria-label="Device Pairing">
+    <div class="modal">
+      <h2>Device Pairing (Wireless ADB)</h2>
+      <p>On your phone: Settings → Developer options → Wireless debugging → Pair device with pairing code.</p>
+      <div class="row">
+        <div class="field" style="flex:2;">
+          <label for="pairHost">Phone IP Address</label>
+          <input id="pairHost" type="text" placeholder="192.168.1.42" />
+        </div>
+        <div class="field">
+          <label for="pairPort">Pairing Port</label>
+          <input id="pairPort" type="text" placeholder="37123" />
+        </div>
+        <div class="field">
+          <label for="pairCode">Code</label>
+          <input id="pairCode" type="text" placeholder="123456" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="connectPort">Connect Port (from main Wireless debugging screen)</label>
+        <input id="connectPort" type="text" placeholder="41234" />
+      </div>
+      <pre id="pairOutput" class="console">Waiting for pairing details…</pre>
+      <div class="modal-actions">
+        <button id="btnDoPair" class="primary">Pair &amp; Connect</button>
+        <button id="btnDoConnect">Connect Only</button>
+        <button id="btnClosePair">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="backdrop" role="dialog" aria-modal="true" aria-label="Settings">
+    <div class="modal">
+      <h2>Settings — GitHub &amp; Shared Repo</h2>
+      <p id="tokenHint">Token is stored locally on Windows and never returned to the browser.</p>
+      <div class="field">
+        <label for="cfgToken">GitHub Personal Access Token (leave blank to keep saved)</label>
+        <input id="cfgToken" type="password" placeholder="ghp_..." />
+      </div>
+      <div class="field">
+        <label for="cfgRepo">Shared Sync Repository (owner/repo)</label>
+        <input id="cfgRepo" type="text" placeholder="owner/archive-watcher-config" />
+      </div>
+      <div class="field">
+        <label for="cfgPath">Shared Config Path</label>
+        <input id="cfgPath" type="text" value="repos.conf" />
+      </div>
+      <div class="modal-actions">
+        <button id="btnSaveSettings" class="primary">Save</button>
+        <button id="btnCloseSettings">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      devices: [],
+      builds: [],
+      selectedSerials: new Set(),
+      initializedSelection: false,
+      hasToken: false,
+      syncRepo: "",
+      syncPath: "repos.conf",
+      adbFound: false,
+      busy: false,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    async function api(path, method = "GET", body = null) {
+      const opts = { method, headers: { "X-Requested-With": "ArchiveWatcher" } };
+      if (body !== null) {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function applyState(data) {
+      state.hasToken = Boolean(data.hasToken);
+      state.syncRepo = data.syncRepo || "";
+      state.syncPath = data.syncPath || "repos.conf";
+      state.adbFound = Boolean(data.adbFound);
+      state.devices = Array.isArray(data.devices) ? data.devices : [];
+      state.builds = Array.isArray(data.builds) ? data.builds : [];
+      state.busy = Boolean(data.busy);
+
+      if (!state.initializedSelection && state.devices.length > 0) {
+        state.devices.forEach((d) => state.selectedSerials.add(d.serial));
+        state.initializedSelection = true;
+      } else {
+        const alive = new Set(state.devices.map((d) => d.serial));
+        for (const s of [...state.selectedSerials]) {
+          if (!alive.has(s)) state.selectedSerials.delete(s);
+        }
+      }
+
+      $("statusText").textContent = data.status || "Ready.";
+      const pct = data.progressMax > 0 ? Math.min(100, Math.round((data.progress / data.progressMax) * 100)) : 0;
+      $("progressFill").style.width = `${pct}%`;
+
+      renderDevices();
+      renderBuilds();
+      updateButtons();
+    }
+
+    function renderDevices() {
+      const list = $("deviceList");
+      const empty = $("deviceEmpty");
+      list.textContent = "";
+
+      if (!state.adbFound) {
+        empty.style.display = "block";
+        empty.textContent = "adb.exe not found — install Android SDK Platform Tools and click Refresh Devices.";
+        return;
+      }
+      if (state.devices.length === 0) {
+        empty.style.display = "block";
+        empty.textContent = "No ADB devices connected — plug in USB or click Pair Device.";
+        return;
+      }
+      empty.style.display = "none";
+
+      for (const dev of state.devices) {
+        const label = document.createElement("label");
+        label.className = "device-item";
+
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = state.selectedSerials.has(dev.serial);
+        cb.addEventListener("change", () => {
+          if (cb.checked) state.selectedSerials.add(dev.serial);
+          else state.selectedSerials.delete(dev.serial);
+          updateButtons();
+        });
+
+        const meta = document.createElement("div");
+        meta.className = "device-meta";
+
+        const name = document.createElement("div");
+        name.className = "device-name";
+        name.textContent = `${dev.model} [${dev.type}]`;
+
+        const sub = document.createElement("div");
+        sub.className = "device-sub";
+        sub.textContent = dev.abi ? `${dev.serial} · ${dev.abi}` : dev.serial;
+
+        meta.appendChild(name);
+        meta.appendChild(sub);
+        label.appendChild(cb);
+        label.appendChild(meta);
+        list.appendChild(label);
+      }
+    }
+
+    function renderBuilds() {
+      const tbody = $("buildRows");
+      const empty = $("buildEmpty");
+      tbody.textContent = "";
+      $("repoCount").textContent = `${state.builds.length} repo${state.builds.length === 1 ? "" : "s"}`;
+
+      if (state.builds.length === 0) {
+        empty.style.display = "block";
+        return;
+      }
+      empty.style.display = "none";
+
+      for (const b of state.builds) {
+        const tr = document.createElement("tr");
+
+        const tdRepo = document.createElement("td");
+        tdRepo.textContent = b.repo || "";
+        tdRepo.style.fontWeight = "600";
+
+        const tdRun = document.createElement("td");
+        tdRun.className = "mono";
+        tdRun.textContent = b.run || "—";
+
+        const tdStatus = document.createElement("td");
+        const badge = document.createElement("span");
+        const st = String(b.status || "IDLE").toLowerCase();
+        badge.className = `badge ${st}`;
+        badge.textContent = b.status || "IDLE";
+        tdStatus.appendChild(badge);
+
+        const tdDetail = document.createElement("td");
+        tdDetail.className = "mono";
+        tdDetail.textContent = b.detail || "";
+
+        tr.appendChild(tdRepo);
+        tr.appendChild(tdRun);
+        tr.appendChild(tdStatus);
+        tr.appendChild(tdDetail);
+        tbody.appendChild(tr);
+      }
+    }
+
+    function updateButtons() {
+      const outdated = state.builds.filter((b) => b.status === "NEW" || b.status === "DIFF").length;
+      const devCount = state.selectedSerials.size;
+      const installBtn = $("btnInstallAll");
+
+      $("btnSync").disabled = state.busy;
+      $("btnPull").disabled = state.busy;
+      $("btnPush").disabled = state.busy;
+      $("btnRefreshDevices").disabled = state.busy;
+      $("btnPair").disabled = state.busy;
+
+      if (state.busy) {
+        installBtn.disabled = true;
+        installBtn.textContent = "Working…";
+      } else if (outdated > 0 && devCount > 0) {
+        installBtn.disabled = false;
+        installBtn.textContent = `Install All (${outdated}) → ${devCount} device${devCount === 1 ? "" : "s"}`;
+      } else if (outdated > 0) {
+        installBtn.disabled = true;
+        installBtn.textContent = `Select device(s) to install (${outdated})`;
+      } else {
+        installBtn.disabled = true;
+        installBtn.textContent = "Install All (0)";
+      }
+    }
+
+    async function refreshState() {
+      try {
+        applyState(await api("/api/state"));
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    }
+
+    $("btnRefreshDevices").addEventListener("click", async () => {
+      try {
+        applyState(await api("/api/devices", "POST", {}));
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
+
+    $("btnToggleAll").addEventListener("click", () => {
+      const allChecked = state.devices.length > 0 && state.selectedSerials.size === state.devices.length;
+      state.selectedSerials.clear();
+      if (!allChecked) state.devices.forEach((d) => state.selectedSerials.add(d.serial));
+      renderDevices();
+      updateButtons();
+    });
+
+    $("btnSync").addEventListener("click", async () => {
+      if (!state.hasToken) {
+        openSettings();
+        return;
+      }
+      state.busy = true;
+      updateButtons();
+      $("statusText").textContent = "Syncing GitHub Actions builds & comparing SHA-256…";
+      try {
+        applyState(await api("/api/sync", "POST", { selectedSerials: [...state.selectedSerials] }));
+      } catch (err) {
+        $("statusText").textContent = `Sync failed: ${err.message}`;
+        state.busy = false;
+        updateButtons();
+      }
+    });
+
+    $("btnInstallAll").addEventListener("click", async () => {
+      if (state.selectedSerials.size === 0) return;
+      state.busy = true;
+      updateButtons();
+      $("statusText").textContent = "Installing outdated APKs to selected device(s)…";
+      try {
+        applyState(await api("/api/install-all", "POST", { selectedSerials: [...state.selectedSerials] }));
+      } catch (err) {
+        $("statusText").textContent = `Install failed: ${err.message}`;
+        state.busy = false;
+        updateButtons();
+      }
+    });
+
+    $("btnPull").addEventListener("click", async () => {
+      if (!state.hasToken || !state.syncRepo) { openSettings(); return; }
+      try {
+        applyState(await api("/api/shared/pull", "POST", {}));
+      } catch (err) {
+        $("statusText").textContent = `Pull failed: ${err.message}`;
+      }
+    });
+
+    $("btnPush").addEventListener("click", async () => {
+      if (!state.hasToken || !state.syncRepo) { openSettings(); return; }
+      try {
+        applyState(await api("/api/shared/push", "POST", {}));
+      } catch (err) {
+        $("statusText").textContent = `Push failed: ${err.message}`;
+      }
+    });
+
+    $("btnPair").addEventListener("click", () => $("pairModal").classList.add("open"));
+    $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("open"));
+
+    $("btnDoPair").addEventListener("click", async () => {
+      const host = $("pairHost").value.trim();
+      const pairPort = $("pairPort").value.trim();
+      const code = $("pairCode").value.trim();
+      const connectPort = $("connectPort").value.trim();
+      $("pairOutput").textContent = "Pairing…";
+      try {
+        const res = await api("/api/pair", "POST", { host, pairPort, code, connectPort });
+        $("pairOutput").textContent = res.output || "Done.";
+        applyState(res.state);
+      } catch (err) {
+        $("pairOutput").textContent = err.message;
+      }
+    });
+
+    $("btnDoConnect").addEventListener("click", async () => {
+      const host = $("pairHost").value.trim();
+      const connectPort = $("connectPort").value.trim();
+      $("pairOutput").textContent = "Connecting…";
+      try {
+        const res = await api("/api/connect", "POST", { host, connectPort });
+        $("pairOutput").textContent = res.output || "Done.";
+        applyState(res.state);
+      } catch (err) {
+        $("pairOutput").textContent = err.message;
+      }
+    });
+
+    function openSettings() {
+      $("cfgToken").value = "";
+      $("cfgRepo").value = state.syncRepo;
+      $("cfgPath").value = state.syncPath || "repos.conf";
+      $("tokenHint").textContent = state.hasToken
+        ? "A GitHub token is already saved locally. Leave blank to keep it."
+        : "Enter a GitHub Personal Access Token (repo scope) to sync builds.";
+      $("settingsModal").classList.add("open");
+    }
+
+    $("btnSettings").addEventListener("click", openSettings);
+    $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.remove("open"));
+
+    $("btnSaveSettings").addEventListener("click", async () => {
+      try {
+        const payload = {
+          token: $("cfgToken").value.trim(),
+          syncRepo: $("cfgRepo").value.trim(),
+          syncPath: $("cfgPath").value.trim() || "repos.conf",
+        };
+        applyState(await api("/api/settings", "POST", payload));
+        $("settingsModal").classList.remove("open");
+      } catch (err) {
+        $("statusText").textContent = err.message;
+      }
+    });
+
+    refreshState();
+  </script>
+</body>
+</html>
