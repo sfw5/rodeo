@@ -1,0 +1,660 @@
+package com.example.ui
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.InstallMobile
+import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.engine.FormatUtils
+import com.example.ui.theme.LocalStatusColors
+import com.example.widget.RepoWidgetItem
+import com.example.widget.WidgetRepoStage
+import java.io.File
+
+private val POLL_OPTIONS = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
+
+@Composable
+fun BuildsTab(
+  state: ZipUiState,
+  onSyncNow: () -> Unit,
+  onToggleMonitor: () -> Unit,
+  onSetAutoDownload: (Boolean) -> Unit,
+  onSetAutoInstall: (Boolean) -> Unit,
+  onSetPollInterval: (Int) -> Unit,
+  onAddRepo: (String) -> Unit,
+  onRemoveRepo: (String) -> Unit,
+  onDownloadRepo: (String) -> Unit,
+  onDownloadAllReady: () -> Unit,
+  onInstallApk: (File) -> Unit,
+  onOpenInstallPermission: () -> Unit,
+  onMessage: (String) -> Unit,
+) {
+  val context = LocalContext.current
+  val statusColors = LocalStatusColors.current
+  var repoInput by remember { mutableStateOf("") }
+
+  val readyToInstallItems =
+    remember(state.widgetSnapshot.repos) {
+      state.widgetSnapshot.repos.filter {
+        it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()
+      }
+    }
+
+  LazyColumn(
+    modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
+    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+    verticalArrangement = Arrangement.spacedBy(14.dp),
+  ) {
+    // Header
+    item {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Box(
+              modifier =
+                Modifier.size(8.dp)
+                  .clip(CircleShape)
+                  .background(
+                    when {
+                      state.widgetSnapshot.isSyncing -> statusColors.active
+                      state.isMonitorRunning -> statusColors.success
+                      else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                  ),
+            )
+            Text(
+              text = if (state.isMonitorRunning) "AUTO-MONITOR LIVE" else "GITHUB ASSISTANT",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+          Spacer(modifier = Modifier.height(2.dp))
+          Text(
+            text = "Builds",
+            style = MaterialTheme.typography.displaySmall,
+            color = MaterialTheme.colorScheme.onBackground,
+          )
+        }
+
+        FilledTonalButton(
+          onClick = onSyncNow,
+          enabled = !state.widgetSnapshot.isSyncing,
+          modifier = Modifier.height(48.dp).testTag("sync_builds_button"),
+        ) {
+          if (state.widgetSnapshot.isSyncing) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+          } else {
+            Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+          }
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Sync", maxLines = 1)
+        }
+      }
+    }
+
+    // Unknown Sources Permission Banner (only when not granted yet)
+    if (!state.canInstallPackages) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = MaterialTheme.shapes.large,
+          color = statusColors.warningContainer,
+          border = BorderStroke(1.dp, statusColors.warning.copy(alpha = 0.45f)),
+        ) {
+          Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Security,
+              contentDescription = null,
+              tint = statusColors.warning,
+              modifier = Modifier.size(22.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Allow Package Installs",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Enable 'Install unknown apps' once so ready builds install with one tap.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            FilledTonalButton(
+              onClick = onOpenInstallPermission,
+              modifier = Modifier.height(48.dp).testTag("allow_installs_banner_button"),
+            ) {
+              Text("Allow", maxLines = 1)
+            }
+          }
+        }
+      }
+    }
+
+    // Automation Control Card
+    item {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 2.dp,
+      ) {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(
+                Brush.linearGradient(
+                  listOf(
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    MaterialTheme.colorScheme.surface,
+                  ),
+                ),
+              )
+              .padding(16.dp),
+        ) {
+          Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                  text = state.widgetSnapshot.summaryText,
+                  style = MaterialTheme.typography.titleMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                val updated =
+                  if (state.widgetSnapshot.updatedAt > 0L) {
+                    "Last synced ${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)}"
+                  } else {
+                    "Add repos below to track GitHub Actions"
+                  }
+                Text(
+                  text = updated,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+
+              if (state.isMonitorRunning) {
+                OutlinedButton(
+                  onClick = onToggleMonitor,
+                  colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
+                  modifier = Modifier.height(48.dp).testTag("toggle_monitor_button"),
+                ) {
+                  Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Stop", maxLines = 1)
+                }
+              } else {
+                Button(
+                  onClick = onToggleMonitor,
+                  modifier = Modifier.height(48.dp).testTag("toggle_monitor_button"),
+                ) {
+                  Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Auto-Watch", maxLines = 1)
+                }
+              }
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Auto-download passing builds",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Automatically fetch & unzip APK artifacts",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = state.widgetConfig.autoDownloadEnabled,
+                onCheckedChange = onSetAutoDownload,
+                modifier = Modifier.testTag("auto_download_toggle"),
+              )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = "Auto-launch Package Installer",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Prompt install immediately when an APK finishes extracting",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = state.widgetConfig.autoInstallEnabled,
+                onCheckedChange = onSetAutoInstall,
+                modifier = Modifier.testTag("auto_install_toggle"),
+              )
+            }
+
+            Row(
+              modifier = Modifier.horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "CHECK:",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              POLL_OPTIONS.forEach { (sec, label) ->
+                FilterChip(
+                  selected = state.widgetConfig.pollIntervalSeconds == sec,
+                  onClick = { onSetPollInterval(sec) },
+                  label = { Text(label) },
+                  modifier = Modifier.testTag("poll_chip_$sec"),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Highlighted Ready to Install Queue
+    if (readyToInstallItems.isNotEmpty()) {
+      item {
+        Text(
+          text = "READY TO INSTALL (${readyToInstallItems.size})",
+          style = MaterialTheme.typography.labelSmall,
+          color = statusColors.success,
+        )
+      }
+      items(readyToInstallItems, key = { "ready_${it.repoSlug}" }) { item ->
+        ReadyToInstallCard(
+          item = item,
+          onInstall = { onInstallApk(File(item.stagedApkPath)) },
+        )
+      }
+    }
+
+    // Tracked Repos Header + Add Box
+    item {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "TRACKED REPOS (${state.widgetConfig.trackedRepos.size})",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            if (state.widgetSnapshot.readyToDownloadCount > 0) {
+              TextButton(
+                onClick = onDownloadAllReady,
+                modifier = Modifier.height(48.dp).testTag("download_all_builds_button"),
+              ) {
+                Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Download All (${state.widgetSnapshot.readyToDownloadCount})")
+              }
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedTextField(
+              value = repoInput,
+              onValueChange = { repoInput = it },
+              label = { Text("owner/repo or GitHub URL") },
+              singleLine = true,
+              modifier = Modifier.weight(1f).testTag("add_repo_input"),
+            )
+            FilledTonalButton(
+              onClick = {
+                val trimmed = repoInput.trim()
+                if (trimmed.isNotEmpty()) {
+                  onAddRepo(trimmed)
+                  repoInput = ""
+                }
+              },
+              modifier = Modifier.height(52.dp).testTag("add_repo_button"),
+            ) {
+              Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Add")
+            }
+          }
+
+          if (!state.widgetSnapshot.lastError.isNullOrBlank()) {
+            Surface(
+              shape = MaterialTheme.shapes.small,
+              color = statusColors.errorContainer,
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text = state.widgetSnapshot.lastError,
+                style = MaterialTheme.typography.bodySmall,
+                color = statusColors.error,
+                modifier = Modifier.padding(10.dp),
+              )
+            }
+          }
+        }
+      }
+    }
+
+    if (state.widgetSnapshot.repos.isEmpty()) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = MaterialTheme.shapes.medium,
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Text(
+            text = "Add any GitHub repository above (e.g. owner/app). GitHub Assistant watches its Actions builds, downloads passing APKs automatically, and lets you install with one tap.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(18.dp),
+          )
+        }
+      }
+    } else {
+      items(state.widgetSnapshot.repos, key = { it.repoSlug }) { item ->
+        RepoBuildStatusCard(
+          item = item,
+          onDownload = { onDownloadRepo(item.repoSlug) },
+          onInstall = {
+            if (item.stagedApkPath.isNotBlank()) onInstallApk(File(item.stagedApkPath))
+          },
+          onOpenLogs = {
+            if (item.htmlUrl.isNotBlank()) {
+              runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.htmlUrl)))
+              }.onFailure { onMessage("No browser available") }
+            }
+          },
+          onRemove = { onRemoveRepo(item.repoSlug) },
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun ReadyToInstallCard(
+  item: RepoWidgetItem,
+  onInstall: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.large,
+    color = statusColors.successContainer,
+    border = BorderStroke(1.dp, statusColors.success.copy(alpha = 0.45f)),
+  ) {
+    Row(
+      modifier = Modifier.padding(14.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text = item.repoSlug,
+          style = MaterialTheme.typography.titleMedium,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        val pkgLine =
+          buildList {
+            if (item.runNumber > 0) add("#${item.runNumber}")
+            if (item.apkVersionName.isNotBlank()) add("v${item.apkVersionName}")
+            if (item.apkPackageName.isNotBlank()) add(item.apkPackageName)
+          }.joinToString(" · ")
+        Text(
+          text = pkgLine.ifBlank { File(item.stagedApkPath).name },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Button(
+        onClick = onInstall,
+        modifier = Modifier.height(48.dp).testTag("ready_install_${item.repoSlug}"),
+      ) {
+        Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text("Install", maxLines = 1)
+      }
+    }
+  }
+}
+
+@Composable
+private fun RepoBuildStatusCard(
+  item: RepoWidgetItem,
+  onDownload: () -> Unit,
+  onInstall: () -> Unit,
+  onOpenLogs: () -> Unit,
+  onRemove: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  val accent =
+    when (item.stage) {
+      WidgetRepoStage.STAGED, WidgetRepoStage.READY, WidgetRepoStage.INSTALLED -> statusColors.success
+      WidgetRepoStage.BUILDING, WidgetRepoStage.DOWNLOADING -> statusColors.active
+      WidgetRepoStage.QUEUED -> statusColors.warning
+      WidgetRepoStage.FAILED -> statusColors.error
+      WidgetRepoStage.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = MaterialTheme.shapes.medium,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+      Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(
+            text = item.repoSlug,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+          if (item.workflowTitle.isNotBlank()) {
+            Text(
+              text = item.workflowTitle,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        Surface(
+          shape = MaterialTheme.shapes.small,
+          color = MaterialTheme.colorScheme.surfaceVariant,
+        ) {
+          Text(
+            text = item.badgeText,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+          )
+        }
+        IconButton(
+          onClick = onRemove,
+          modifier = Modifier.testTag("remove_repo_${item.repoSlug}"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Close,
+            contentDescription = "Remove ${item.repoSlug}",
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+
+      LinearProgressIndicator(
+        progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
+        color = accent,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+      )
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Text(
+          text = item.detailText,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f).padding(end = 8.dp),
+        )
+        when {
+          item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() -> {
+            Button(
+              onClick = onInstall,
+              modifier = Modifier.height(48.dp).testTag("install_repo_${item.repoSlug}"),
+            ) {
+              Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Install", maxLines = 1)
+            }
+          }
+
+          item.stage == WidgetRepoStage.INSTALLED && item.stagedApkPath.isNotBlank() -> {
+            OutlinedButton(
+              onClick = onInstall,
+              modifier = Modifier.height(48.dp).testTag("reinstall_repo_${item.repoSlug}"),
+            ) {
+              Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Reinstall", maxLines = 1)
+            }
+          }
+
+          item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() -> {
+            FilledTonalButton(
+              onClick = onDownload,
+              modifier = Modifier.height(48.dp).testTag("download_repo_${item.repoSlug}"),
+            ) {
+              Icon(Icons.Outlined.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Download", maxLines = 1)
+            }
+          }
+
+          item.htmlUrl.isNotBlank() -> {
+            TextButton(
+              onClick = onOpenLogs,
+              modifier = Modifier.height(48.dp).testTag("logs_repo_${item.repoSlug}"),
+            ) {
+              Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Logs", maxLines = 1)
+            }
+          }
+        }
+      }
+    }
+  }
+}

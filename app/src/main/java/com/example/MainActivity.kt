@@ -28,8 +28,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    viewModel.refreshWidgetStateFromDisk()
-    viewModel.refreshFolders()
+    viewModel.onAppResumed()
   }
 
   override fun onNewIntent(intent: Intent) {
@@ -40,14 +39,18 @@ class MainActivity : ComponentActivity() {
 
   private fun handleIncomingIntent(intent: Intent?) {
     if (intent == null) return
+    val installApkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH)
     val stagedFolder = intent.getStringExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH)
     if (!stagedFolder.isNullOrBlank()) {
-      viewModel.focusExtractedFolder(stagedFolder)
+      viewModel.refreshLocalStorage()
+    }
+    if (!installApkPath.isNullOrBlank()) {
+      viewModel.installApkByPath(installApkPath)
       return
     }
     if (intent.action == Intent.ACTION_VIEW) {
       val uri = intent.data ?: return
-      viewModel.extractZip(uri)
+      viewModel.extractZip(uri, autoLaunchInstall = true)
     }
   }
 }

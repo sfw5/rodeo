@@ -78,7 +78,7 @@ private fun BuildProgressWidgetContent(
   val onPrimary = ColorProvider(day = Color(0xFFFFFFFF), night = Color(0xFF0A1114))
 
   val orderedRepos = WidgetSyncEngine.sortReposForProductivity(snapshot.repos)
-  val readyCount = snapshot.readyCount
+  val readyDownloadCount = snapshot.readyToDownloadCount
 
   Column(
     modifier =
@@ -88,7 +88,6 @@ private fun BuildProgressWidgetContent(
         .widgetContainerCorner()
         .padding(12.dp),
   ) {
-    // Header Row
     Row(
       modifier = GlanceModifier.fillMaxWidth().padding(bottom = 8.dp),
       verticalAlignment = Alignment.CenterVertically,
@@ -99,7 +98,7 @@ private fun BuildProgressWidgetContent(
             .clickable(actionStartActivity(openAppIntent(context))),
       ) {
         Text(
-          text = "BUILD PROGRESS",
+          text = "GITHUB ASSISTANT",
           style = TextStyle(color = emerald, fontSize = 11.sp, fontWeight = FontWeight.Bold),
           maxLines = 1,
         )
@@ -117,7 +116,7 @@ private fun BuildProgressWidgetContent(
         )
       }
 
-      if (readyCount > 0) {
+      if (readyDownloadCount > 0) {
         Spacer(modifier = GlanceModifier.width(6.dp))
         Row(
           modifier =
@@ -140,7 +139,7 @@ private fun BuildProgressWidgetContent(
           )
           Spacer(modifier = GlanceModifier.width(4.dp))
           Text(
-            text = if (readyCount == 1) "Get" else "All ($readyCount)",
+            text = if (readyDownloadCount == 1) "Get" else "All ($readyDownloadCount)",
             style = TextStyle(color = onPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold),
             maxLines = 1,
           )
@@ -189,18 +188,18 @@ private fun BuildProgressWidgetContent(
           )
           Spacer(modifier = GlanceModifier.height(4.dp))
           Text(
-            text = "Tap to add GitHub repos or extract a .zip",
+            text = "Tap to add GitHub repos",
             style = TextStyle(color = textMuted, fontSize = 11.sp),
             maxLines = 1,
           )
         }
       }
     } else {
-      LazyColumn(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
+      LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
         items(orderedRepos, itemId = { it.repoSlug.hashCode().toLong() }) { item ->
           val accent =
             when (item.stage) {
-              WidgetRepoStage.STAGED, WidgetRepoStage.READY -> emerald
+              WidgetRepoStage.STAGED, WidgetRepoStage.READY, WidgetRepoStage.INSTALLED -> emerald
               WidgetRepoStage.BUILDING, WidgetRepoStage.DOWNLOADING -> cyan
               WidgetRepoStage.QUEUED -> amber
               WidgetRepoStage.FAILED -> errorColor
@@ -209,8 +208,8 @@ private fun BuildProgressWidgetContent(
 
           val cardClickAction =
             when {
-              item.stage == WidgetRepoStage.STAGED && item.stagedFolderPath.isNotBlank() ->
-                actionStartActivity(openStagedFolderIntent(context, item.stagedFolderPath))
+              item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
+                actionStartActivity(installApkIntent(context, item.stagedApkPath, item.stagedFolderPath))
               item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() ->
                 actionStartService(
                   intent =
@@ -223,13 +222,8 @@ private fun BuildProgressWidgetContent(
                 )
               item.stage == WidgetRepoStage.FAILED && item.htmlUrl.isNotBlank() ->
                 actionStartActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.htmlUrl)))
-              item.stage == WidgetRepoStage.DOWNLOADING ->
-                actionStartActivity(openAppIntent(context))
               else ->
-                actionStartService(
-                  intent = serviceIntent(context, WidgetSyncService.ACTION_REFRESH),
-                  isForegroundService = true,
-                )
+                actionStartActivity(openAppIntent(context))
             }
 
           Column(modifier = GlanceModifier.fillMaxWidth().padding(bottom = 7.dp)) {
@@ -287,51 +281,6 @@ private fun BuildProgressWidgetContent(
           }
         }
       }
-
-      // Compact productivity footer bar
-      Row(
-        modifier = GlanceModifier.fillMaxWidth().padding(top = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Box(
-          modifier =
-            GlanceModifier.defaultWeight()
-              .cornerRadius(10.dp)
-              .background(chipBg)
-              .clickable(actionStartActivity(openAppIntent(context)))
-              .padding(vertical = 6.dp, horizontal = 10.dp),
-          contentAlignment = Alignment.Center,
-        ) {
-          Text(
-            text = "Open ZIP Tool",
-            style = TextStyle(color = textPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold),
-            maxLines = 1,
-          )
-        }
-        if (snapshot.stagedCount > 0) {
-          Spacer(modifier = GlanceModifier.width(6.dp))
-          val firstStaged = orderedRepos.firstOrNull {
-            it.stage == WidgetRepoStage.STAGED && it.stagedFolderPath.isNotBlank()
-          }
-          if (firstStaged != null) {
-            Box(
-              modifier =
-                GlanceModifier.defaultWeight()
-                  .cornerRadius(10.dp)
-                  .background(chipBg)
-                  .clickable(actionStartActivity(openStagedFolderIntent(context, firstStaged.stagedFolderPath)))
-                  .padding(vertical = 6.dp, horizontal = 10.dp),
-              contentAlignment = Alignment.Center,
-            ) {
-              Text(
-                text = "Hand Off Ready (${snapshot.stagedCount})",
-                style = TextStyle(color = emerald, fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                maxLines = 1,
-              )
-            }
-          }
-        }
-      }
     }
   }
 }
@@ -348,10 +297,13 @@ private fun openAppIntent(context: Context): Intent =
     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
   }
 
-private fun openStagedFolderIntent(context: Context, folderPath: String): Intent =
+private fun installApkIntent(context: Context, apkPath: String, folderPath: String): Intent =
   Intent(context, MainActivity::class.java).apply {
     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    putExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH, folderPath)
+    putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, apkPath)
+    if (folderPath.isNotBlank()) {
+      putExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH, folderPath)
+    }
   }
 
 private fun serviceIntent(

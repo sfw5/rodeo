@@ -3,13 +3,18 @@ package com.example
 import android.content.Context
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import com.example.engine.ApkPackageInstaller
 import com.example.engine.ZipExtractionEngine
+import com.example.widget.RepoWidgetItem
+import com.example.widget.WidgetRepoStage
+import com.example.widget.WidgetSyncEngine
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,9 +26,11 @@ import org.robolectric.annotation.Config
 class ZipExtractionEngineTest {
 
   @Test
-  fun `extracts valid zip and inspects embedded apk metadata`() = runTest {
+  fun `extracts only apk flat into apks dir and keeps used zip in temp folder`() = runTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val engine = ZipExtractionEngine(context)
+    engine.clearUsedZips()
+    engine.getCentralOutputDir().listFiles()?.forEach { it.deleteRecursively() }
 
     val tempApk = File(context.cacheDir, "sample.apk")
     ZipOutputStream(FileOutputStream(tempApk)).use { apkZip ->
@@ -40,7 +47,7 @@ class ZipExtractionEngineTest {
 
     val bundleZip = File(context.cacheDir, "release_bundle.zip")
     ZipOutputStream(FileOutputStream(bundleZip)).use { zos ->
-      zos.putNextEntry(ZipEntry("builds/sample.apk"))
+      zos.putNextEntry(ZipEntry("builds/nested/sample.apk"))
       zos.write(tempApk.readBytes())
       zos.closeEntry()
       zos.putNextEntry(ZipEntry("README.txt"))
@@ -56,14 +63,43 @@ class ZipExtractionEngineTest {
         safOutputTreeUri = null,
       )
 
-    assertEquals(2, result.extractedFileCount)
+    // Only the .apk is extracted, directly into apks/ with no nested folders and no README.txt
+    assertEquals(1, result.extractedFileCount)
     assertEquals(1, result.apkArtifacts.size)
+    assertEquals(1, result.extractedApkPaths.size)
     assertTrue(result.sha256.length == 64)
+
+    val apksDir = engine.getCentralOutputDir()
+    val extractedApkFile = File(result.extractedApkPaths.first())
+    assertEquals(apksDir.canonicalPath, extractedApkFile.parentFile?.canonicalPath)
+    assertEquals("sample.apk", extractedApkFile.name)
+    assertFalse(File(apksDir, "README.txt").exists())
+    assertTrue(apksDir.listFiles()?.none { it.isDirectory } == true)
+
     val apk = result.apkArtifacts.first()
     assertEquals("sample.apk", apk.fileName)
     assertTrue(apk.hasManifest)
     assertTrue(apk.hasDex)
     assertEquals(listOf("arm64-v8a"), apk.abis)
+
+    // Source .zip is stored in the accessible used_zips temp folder
+    val usedZipPath = result.usedZipPath
+    assertTrue(usedZipPath != null && File(usedZipPath).exists())
+    assertEquals(engine.getUsedZipsDir().canonicalPath, File(usedZipPath!!).parentFile?.canonicalPath)
+
+    // Listing & deleting extracted APKs and clearing used .zips
+    val listedApks = engine.listExtractedApks()
+    assertTrue(listedApks.any { it.filePath == extractedApkFile.absolutePath })
+    assertTrue(engine.deleteExtractedApk(extractedApkFile.absolutePath))
+    assertTrue(engine.listExtractedApks().none { it.filePath == extractedApkFile.absolutePath })
+
+    val listedZips = engine.listUsedZips()
+    assertEquals(1, listedZips.size)
+    assertEquals("release_bundle.zip", listedZips.first().fileName)
+
+    val cleared = engine.clearUsedZips()
+    assertEquals(1, cleared)
+    assertTrue(engine.listUsedZips().isEmpty())
   }
 
   @Test(expected = SecurityException::class)
@@ -73,7 +109,7 @@ class ZipExtractionEngineTest {
 
     val evilZip = File(context.cacheDir, "evil.zip")
     ZipOutputStream(FileOutputStream(evilZip)).use { zos ->
-      zos.putNextEntry(ZipEntry("../escape.txt"))
+      zos.putNextEntry(ZipEntry("../escape.apk"))
       zos.write("blocked".toByteArray())
       zos.closeEntry()
     }
@@ -87,47 +123,23 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun `lists and deletes extracted folders cleanly`() = runTest {
-    val context = ApplicationProvider.getApplicationContext<Context>()
-    val engine = ZipExtractionEngine(context)
+  fun `widgetSyncEngine filters only apk artifacts parses slugs calculates progress and sorts`() {
+    assertTrue(WidgetSyncEngine.isApkArtifactName("app-debug-apk"))
+    assertTrue(WidgetSyncEngine.isApkArtifactName("Release APK"))
+    assertTrue(WidgetSyncEngine.isApkArtifactName("my-app.apk"))
+    assertFalse(WidgetSyncEngine.isApkArtifactName("build-logs"))
+    assertFalse(WidgetSyncEngine.isApkArtifactName("lint-report"))
+    assertFalse(WidgetSyncEngine.isApkArtifactName("mapping-txt"))
 
-    val simpleZip = File(context.cacheDir, "notes_bundle.zip")
-    ZipOutputStream(FileOutputStream(simpleZip)).use { zos ->
-      zos.putNextEntry(ZipEntry("notes.txt"))
-      zos.write("hello world".toByteArray())
-      zos.closeEntry()
-    }
-
-    val result =
-      engine.extractArchive(
-        sourceUri = Uri.fromFile(simpleZip),
-        zipFileName = simpleZip.name,
-        maxExtractSizeMb = 10,
-        safOutputTreeUri = null,
-      )
-
-    val listed = engine.listExtractedFolders()
-    val match = listed.firstOrNull { it.folderPath == result.extractedDirPath }
-    assertTrue(match != null)
-    assertEquals(1, match!!.fileCount)
-    assertEquals(0, match.apkCount)
-
-    assertTrue(engine.deleteExtractedFolder(result.extractedDirPath))
-    val afterDelete = engine.listExtractedFolders()
-    assertTrue(afterDelete.none { it.folderPath == result.extractedDirPath })
-  }
-
-  @Test
-  fun `widgetSyncEngine parses repo slugs calculates step progress and sorts by priority`() {
     assertEquals(
       "sfw5/Rodeo",
-      com.example.widget.WidgetSyncEngine.extractRepoSlug("https://github.com/sfw5/Rodeo.git"),
+      WidgetSyncEngine.extractRepoSlug("https://github.com/sfw5/Rodeo.git"),
     )
     assertEquals(
       "owner/app",
-      com.example.widget.WidgetSyncEngine.extractRepoSlug("owner/app"),
+      WidgetSyncEngine.extractRepoSlug("owner/app"),
     )
-    assertEquals("ghp_123", com.example.widget.WidgetSyncEngine.normalizeToken("Bearer \"ghp_123\""))
+    assertEquals("ghp_123", WidgetSyncEngine.normalizeToken("Bearer \"ghp_123\""))
 
     val jobsJson =
       """
@@ -144,21 +156,45 @@ class ZipExtractionEngineTest {
         ]
       }
       """.trimIndent()
-    val (pct, detail) = com.example.widget.WidgetSyncEngine.computeProgressFromJobsJson(jobsJson, "in_progress")
+    val (pct, detail) = WidgetSyncEngine.computeProgressFromJobsJson(jobsJson, "in_progress")
     assertEquals(50, pct)
     assertTrue(detail.contains("2/4"))
     assertTrue(detail.contains("Build APK"))
 
     val sorted =
-      com.example.widget.WidgetSyncEngine.sortReposForProductivity(
+      WidgetSyncEngine.sortReposForProductivity(
         listOf(
-          com.example.widget.RepoWidgetItem(repoSlug = "a/idle", stage = com.example.widget.WidgetRepoStage.IDLE),
-          com.example.widget.RepoWidgetItem(repoSlug = "b/ready", stage = com.example.widget.WidgetRepoStage.READY),
-          com.example.widget.RepoWidgetItem(repoSlug = "c/failed", stage = com.example.widget.WidgetRepoStage.FAILED),
-          com.example.widget.RepoWidgetItem(repoSlug = "d/staged", stage = com.example.widget.WidgetRepoStage.STAGED),
-          com.example.widget.RepoWidgetItem(repoSlug = "e/dl", stage = com.example.widget.WidgetRepoStage.DOWNLOADING),
+          RepoWidgetItem(repoSlug = "a/idle", stage = WidgetRepoStage.IDLE),
+          RepoWidgetItem(repoSlug = "b/ready", stage = WidgetRepoStage.READY),
+          RepoWidgetItem(repoSlug = "c/failed", stage = WidgetRepoStage.FAILED),
+          RepoWidgetItem(repoSlug = "d/staged", stage = WidgetRepoStage.STAGED),
+          RepoWidgetItem(repoSlug = "e/dl", stage = WidgetRepoStage.DOWNLOADING),
         ),
       )
-    assertEquals(listOf("e/dl", "c/failed", "b/ready", "d/staged", "a/idle"), sorted.map { it.repoSlug })
+    assertEquals(listOf("e/dl", "d/staged", "b/ready", "c/failed", "a/idle"), sorted.map { it.repoSlug })
+  }
+
+  @Test
+  fun `apkPackageInstaller selects matching device ABI apk`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dir = File(context.cacheDir, "abi_test_${System.currentTimeMillis()}").apply { mkdirs() }
+    val v7 = File(dir, "app-armeabi-v7a-debug.apk").apply { writeText("v7") }
+    val v8 = File(dir, "app-arm64-v8a-debug.apk").apply { writeText("v8") }
+    val x64 = File(dir, "app-x86_64-debug.apk").apply { writeText("x64") }
+
+    val picked =
+      ApkPackageInstaller.pickBestApk(
+        folderPath = dir.absolutePath,
+        supportedAbis = arrayOf("arm64-v8a", "armeabi-v7a"),
+      )
+    assertEquals("app-arm64-v8a-debug.apk", picked?.name)
+
+    val pickedFromList =
+      ApkPackageInstaller.pickBestApkFromFiles(
+        apks = listOf(v7, x64, v8),
+        supportedAbis = arrayOf("arm64-v8a", "armeabi-v7a"),
+      )
+    assertEquals("app-arm64-v8a-debug.apk", pickedFromList?.name)
+    dir.deleteRecursively()
   }
 }

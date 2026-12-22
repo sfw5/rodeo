@@ -1,5 +1,6 @@
 package com.example.widget
 
+import android.app.NotificationManager
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -11,13 +12,20 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class WidgetSyncService : Service() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private var activeTasks = 0
+  private var monitorJob: Job? = null
+  private var activeOneShotTasks = 0
   private var packageReceiverRegistered = false
 
   private val packageInstallReceiver =
@@ -26,15 +34,9 @@ class WidgetSyncService : Service() {
         val action = intent.action ?: return
         if (action != Intent.ACTION_PACKAGE_ADDED && action != Intent.ACTION_PACKAGE_REPLACED) return
         val pkgName = intent.data?.schemeSpecificPart ?: return
-        val cfg = WidgetSyncEngine.loadConfig(context)
-        if (!cfg.notificationsEnabled) return
-        val normPkg = pkgName.lowercase().replace(Regex("[^a-z0-9]"), "")
-        val matchedRepo =
-          cfg.trackedRepos.firstOrNull { slug ->
-            val repoToken = slug.substringAfter("/").lowercase().replace(Regex("[^a-z0-9]"), "")
-            repoToken.length >= 3 && normPkg.contains(repoToken)
-          } ?: return
-        WidgetNotificationHelper.showInstalledNotification(context, pkgName, matchedRepo)
+        scope.launch {
+          WidgetSyncEngine.markPackageInstalled(applicationContext, pkgName)
+        }
       }
     }
 
@@ -46,60 +48,110 @@ class WidgetSyncService : Service() {
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     val action = intent?.action ?: ACTION_REFRESH
-    val initialText =
-      when (action) {
-        ACTION_DOWNLOAD_ALL -> "Downloading ready builds…"
-        ACTION_DOWNLOAD_REPO -> "Downloading build ZIP…"
-        else -> "Checking GitHub builds…"
+    when (action) {
+      ACTION_STOP_MONITOR -> {
+        stopMonitorLoop()
+        if (activeOneShotTasks == 0) stopSelf()
+        return START_NOT_STICKY
       }
-    startForegroundCompat(initialText)
 
-    synchronized(this) { activeTasks++ }
-    scope.launch {
-      try {
-        when (action) {
-          ACTION_REFRESH -> {
-            WidgetSyncEngine.syncAllRepos(applicationContext)
+      ACTION_START_MONITOR -> {
+        startForegroundCompat("Monitoring GitHub builds…", isMonitorMode = true)
+        startMonitorLoop()
+        return START_STICKY
+      }
+
+      else -> {
+        val initialText =
+          when (action) {
+            ACTION_DOWNLOAD_ALL -> "Downloading ready builds…"
+            ACTION_DOWNLOAD_REPO -> "Downloading build artifact…"
+            else -> "Syncing GitHub builds…"
           }
+        val runningMonitor = _isMonitorRunning.value
+        startForegroundCompat(initialText, isMonitorMode = runningMonitor)
+        synchronized(this) { activeOneShotTasks++ }
+        scope.launch {
+          try {
+            when (action) {
+              ACTION_REFRESH -> {
+                val snap = WidgetSyncEngine.syncAllRepos(applicationContext)
+                if (_isMonitorRunning.value) {
+                  updateForegroundNotification(snap.summaryText)
+                }
+              }
 
-          ACTION_DOWNLOAD_REPO -> {
-            val slug = intent?.getStringExtra(EXTRA_REPO_SLUG).orEmpty()
-            if (slug.isNotBlank()) {
-              WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
-            }
-          }
+              ACTION_DOWNLOAD_REPO -> {
+                val slug = intent?.getStringExtra(EXTRA_REPO_SLUG).orEmpty()
+                if (slug.isNotBlank()) {
+                  WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
+                }
+              }
 
-          ACTION_DOWNLOAD_ALL -> {
-            val readyRepos =
-              WidgetSyncEngine.loadSnapshot(applicationContext)
-                .repos
-                .filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
-                .map { it.repoSlug }
-            for (slug in readyRepos) {
-              WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
+              ACTION_DOWNLOAD_ALL -> {
+                val readyRepos =
+                  WidgetSyncEngine.loadSnapshot(applicationContext)
+                    .repos
+                    .filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
+                    .map { it.repoSlug }
+                for (slug in readyRepos) {
+                  WidgetSyncEngine.downloadAndExtractRepo(applicationContext, slug)
+                }
+              }
             }
+          } finally {
+            finishOneShotTask()
           }
         }
-      } finally {
-        finishOneTask()
+        return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
       }
     }
-    return START_NOT_STICKY
   }
 
-  private fun finishOneTask() {
+  private fun startMonitorLoop() {
+    if (monitorJob?.isActive == true) return
+    _isMonitorRunning.value = true
+    monitorJob =
+      scope.launch {
+        while (isActive) {
+          val cfg = WidgetSyncEngine.loadConfig(applicationContext)
+          if (cfg.trackedRepos.isNotEmpty()) {
+            val snap = WidgetSyncEngine.syncAllRepos(applicationContext, allowAutoDownload = true)
+            updateForegroundNotification(snap.summaryText)
+          } else {
+            updateForegroundNotification("Add a GitHub repo to monitor builds")
+          }
+          val waitSec = WidgetSyncEngine.loadConfig(applicationContext).pollIntervalSeconds.coerceIn(15, 300)
+          delay(waitSec * 1000L)
+        }
+      }
+  }
+
+  private fun stopMonitorLoop() {
+    monitorJob?.cancel()
+    monitorJob = null
+    _isMonitorRunning.value = false
+  }
+
+  private fun finishOneShotTask() {
     val shouldStop =
       synchronized(this) {
-        activeTasks = (activeTasks - 1).coerceAtLeast(0)
-        activeTasks == 0
+        activeOneShotTasks = (activeOneShotTasks - 1).coerceAtLeast(0)
+        activeOneShotTasks == 0 && !_isMonitorRunning.value
       }
     if (shouldStop) {
       stopSelf()
     }
   }
 
-  private fun startForegroundCompat(text: String) {
-    val notif = WidgetNotificationHelper.buildSyncNotification(this, text)
+  private fun updateForegroundNotification(text: String) {
+    val notif = WidgetNotificationHelper.buildSyncNotification(this, text, isMonitorMode = _isMonitorRunning.value)
+    val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(WidgetNotificationHelper.SYNC_NOTIF_ID, notif)
+  }
+
+  private fun startForegroundCompat(text: String, isMonitorMode: Boolean) {
+    val notif = WidgetNotificationHelper.buildSyncNotification(this, text, isMonitorMode = isMonitorMode)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
       startForeground(
         WidgetNotificationHelper.SYNC_NOTIF_ID,
@@ -131,6 +183,7 @@ class WidgetSyncService : Service() {
   }
 
   override fun onDestroy() {
+    stopMonitorLoop()
     if (packageReceiverRegistered) {
       runCatching { unregisterReceiver(packageInstallReceiver) }
       packageReceiverRegistered = false
@@ -142,10 +195,15 @@ class WidgetSyncService : Service() {
   override fun onBind(intent: Intent?): IBinder? = null
 
   companion object {
+    const val ACTION_START_MONITOR = "com.example.widget.ACTION_START_MONITOR"
+    const val ACTION_STOP_MONITOR = "com.example.widget.ACTION_STOP_MONITOR"
     const val ACTION_REFRESH = "com.example.widget.ACTION_REFRESH"
     const val ACTION_DOWNLOAD_REPO = "com.example.widget.ACTION_DOWNLOAD_REPO"
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
     const val EXTRA_REPO_SLUG = "extra_repo_slug"
+
+    private val _isMonitorRunning = MutableStateFlow(false)
+    val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()
 
     fun start(context: Context, action: String, repoSlug: String? = null) {
       val intent =

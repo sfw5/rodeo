@@ -7,12 +7,17 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.engine.ExtractedFolderSummary
+import com.example.engine.ApkPackageInstaller
+import com.example.engine.ExtractedApkEntry
 import com.example.engine.ExtractionResult
 import com.example.engine.FormatUtils
+import com.example.engine.InstallLaunchResult
+import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
+import com.example.widget.AssistantEvent
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetConfig
+import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
@@ -32,7 +37,8 @@ import kotlinx.coroutines.withContext
 sealed interface ExtractionStatus {
   data object Idle : ExtractionStatus
   data class Extracting(val fileName: String) : ExtractionStatus
-  data class Ready(val fileName: String, val result: ExtractionResult) : ExtractionStatus
+  data class Ready(val fileName: String, val result: ExtractionResult, val primaryApkPath: String?) :
+    ExtractionStatus
   data class Error(val message: String) : ExtractionStatus
 }
 
@@ -40,11 +46,15 @@ data class ZipUiState(
   val status: ExtractionStatus = ExtractionStatus.Idle,
   val safOutputTreeUri: String? = null,
   val safOutputLabel: String? = null,
-  val extractedFolders: List<ExtractedFolderSummary> = emptyList(),
-  val selectedFolderPath: String? = null,
-  val isLoadingFolders: Boolean = false,
+  val extractedApks: List<ExtractedApkEntry> = emptyList(),
+  val usedZips: List<UsedZipEntry> = emptyList(),
+  val apksDirPath: String = "",
+  val usedZipsDirPath: String = "",
+  val isLoadingFiles: Boolean = false,
   val widgetConfig: WidgetConfig = WidgetConfig(),
   val widgetSnapshot: WidgetSnapshot = WidgetSnapshot(),
+  val isMonitorRunning: Boolean = false,
+  val canInstallPackages: Boolean = false,
   val isVerifyingToken: Boolean = false,
   val tokenStatusMessage: String? = null,
   val tokenStatusValid: Boolean? = null,
@@ -58,11 +68,39 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private val _uiState = MutableStateFlow(loadInitialState())
   val uiState: StateFlow<ZipUiState> = _uiState.asStateFlow()
 
-  private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+  private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
   val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
+  private var pendingInstallAfterPermission: File? = null
+
   init {
-    refreshFolders()
+    refreshLocalStorage()
+    viewModelScope.launch {
+      WidgetSyncEngine.liveSnapshot.collect { snap ->
+        _uiState.update { it.copy(widgetSnapshot = snap) }
+      }
+    }
+    viewModelScope.launch {
+      WidgetSyncService.isMonitorRunning.collect { running ->
+        _uiState.update { it.copy(isMonitorRunning = running) }
+      }
+    }
+    viewModelScope.launch {
+      WidgetSyncEngine.events.collect { event ->
+        when (event) {
+          is AssistantEvent.ReadyForAutoInstall -> {
+            refreshLocalStorage()
+            if (_uiState.value.widgetConfig.autoInstallEnabled) {
+              installApkFile(File(event.apkPath), fromAutoTrigger = true)
+            }
+          }
+
+          is AssistantEvent.PackageInstalled -> {
+            emitMessage("Installed ${event.repoSlug} (${event.packageName})")
+          }
+        }
+      }
+    }
   }
 
   private fun loadInitialState(): ZipUiState {
@@ -71,18 +109,104 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     return ZipUiState(
       safOutputTreeUri = savedTree,
       safOutputLabel = label,
+      apksDirPath = engine.getCentralOutputDir().absolutePath,
+      usedZipsDirPath = engine.getUsedZipsDir().absolutePath,
       widgetConfig = WidgetSyncEngine.loadConfig(appContext),
       widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
+      isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
+      canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
     )
   }
 
-  fun refreshWidgetStateFromDisk() {
+  fun onAppResumed() {
+    val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
     _uiState.update {
       it.copy(
         widgetConfig = WidgetSyncEngine.loadConfig(appContext),
         widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
+        isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
+        canInstallPackages = canInstallNow,
       )
     }
+    refreshLocalStorage()
+    val pending = pendingInstallAfterPermission
+    if (canInstallNow && pending != null) {
+      pendingInstallAfterPermission = null
+      installApkFile(pending)
+    }
+  }
+
+  fun emitMessage(message: String) {
+    _snackbarEvents.tryEmit(message)
+  }
+
+  fun openInstallPermissionSettings() {
+    val opened = ApkPackageInstaller.openUnknownSourcesSettings(appContext)
+    if (!opened) {
+      emitMessage("Open Android Settings → Apps → Archive Watcher → Install unknown apps")
+    }
+  }
+
+  fun installApkFile(apkFile: File, fromAutoTrigger: Boolean = false) {
+    when (val result = ApkPackageInstaller.launchPackageInstaller(appContext, apkFile)) {
+      InstallLaunchResult.Launched -> {
+        emitMessage(
+          if (fromAutoTrigger) "Auto-launching installer for ${apkFile.name}"
+          else "Opening installer for ${apkFile.name}",
+        )
+      }
+
+      InstallLaunchResult.PermissionRequired -> {
+        pendingInstallAfterPermission = apkFile
+        emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
+        ApkPackageInstaller.openUnknownSourcesSettings(appContext)
+      }
+
+      is InstallLaunchResult.Error -> {
+        emitMessage(result.message)
+      }
+    }
+  }
+
+  fun installApkByPath(apkPath: String) {
+    val file = File(apkPath)
+    if (!file.exists()) {
+      emitMessage("Extracted APK no longer exists — download or extract again")
+      return
+    }
+    installApkFile(file)
+  }
+
+  fun toggleMonitor() {
+    if (_uiState.value.isMonitorRunning) {
+      WidgetSyncService.start(appContext, WidgetSyncService.ACTION_STOP_MONITOR)
+      emitMessage("Background monitor stopped")
+    } else {
+      if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
+        emitMessage("Add a GitHub repo first to start monitoring")
+        return
+      }
+      WidgetSyncService.start(appContext, WidgetSyncService.ACTION_START_MONITOR)
+      emitMessage("Monitoring builds every ${_uiState.value.widgetConfig.pollIntervalSeconds}s")
+    }
+  }
+
+  fun setAutoDownload(enabled: Boolean) {
+    WidgetSyncEngine.saveAutoDownloadEnabled(appContext, enabled)
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+  }
+
+  fun setAutoInstall(enabled: Boolean) {
+    WidgetSyncEngine.saveAutoInstallEnabled(appContext, enabled)
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+    if (enabled && !ApkPackageInstaller.canInstallPackages(appContext)) {
+      emitMessage("Tip: allow 'Install unknown apps' so downloads launch the installer automatically")
+    }
+  }
+
+  fun setPollInterval(seconds: Int) {
+    WidgetSyncEngine.savePollIntervalSeconds(appContext, seconds)
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
   }
 
   fun addTrackedRepo(rawInput: String) {
@@ -105,8 +229,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       )
     viewModelScope.launch {
       WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
-      refreshWidgetStateFromDisk()
-      refreshWidgetBuilds()
+      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+      refreshBuilds()
     }
     emitMessage("Added $slug")
   }
@@ -121,14 +245,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       )
     viewModelScope.launch {
       WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
-      refreshWidgetStateFromDisk()
+      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
     }
     emitMessage("Removed $repoSlug")
   }
 
   fun saveAndVerifyToken(rawToken: String) {
     WidgetSyncEngine.saveToken(appContext, rawToken)
-    refreshWidgetStateFromDisk()
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
     if (rawToken.isBlank()) {
       _uiState.update { it.copy(tokenStatusMessage = "Token cleared (public repos only)", tokenStatusValid = true) }
       return
@@ -141,32 +265,50 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun setWidgetNotificationsEnabled(enabled: Boolean) {
+  fun setNotificationsEnabled(enabled: Boolean) {
     WidgetSyncEngine.saveNotificationsEnabled(appContext, enabled)
-    refreshWidgetStateFromDisk()
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
   }
 
-  fun refreshWidgetBuilds() {
+  fun sendTestNotification() {
+    if (!WidgetNotificationHelper.hasPermission(appContext)) {
+      emitMessage("Allow notifications first")
+      return
+    }
+    WidgetNotificationHelper.showTestNotification(appContext)
+    emitMessage("Test alert sent")
+  }
+
+  fun refreshBuilds() {
     if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
       emitMessage("Add a GitHub repo first")
       return
     }
     viewModelScope.launch {
       _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
-      val snap = WidgetSyncEngine.syncAllRepos(appContext)
+      val snap = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
       _uiState.update { it.copy(widgetSnapshot = snap) }
+      refreshLocalStorage()
       snap.lastError?.let { emitMessage(it) }
-        ?: emitMessage("Widget updated · ${snap.summaryText}")
+        ?: emitMessage("Synced · ${snap.summaryText}")
     }
   }
 
-  fun downloadWidgetRepo(repoSlug: String) {
+  fun downloadRepo(repoSlug: String) {
     viewModelScope.launch {
-      emitMessage("Downloading $repoSlug…")
-      val ok = WidgetSyncEngine.downloadAndExtractRepo(appContext, repoSlug)
-      refreshWidgetStateFromDisk()
-      refreshFolders()
-      emitMessage(if (ok) "$repoSlug extracted and ready" else "Download failed for $repoSlug")
+      emitMessage("Downloading APK artifact for $repoSlug…")
+      val staged =
+        WidgetSyncEngine.downloadAndExtractRepo(
+          context = appContext,
+          repoSlug = repoSlug,
+          triggerAutoInstall = _uiState.value.widgetConfig.autoInstallEnabled,
+        )
+      refreshLocalStorage()
+      if (staged == null) {
+        emitMessage("Download failed for $repoSlug")
+      } else if (staged.stagedApkPath.isBlank()) {
+        emitMessage("No .apk found in $repoSlug artifact")
+      }
     }
   }
 
@@ -176,34 +318,25 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank()
       }
     if (ready.isEmpty()) {
-      emitMessage("No ready builds to download")
+      emitMessage("No APK builds waiting to download")
       return
     }
     WidgetSyncService.start(appContext, WidgetSyncService.ACTION_DOWNLOAD_ALL)
-    emitMessage("Downloading ${ready.size} ready build(s) in background…")
+    emitMessage("Downloading ${ready.size} APK build(s) in background…")
   }
 
-  fun focusExtractedFolder(folderPath: String) {
+  fun refreshLocalStorage() {
     viewModelScope.launch {
-      refreshFolders()
-      _uiState.update { it.copy(selectedFolderPath = folderPath) }
-    }
-  }
-
-  fun emitMessage(message: String) {
-    _snackbarEvents.tryEmit(message)
-  }
-
-  fun refreshFolders() {
-    viewModelScope.launch {
-      _uiState.update { it.copy(isLoadingFolders = true) }
-      val folders = runCatching { engine.listExtractedFolders() }.getOrDefault(emptyList())
+      _uiState.update { it.copy(isLoadingFiles = true) }
+      val apks = runCatching { engine.listExtractedApks() }.getOrDefault(emptyList())
+      val zips = runCatching { engine.listUsedZips() }.getOrDefault(emptyList())
       _uiState.update { state ->
-        val stillSelected = state.selectedFolderPath?.takeIf { path -> folders.any { it.folderPath == path } }
         state.copy(
-          extractedFolders = folders,
-          selectedFolderPath = stillSelected ?: folders.firstOrNull()?.folderPath,
-          isLoadingFolders = false,
+          extractedApks = apks,
+          usedZips = zips,
+          apksDirPath = engine.getCentralOutputDir().absolutePath,
+          usedZipsDirPath = engine.getUsedZipsDir().absolutePath,
+          isLoadingFiles = false,
         )
       }
     }
@@ -213,7 +346,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     if (uri == null) {
       prefs.edit().remove(KEY_SAF_TREE_URI).apply()
       _uiState.update { it.copy(safOutputTreeUri = null, safOutputLabel = null) }
-      emitMessage("Output folder cleared — extracting to app storage")
+      emitMessage("Mirror folder cleared")
       return
     }
     runCatching {
@@ -224,10 +357,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     prefs.edit().putString(KEY_SAF_TREE_URI, uriStr).apply()
     val label = FormatUtils.friendlyTreeLabel(uri)
     _uiState.update { it.copy(safOutputTreeUri = uriStr, safOutputLabel = label) }
-    emitMessage("APKs will also copy to $label")
+    emitMessage("Extracted APKs will also mirror directly to $label")
   }
 
-  fun extractZip(uri: Uri) {
+  fun extractZip(uri: Uri, autoLaunchInstall: Boolean = true) {
     viewModelScope.launch {
       val fileName = resolveDisplayName(uri)
       _uiState.update { it.copy(status = ExtractionStatus.Extracting(fileName)) }
@@ -238,20 +371,23 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           zipFileName = fileName,
           maxExtractSizeMb = MAX_EXTRACT_SIZE_MB,
           safOutputTreeUri = treeUri,
+          keepZipInTempFolder = true,
         )
       }.onSuccess { result ->
+        val bestApk = ApkPackageInstaller.pickBestApkFromFiles(result.extractedApkPaths.map(::File))
         _uiState.update {
           it.copy(
-            status = ExtractionStatus.Ready(fileName, result),
-            selectedFolderPath = result.extractedDirPath,
+            status = ExtractionStatus.Ready(fileName, result, bestApk?.absolutePath),
           )
         }
-        val apkMsg =
-          if (result.apkArtifacts.isNotEmpty()) "${result.apkArtifacts.size} APK(s) ready"
-          else "${result.extractedFileCount} file(s) extracted"
-        val mirrorMsg = if (result.mirroredToSaf) " · copied to folder" else ""
-        emitMessage("$apkMsg$mirrorMsg")
-        refreshFolders()
+        refreshLocalStorage()
+        if (bestApk != null && autoLaunchInstall && _uiState.value.widgetConfig.autoInstallEnabled) {
+          installApkFile(bestApk, fromAutoTrigger = true)
+        } else if (bestApk != null) {
+          emitMessage("${bestApk.name} extracted · source .zip kept in used_zips")
+        } else {
+          emitMessage("No .apk found inside $fileName (source .zip kept in used_zips)")
+        }
       }.onFailure { err ->
         val msg = err.message?.takeIf { it.isNotBlank() } ?: "Could not extract ZIP archive"
         _uiState.update { it.copy(status = ExtractionStatus.Error(msg)) }
@@ -260,56 +396,40 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun selectFolder(folderPath: String) {
-    _uiState.update { it.copy(selectedFolderPath = folderPath) }
-  }
-
-  fun deleteFolder(folder: ExtractedFolderSummary) {
+  fun deleteExtractedApk(apk: ExtractedApkEntry) {
     viewModelScope.launch {
-      val deleted = engine.deleteExtractedFolder(folder.folderPath)
+      val deleted = engine.deleteExtractedApk(apk.filePath)
       if (deleted) {
-        _uiState.update { state ->
-          val nextStatus =
-            if (state.status is ExtractionStatus.Ready &&
-              state.status.result.extractedDirPath == folder.folderPath
-            ) {
-              ExtractionStatus.Idle
-            } else {
-              state.status
-            }
-          state.copy(
-            status = nextStatus,
-            selectedFolderPath = state.selectedFolderPath?.takeIf { it != folder.folderPath },
-          )
-        }
-        emitMessage("Deleted ${folder.folderName}")
-        refreshFolders()
+        emitMessage("Deleted ${apk.fileName}")
+        refreshLocalStorage()
       } else {
-        emitMessage("Could not delete ${folder.folderName}")
+        emitMessage("Could not delete ${apk.fileName}")
       }
     }
   }
 
-  fun saveFileToOutputFolder(file: File) {
-    val treeUriStr = _uiState.value.safOutputTreeUri
-    if (treeUriStr.isNullOrBlank()) {
-      emitMessage("Pick an Output Folder first")
-      return
-    }
+  fun deleteUsedZip(zip: UsedZipEntry) {
     viewModelScope.launch {
-      val ok =
-        runCatching { engine.mirrorSingleFileToSafFolder(Uri.parse(treeUriStr), file) }
-          .getOrDefault(false)
-      emitMessage(
-        if (ok) "Saved ${file.name} to ${_uiState.value.safOutputLabel ?: "Output Folder"}"
-        else "Could not save ${file.name} to selected folder",
-      )
+      val deleted = engine.deleteUsedZip(zip.filePath)
+      if (deleted) {
+        emitMessage("Removed ${zip.fileName}")
+        refreshLocalStorage()
+      } else {
+        emitMessage("Could not remove ${zip.fileName}")
+      }
     }
   }
 
-  fun buildTermuxCommand(filePath: String): String {
-    val escaped = filePath.replace("\"", "\\\"")
-    return "termux-open \"$escaped\""
+  fun clearUsedZips() {
+    viewModelScope.launch {
+      val removed = engine.clearUsedZips()
+      refreshLocalStorage()
+      if (removed > 0) {
+        emitMessage("Cleared $removed used .zip file(s)")
+      } else {
+        emitMessage("Used .zips folder is already empty")
+      }
+    }
   }
 
   private suspend fun resolveDisplayName(uri: Uri): String = withContext(Dispatchers.IO) {

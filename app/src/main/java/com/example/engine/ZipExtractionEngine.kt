@@ -20,70 +20,94 @@ data class ExtractionResult(
   val extractedFileCount: Int,
   val totalExtractedBytes: Long,
   val apkArtifacts: List<ApkArtifactInfo>,
+  val extractedApkPaths: List<String>,
+  val usedZipPath: String?,
   val mirroredToSaf: Boolean,
 )
 
-data class ExtractedFolderSummary(
-  val folderName: String,
-  val folderPath: String,
-  val fileCount: Int,
-  val apkCount: Int,
-  val totalBytes: Long,
+data class ExtractedApkEntry(
+  val fileName: String,
+  val filePath: String,
+  val sizeBytes: Long,
   val lastModified: Long,
-  val apkArtifacts: List<ApkArtifactInfo>,
-  val previewFiles: List<String>,
+  val sha256: String,
+  val packageName: String,
+  val versionName: String,
+  val hasManifest: Boolean,
+  val hasDex: Boolean,
+  val abis: List<String>,
+)
+
+data class UsedZipEntry(
+  val fileName: String,
+  val filePath: String,
+  val sizeBytes: Long,
+  val lastModified: Long,
 )
 
 class ZipExtractionEngine(private val context: Context) {
 
-  fun getWatchInboxDir(): File {
-    val base = context.getExternalFilesDir("downloaded_zips") ?: File(context.filesDir, "downloaded_zips")
+  /** Accessible temporary folder storing processed .zip archives until the user clears them. */
+  fun getUsedZipsDir(): File {
+    val base = context.getExternalFilesDir("used_zips") ?: File(context.filesDir, "used_zips")
     if (!base.exists()) base.mkdirs()
     return base
   }
 
+  /** Flat directory holding extracted .apk files directly (no extra per-zip subfolders). */
   fun getCentralOutputDir(): File {
-    val base =
-      context.getExternalFilesDir("extracted_apks")
-        ?: File(context.filesDir, "extracted_apks")
+    val base = context.getExternalFilesDir("apks") ?: File(context.filesDir, "apks")
     if (!base.exists()) base.mkdirs()
     return base
   }
 
-  suspend fun computeSha256(sourceUri: Uri): String = withContext(Dispatchers.IO) {
-    openInputStream(sourceUri).use { input ->
-      val digest = MessageDigest.getInstance("SHA-256")
-      val buffer = ByteArray(DEFAULT_BUFFER)
-      while (true) {
-        val read = input.read(buffer)
-        if (read <= 0) break
-        digest.update(buffer, 0, read)
-      }
-      digest.digest().toHexString()
-    }
-  }
-
+  /**
+   * Extracts ONLY .apk files from [sourceUri] directly into [getCentralOutputDir] (no extra zip
+   * subfolders), and retains/stores the processed .zip in [getUsedZipsDir] so it can be cleared
+   * from inside the app.
+   */
   suspend fun extractArchive(
     sourceUri: Uri,
     zipFileName: String,
     maxExtractSizeMb: Int,
     safOutputTreeUri: Uri?,
+    namePrefix: String = "",
+    keepZipInTempFolder: Boolean = true,
   ): ExtractionResult = withContext(Dispatchers.IO) {
     val maxBytes = maxExtractSizeMb.toLong() * 1024L * 1024L
-    val folderName = FormatUtils.sanitizeFolderName(zipFileName)
-    val centralRoot = getCentralOutputDir()
-    val targetDir = File(centralRoot, folderName).apply {
-      if (exists()) deleteRecursively()
-      mkdirs()
-    }
-    val canonicalTarget = targetDir.canonicalFile
+    val apksRoot = getCentralOutputDir().canonicalFile
+    val safeZipName = sanitizeZipFileName(zipFileName)
 
+    // Ensure the processed .zip sits in the accessible used_zips folder
+    val usedZipFile: File? =
+      if (keepZipInTempFolder) {
+        val existingSource = if (sourceUri.scheme == "file") File(requireNotNull(sourceUri.path)) else null
+        val targetZip = File(getUsedZipsDir(), safeZipName)
+        if (existingSource != null && existingSource.canonicalFile == targetZip.canonicalFile) {
+          targetZip
+        } else {
+          openInputStream(sourceUri).use { input ->
+            FileOutputStream(targetZip).use { output -> input.copyTo(output) }
+          }
+          targetZip
+        }
+      } else {
+        null
+      }
+
+    val readUri = usedZipFile?.let { Uri.fromFile(it) } ?: sourceUri
     val shaDigest = MessageDigest.getInstance("SHA-256")
-    var extractedFiles = 0
-    var totalBytes = 0L
-    val extractedApks = mutableListOf<Pair<String, File>>()
+    var entryCount = 0
+    var totalApkBytes = 0L
+    val extractedApks = mutableListOf<File>()
+    val cleanPrefix =
+      namePrefix
+        .trim()
+        .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        .trim('_')
+        .take(48)
 
-    openInputStream(sourceUri).use { rawStream ->
+    openInputStream(readUri).use { rawStream ->
       val hashingStream = HashingInputStream(BufferedInputStream(rawStream, DEFAULT_BUFFER), shaDigest)
       val nonClosingStream =
         object : InputStream() {
@@ -97,78 +121,161 @@ class ZipExtractionEngine(private val context: Context) {
           val entry = zis.nextEntry ?: break
           val rawName = entry.name.replace('\\', '/')
 
-          // Guard against Zip Slip / path traversal
-          val outFile = File(targetDir, rawName)
-          val canonicalOut = outFile.canonicalFile
+          // Guard against Zip Slip / path traversal on all entry paths
+          val validationFile = File(apksRoot, rawName).canonicalFile
           if (
-            canonicalOut.path != canonicalTarget.path &&
-              !canonicalOut.path.startsWith(canonicalTarget.path + File.separator)
+            validationFile.path != apksRoot.path &&
+              !validationFile.path.startsWith(apksRoot.path + File.separator)
           ) {
             throw SecurityException("Blocked unsafe archive entry path: $rawName")
           }
 
           if (entry.isDirectory) {
-            canonicalOut.mkdirs()
             zis.closeEntry()
             continue
           }
 
-          extractedFiles++
-          if (extractedFiles > MAX_ENTRY_COUNT) {
-            throw IllegalStateException("Archive exceeds safety limit of $MAX_ENTRY_COUNT files")
+          entryCount++
+          if (entryCount > MAX_ENTRY_COUNT) {
+            throw IllegalStateException("Archive exceeds safety limit of $MAX_ENTRY_COUNT entries")
           }
 
-          canonicalOut.parentFile?.mkdirs()
-          FileOutputStream(canonicalOut).use { fos ->
+          val baseName = rawName.substringAfterLast('/')
+          if (!baseName.lowercase(Locale.US).endsWith(".apk")) {
+            // Skip non-APK files — never create extra folders or unpack unrelated files
+            zis.closeEntry()
+            continue
+          }
+
+          val safeBase = baseName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+          val targetFileName =
+            if (cleanPrefix.isNotBlank() && !safeBase.startsWith(cleanPrefix, ignoreCase = true)) {
+              "${cleanPrefix}_$safeBase"
+            } else {
+              safeBase
+            }
+          val outApk = File(apksRoot, targetFileName).canonicalFile
+          if (!outApk.path.startsWith(apksRoot.path + File.separator)) {
+            throw SecurityException("Blocked unsafe APK output name: $targetFileName")
+          }
+
+          FileOutputStream(outApk).use { fos ->
             while (true) {
               val read = zis.read(buffer)
               if (read <= 0) break
-              totalBytes += read
-              if (totalBytes > maxBytes) {
+              totalApkBytes += read
+              if (totalApkBytes > maxBytes) {
+                outApk.delete()
                 throw IllegalStateException(
-                  "Extracted size exceeds configured limit (${maxExtractSizeMb} MB)"
+                  "Extracted APK size exceeds configured limit (${maxExtractSizeMb} MB)",
                 )
               }
               fos.write(buffer, 0, read)
             }
           }
+          outApk.setLastModified(System.currentTimeMillis())
+          extractedApks.add(outApk)
           zis.closeEntry()
-
-          if (canonicalOut.name.lowercase(Locale.US).endsWith(".apk")) {
-            val relativePath = canonicalOut.relativeTo(canonicalTarget).path
-            extractedApks.add(relativePath to canonicalOut)
-          }
         }
       }
-      // Drain any remaining trailing bytes to stabilize archive SHA-256
       val drain = ByteArray(DEFAULT_BUFFER)
       while (hashingStream.read(drain) > 0) {
-        // intentionally draining stream into digest
+        // drain remainder into SHA-256 digest
       }
     }
 
     val archiveSha256 = shaDigest.digest().toHexString()
-
-    // Read-only structural inspection of extracted APK archives (never executes or installs code)
-    val apkInfos =
-      extractedApks.map { (relativePath, apkFile) -> inspectApkStructure(relativePath, apkFile) }
+    val apkInfos = extractedApks.map { apkFile -> inspectApkStructure(apkFile.name, apkFile) }
 
     val mirroredToSaf =
       if (safOutputTreeUri != null && extractedApks.isNotEmpty()) {
-        mirrorApksToSafFolder(safOutputTreeUri, folderName, extractedApks)
+        mirrorApksDirectlyToSaf(safOutputTreeUri, extractedApks)
       } else {
         false
       }
 
     ExtractionResult(
       sha256 = archiveSha256,
-      extractedDirPath = targetDir.absolutePath,
-      extractedFileCount = extractedFiles,
-      totalExtractedBytes = totalBytes,
+      extractedDirPath = apksRoot.absolutePath,
+      extractedFileCount = extractedApks.size,
+      totalExtractedBytes = totalApkBytes,
       apkArtifacts = apkInfos,
+      extractedApkPaths = extractedApks.map { it.absolutePath },
+      usedZipPath = usedZipFile?.absolutePath,
       mirroredToSaf = mirroredToSaf,
     )
   }
+
+  suspend fun listExtractedApks(): List<ExtractedApkEntry> = withContext(Dispatchers.IO) {
+    val root = getCentralOutputDir()
+    val files =
+      root.listFiles()
+        ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") }
+        .orEmpty()
+    files
+      .sortedByDescending { it.lastModified() }
+      .map { apkFile ->
+        val info = inspectApkStructure(apkFile.name, apkFile)
+        val parsed = ApkPackageInstaller.inspectApkPackage(context, apkFile)
+        ExtractedApkEntry(
+          fileName = apkFile.name,
+          filePath = apkFile.absolutePath,
+          sizeBytes = apkFile.length(),
+          lastModified = apkFile.lastModified(),
+          sha256 = info.sha256,
+          packageName = parsed?.packageName.orEmpty(),
+          versionName = parsed?.versionName.orEmpty(),
+          hasManifest = info.hasManifest,
+          hasDex = info.hasDex,
+          abis = info.abis,
+        )
+      }
+  }
+
+  suspend fun deleteExtractedApk(filePath: String): Boolean = withContext(Dispatchers.IO) {
+    val root = getCentralOutputDir().canonicalFile
+    val target = File(filePath).canonicalFile
+    if (!target.path.startsWith(root.path + File.separator)) return@withContext false
+    target.delete()
+  }
+
+  suspend fun listUsedZips(): List<UsedZipEntry> = withContext(Dispatchers.IO) {
+    val root = getUsedZipsDir()
+    val files = root.listFiles()?.filter { it.isFile }.orEmpty()
+    files
+      .sortedByDescending { it.lastModified() }
+      .map { file ->
+        UsedZipEntry(
+          fileName = file.name,
+          filePath = file.absolutePath,
+          sizeBytes = file.length(),
+          lastModified = file.lastModified(),
+        )
+      }
+  }
+
+  suspend fun deleteUsedZip(filePath: String): Boolean = withContext(Dispatchers.IO) {
+    val root = getUsedZipsDir().canonicalFile
+    val target = File(filePath).canonicalFile
+    if (!target.path.startsWith(root.path + File.separator)) return@withContext false
+    target.delete()
+  }
+
+  suspend fun clearUsedZips(): Int = withContext(Dispatchers.IO) {
+    val root = getUsedZipsDir()
+    val files = root.listFiles().orEmpty()
+    var removed = 0
+    files.forEach { file ->
+      if (file.deleteRecursively()) removed++
+    }
+    removed
+  }
+
+  suspend fun mirrorSingleFileToSafFolder(treeUri: Uri, file: File): Boolean =
+    withContext(Dispatchers.IO) {
+      if (!file.exists()) return@withContext false
+      mirrorApksDirectlyToSaf(treeUri, listOf(file))
+    }
 
   private fun inspectApkStructure(relativePath: String, apkFile: File): ApkArtifactInfo {
     val digest = MessageDigest.getInstance("SHA-256")
@@ -218,30 +325,18 @@ class ZipExtractionEngine(private val context: Context) {
     )
   }
 
-  private fun mirrorApksToSafFolder(
-    treeUri: Uri,
-    subFolderName: String,
-    apks: List<Pair<String, File>>,
-  ): Boolean {
+  private fun mirrorApksDirectlyToSaf(treeUri: Uri, apks: List<File>): Boolean {
     return runCatching {
       val resolver = context.contentResolver
       val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
       val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-      val subDirUri =
-        DocumentsContract.createDocument(
-          resolver,
-          rootDocUri,
-          DocumentsContract.Document.MIME_TYPE_DIR,
-          subFolderName,
-        ) ?: return false
-
       var anyCopied = false
-      apks.forEach { (_, apkFile) ->
+      apks.forEach { apkFile ->
         val created =
           DocumentsContract.createDocument(
             resolver,
-            subDirUri,
-            "application/octet-stream",
+            rootDocUri,
+            "application/vnd.android.package-archive",
             apkFile.name,
           )
         if (created != null) {
@@ -255,58 +350,11 @@ class ZipExtractionEngine(private val context: Context) {
     }.getOrDefault(false)
   }
 
-  suspend fun copyImportedZipToInbox(sourceUri: Uri, displayName: String): File =
-    withContext(Dispatchers.IO) {
-      val safeName =
-        displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_").let {
-          if (it.lowercase(Locale.US).endsWith(".zip")) it else "$it.zip"
-        }
-      val destination = File(getWatchInboxDir(), safeName)
-      openInputStream(sourceUri).use { input ->
-        FileOutputStream(destination).use { output -> input.copyTo(output) }
-      }
-      destination
-    }
-
-  suspend fun listExtractedFolders(): List<ExtractedFolderSummary> = withContext(Dispatchers.IO) {
-    val root = getCentralOutputDir()
-    val dirs = root.listFiles()?.filter { it.isDirectory }.orEmpty()
-    dirs
-      .sortedByDescending { it.lastModified() }
-      .map { dir ->
-        val files = dir.walkTopDown().filter { it.isFile }.toList()
-        val totalBytes = files.sumOf { it.length() }
-        val apkFiles = files.filter { it.name.lowercase(Locale.US).endsWith(".apk") }
-        val apkInfos = apkFiles.map { file -> inspectApkStructure(file.relativeTo(dir).path, file) }
-        val previewFiles = files.take(8).map { it.relativeTo(dir).path }
-        ExtractedFolderSummary(
-          folderName = dir.name,
-          folderPath = dir.absolutePath,
-          fileCount = files.size,
-          apkCount = apkFiles.size,
-          totalBytes = totalBytes,
-          lastModified = dir.lastModified(),
-          apkArtifacts = apkInfos,
-          previewFiles = previewFiles,
-        )
-      }
+  private fun sanitizeZipFileName(raw: String): String {
+    val clean = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").trim('_')
+    val base = clean.ifBlank { "archive_${System.currentTimeMillis()}" }
+    return if (base.lowercase(Locale.US).endsWith(".zip")) base else "$base.zip"
   }
-
-  suspend fun deleteExtractedFolder(folderPath: String): Boolean = withContext(Dispatchers.IO) {
-    val root = getCentralOutputDir().canonicalFile
-    val target = File(folderPath).canonicalFile
-    if (target.path == root.path || !target.path.startsWith(root.path + File.separator)) {
-      return@withContext false
-    }
-    target.deleteRecursively()
-  }
-
-  suspend fun mirrorSingleFileToSafFolder(treeUri: Uri, file: File): Boolean =
-    withContext(Dispatchers.IO) {
-      if (!file.exists()) return@withContext false
-      val folderName = file.parentFile?.name?.ifBlank { "extracted" } ?: "extracted"
-      mirrorApksToSafFolder(treeUri, folderName, listOf(file.name to file))
-    }
 
   private fun openInputStream(uri: Uri): InputStream {
     return if (uri.scheme == "file") {
