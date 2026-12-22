@@ -9,10 +9,9 @@ import com.example.engine.InstallLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
-import com.example.widget.DiscoveredRepo
+import com.example.widget.InstallConfirmation
 import com.example.widget.RepoWidgetItem
 import com.example.widget.SharedRepoSync
-import com.example.widget.SharedSyncConfig
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetPeriodicSyncJobService
@@ -41,13 +40,7 @@ data class ZipUiState(
   val tokenStatusMessage: String? = null,
   val tokenStatusValid: Boolean? = null,
   val isInstallingAll: Boolean = false,
-  val latestGitHubRepos: List<DiscoveredRepo> = emptyList(),
-  val isLoadingGitHubRepos: Boolean = false,
-  val gitHubReposError: String? = null,
-  val sharedSyncConfig: SharedSyncConfig = SharedSyncConfig(),
-  val isSyncingSharedRepos: Boolean = false,
-  val sharedSyncMessage: String? = null,
-  val sharedSyncSuccess: Boolean? = null,
+  val lastInstallConfirmation: InstallConfirmation? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -67,10 +60,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   init {
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    if (_uiState.value.widgetConfig.githubToken.isNotBlank()) {
-      loadLatestGitHubRepos()
-    }
     viewModelScope.launch {
+      WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
+        _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+      }
       WidgetSyncEngine.reconcileWithDevicePackages(appContext)
       WidgetSyncEngine.liveSnapshot.collect { snap ->
         _uiState.update { it.copy(widgetSnapshot = snap) }
@@ -92,7 +85,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
 
           is AssistantEvent.PackageInstalled -> {
-            emitMessage("Installed ${event.repoSlug}")
+            val confirmation =
+              InstallConfirmation(
+                repoSlug = event.repoSlug,
+                packageName = event.packageName,
+                runNumber = event.runNumber,
+                versionName = event.versionName,
+                installedAtMs = System.currentTimeMillis(),
+                isUpdate = event.isUpdate,
+              )
+            _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+            val verb = if (event.isUpdate) "Updated" else "Installed"
+            val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
+            emitMessage("$verb ${event.repoSlug}$runPart successfully")
+          }
+
+          is AssistantEvent.DownloadFailed -> {
+            emitMessage("${event.repoSlug}: ${event.message}")
+          }
+
+          is AssistantEvent.InstallNotCompleted -> {
+            emitMessage(event.message)
           }
         }
       }
@@ -105,8 +118,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
       isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
       canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
-      sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
     )
+  }
+
+  fun dismissInstallConfirmation() {
+    _uiState.update { it.copy(lastInstallConfirmation = null) }
   }
 
   fun onAppResumed() {
@@ -118,7 +134,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
         isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
         canInstallPackages = canInstallNow,
-        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
       )
     }
     refreshLocalStorage()
@@ -131,6 +146,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     viewModelScope.launch {
+      WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
+        _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+      }
       val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
       launchNextQueuedInstall(reconciled)
       WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
@@ -178,6 +196,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun installApkFile(apkFile: File, fromAutoTrigger: Boolean = false) {
+    WidgetSyncEngine.recordPendingInstall(appContext, apkFile)
     when (val result = ApkPackageInstaller.launchPackageInstaller(appContext, apkFile)) {
       InstallLaunchResult.Launched -> {
         isInstallerSessionOpen = true
@@ -188,6 +207,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
 
       InstallLaunchResult.PermissionRequired -> {
+        WidgetSyncEngine.clearPendingInstall(appContext)
         isInstallerSessionOpen = false
         pendingInstallAfterPermission = apkFile
         emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
@@ -195,6 +215,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
 
       is InstallLaunchResult.Error -> {
+        WidgetSyncEngine.clearPendingInstall(appContext)
         isInstallerSessionOpen = false
         emitMessage(result.message)
       }
@@ -216,7 +237,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       emitMessage("Background monitor stopped")
     } else {
       if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
-        emitMessage("Add a GitHub repo first to start monitoring")
+        emitMessage("Add a repo in Settings or import repos.conf first")
         return
       }
       WidgetSyncService.start(appContext, WidgetSyncService.ACTION_START_MONITOR)
@@ -250,7 +271,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
     val current = _uiState.value.widgetConfig.trackedRepos
     if (current.any { it.equals(slug, ignoreCase = true) }) {
-      emitMessage("$slug is already in Live Repos")
+      emitMessage("$slug is already in repos.conf")
       return
     }
     val updated = current + slug
@@ -293,8 +314,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         it.copy(
           tokenStatusMessage = "Token cleared (public repos only)",
           tokenStatusValid = true,
-          latestGitHubRepos = emptyList(),
-          gitHubReposError = null,
         )
       }
       return
@@ -304,45 +323,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       val (ok, msg) = WidgetSyncEngine.verifyToken(rawToken)
       _uiState.update { it.copy(isVerifyingToken = false, tokenStatusMessage = msg, tokenStatusValid = ok) }
       emitMessage(msg)
-      if (ok) {
-        loadLatestGitHubRepos()
-      }
-    }
-  }
-
-  fun loadLatestGitHubRepos() {
-    val token = _uiState.value.widgetConfig.githubToken
-    if (token.isBlank()) {
-      _uiState.update {
-        it.copy(
-          latestGitHubRepos = emptyList(),
-          isLoadingGitHubRepos = false,
-          gitHubReposError = null,
-        )
-      }
-      return
-    }
-    viewModelScope.launch {
-      _uiState.update { it.copy(isLoadingGitHubRepos = true, gitHubReposError = null) }
-      val result = WidgetSyncEngine.discoverGitHubRepos(token = token, limit = 50)
-      result
-        .onSuccess { repos ->
-          _uiState.update {
-            it.copy(
-              latestGitHubRepos = repos,
-              isLoadingGitHubRepos = false,
-              gitHubReposError = null,
-            )
-          }
-        }
-        .onFailure { err ->
-          _uiState.update {
-            it.copy(
-              isLoadingGitHubRepos = false,
-              gitHubReposError = err.message ?: "Could not load GitHub repositories",
-            )
-          }
-        }
     }
   }
 
@@ -361,11 +341,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun refreshBuilds() {
-    if (_uiState.value.widgetConfig.githubToken.isNotBlank()) {
-      loadLatestGitHubRepos()
-    }
     if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
-      emitMessage("Add a GitHub repo first")
+      emitMessage("Import repos.conf or add a repo in Settings first")
       return
     }
     viewModelScope.launch {
@@ -380,7 +357,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun downloadRepo(repoSlug: String) {
     viewModelScope.launch {
-      emitMessage("Downloading & installing APK for $repoSlug…")
+      emitMessage("Downloading APK for $repoSlug…")
       val staged =
         WidgetSyncEngine.downloadAndExtractRepo(
           context = appContext,
@@ -389,11 +366,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           forceInstall = true,
         )
       refreshLocalStorage()
-      if (staged == null) {
-        emitMessage("Download failed for $repoSlug")
-      } else if (staged.stagedApkPath.isBlank()) {
+      if (staged != null && staged.stagedApkPath.isBlank()) {
         emitMessage("No .apk found in $repoSlug artifact")
-      } else if (staged.stage == WidgetRepoStage.INSTALLED) {
+      } else if (staged != null && staged.stage == WidgetRepoStage.INSTALLED) {
         emitMessage("Latest $repoSlug build is already installed on device")
       }
     }
@@ -436,7 +411,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               context = appContext,
               repoSlug = item.repoSlug,
               triggerAutoInstall = false,
-              forceInstall = false,
+              forceInstall = true,
             )
           if (staged != null && staged.stage == WidgetRepoStage.STAGED && staged.stagedApkPath.isNotBlank()) {
             enqueueOrLaunchInstall(File(staged.stagedApkPath), fromAutoTrigger = true)
@@ -470,74 +445,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       } else {
         emitMessage("Cache is already empty")
       }
-    }
-  }
-
-  fun pullSharedRepos(rawRepo: String, rawPath: String) {
-    val token = _uiState.value.widgetConfig.githubToken
-    SharedRepoSync.saveConfig(appContext, rawRepo, rawPath)
-    _uiState.update {
-      it.copy(
-        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
-        isSyncingSharedRepos = true,
-        sharedSyncMessage = null,
-      )
-    }
-    viewModelScope.launch {
-      SharedRepoSync.pullReposFromGitHub(appContext, token, rawRepo, rawPath)
-        .onSuccess { repos ->
-          applyImportedRepoList(repos, "Pulled ${repos.size} shared repo(s)")
-        }
-        .onFailure { err ->
-          val msg = err.message ?: "Failed to pull shared repos"
-          _uiState.update {
-            it.copy(
-              isSyncingSharedRepos = false,
-              sharedSyncMessage = msg,
-              sharedSyncSuccess = false,
-            )
-          }
-          emitMessage(msg)
-        }
-    }
-  }
-
-  fun pushSharedRepos(rawRepo: String, rawPath: String) {
-    val token = _uiState.value.widgetConfig.githubToken
-    val repos = _uiState.value.widgetConfig.trackedRepos
-    SharedRepoSync.saveConfig(appContext, rawRepo, rawPath)
-    _uiState.update {
-      it.copy(
-        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
-        isSyncingSharedRepos = true,
-        sharedSyncMessage = null,
-      )
-    }
-    viewModelScope.launch {
-      SharedRepoSync.pushReposToGitHub(appContext, token, rawRepo, rawPath, repos)
-        .onSuccess { count ->
-          val msg = "Pushed $count repo(s) to shared config"
-          _uiState.update {
-            it.copy(
-              sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
-              isSyncingSharedRepos = false,
-              sharedSyncMessage = msg,
-              sharedSyncSuccess = true,
-            )
-          }
-          emitMessage(msg)
-        }
-        .onFailure { err ->
-          val msg = err.message ?: "Failed to push shared repos"
-          _uiState.update {
-            it.copy(
-              isSyncingSharedRepos = false,
-              sharedSyncMessage = msg,
-              sharedSyncSuccess = false,
-            )
-          }
-          emitMessage(msg)
-        }
     }
   }
 
@@ -576,10 +483,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update {
       it.copy(
         widgetConfig = WidgetSyncEngine.loadConfig(appContext),
-        sharedSyncConfig = SharedRepoSync.loadConfig(appContext),
-        isSyncingSharedRepos = false,
-        sharedSyncMessage = successMsg,
-        sharedSyncSuccess = true,
       )
     }
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)

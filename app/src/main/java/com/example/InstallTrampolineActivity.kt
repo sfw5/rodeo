@@ -47,12 +47,14 @@ class InstallTrampolineActivity : Activity() {
     }
 
     runCatching {
+      WidgetSyncEngine.recordPendingInstall(applicationContext, apkFile)
       @Suppress("DEPRECATION")
       startActivityForResult(
         ApkPackageInstaller.buildInstallerViewIntent(this, apkFile, addNewTaskFlag = false),
         REQ_INSTALL,
       )
     }.onFailure { err ->
+      WidgetSyncEngine.clearPendingInstall(applicationContext)
       Toast.makeText(this, err.message ?: "Failed to launch Android Package Installer", Toast.LENGTH_SHORT).show()
       finishAndRemoveTaskCompat()
     }
@@ -64,7 +66,15 @@ class InstallTrampolineActivity : Activity() {
     if (requestCode == REQ_INSTALL) {
       val appCtx = applicationContext
       CoroutineScope(Dispatchers.IO).launch {
+        val confirmed = WidgetSyncEngine.verifyPendingInstall(appCtx)
         WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
+        if (confirmed != null) {
+          val runPart = if (confirmed.runNumber > 0) " #${confirmed.runNumber}" else ""
+          val verb = if (confirmed.isUpdate) "Updated" else "Installed"
+          android.os.Handler(android.os.Looper.getMainLooper()).post {
+            Toast.makeText(appCtx, "$verb ${confirmed.repoSlug}$runPart successfully", Toast.LENGTH_LONG).show()
+          }
+        }
       }
       finishAndRemoveTaskCompat()
     }

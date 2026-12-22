@@ -9,22 +9,29 @@
     - One-click Install All to all checked devices
 #>
 param(
-  [string]$SyncRepo = "",
-  [string]$SyncPath = "repos.conf",
   [string]$Device = "",
   [switch]$AutoInstall,
-  [switch]$Headless
+  [switch]$Headless,
+  [switch]$NoPause
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 trap {
+  $errLine = if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) { "Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "" }
+  $errMsg = "[ERROR] $($_.Exception.Message)"
   Write-Host ""
-  Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
-  if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
-    Write-Host "        Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" -ForegroundColor DarkGray
+  Write-Host $errMsg -ForegroundColor Red
+  if ($errLine) {
+    Write-Host "        $errLine" -ForegroundColor DarkGray
   }
-  if ($Host.Name -eq "ConsoleHost") {
+  try {
+    $logDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $logText = if ($errLine) { "$errMsg`r`n$errLine" } else { $errMsg }
+    Set-Content -Path (Join-Path $logDir "last-error-desktop.log") -Value $logText -Encoding UTF8
+  } catch {}
+  if (-not $NoPause -and $Host.Name -eq "ConsoleHost" -and $env:ARCHIVE_WATCHER_NO_PAUSE -ne "1") {
     Read-Host "Press Enter to exit" | Out-Null
   }
   exit 1
@@ -39,10 +46,10 @@ $CacheDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
 $OutDir = Join-Path $env:USERPROFILE "Downloads\gh-builds"
 $TokenFile = Join-Path $ConfigDir "token"
 $ReposFile = Join-Path $ConfigDir "repos.conf"
-$SyncCfgFile = Join-Path $ConfigDir "sync.json"
 $HiddenDevicesFile = Join-Path $ConfigDir "hidden_devices.json"
 $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
+$BuildsStateFile = Join-Path $CacheDir "builds_state.json"
 
 New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
 
@@ -80,6 +87,62 @@ function Save-JsonMap([string]$Path, [hashtable]$Map) {
   $dir = Split-Path -Parent $Path
   if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   ($Map | ConvertTo-Json -Depth 6) | Set-Content -Path $Path -Encoding UTF8
+}
+
+function Load-BuildsState {
+  $items = New-Object System.Collections.Generic.List[hashtable]
+  $savedAt = ""
+  if (Test-Path $BuildsStateFile) {
+    try {
+      $obj = Get-Content -Raw -Path $BuildsStateFile | ConvertFrom-Json
+      if ($null -ne $obj) {
+        if ($obj.savedAt) { $savedAt = [string]$obj.savedAt }
+        if ($null -ne $obj.builds) {
+          foreach ($b in @($obj.builds)) {
+            $repo = [string]$b.repo
+            if (-not $repo) { continue }
+            $apkPath = [string]$b.apkPath
+            if ($apkPath -and -not (Test-Path $apkPath)) { $apkPath = "" }
+            $items.Add(@{
+              repo    = $repo
+              run     = [string]$b.run
+              status  = if ($b.status) { [string]$b.status } else { "IDLE" }
+              detail  = [string]$b.detail
+              pkg     = [string]$b.pkg
+              sha     = [string]$b.sha
+              artId   = [string]$b.artId
+              apkPath = $apkPath
+              targets = @()
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+  return @{ builds = $items; savedAt = $savedAt }
+}
+
+function Save-BuildsState($Builds) {
+  $arr = @()
+  if ($null -ne $Builds) {
+    $arr = @($Builds | ForEach-Object {
+      @{
+        repo    = [string]$_.repo
+        run     = [string]$_.run
+        status  = [string]$_.status
+        detail  = [string]$_.detail
+        pkg     = [string]$_.pkg
+        sha     = [string]$_.sha
+        artId   = [string]$_.artId
+        apkPath = [string]$_.apkPath
+      }
+    })
+  }
+  $payload = @{
+    savedAt = (Get-Date).ToString("yyyy-MM-dd HH:mm")
+    builds  = $arr
+  }
+  Save-JsonMap $BuildsStateFile $payload
 }
 
 function Normalize-Token([string]$Raw) {
@@ -231,46 +294,6 @@ function Format-ReposConf([string[]]$Repos) {
     if ($null -ne $slug) { $lines += $slug }
   }
   return ($lines -join "`n") + "`n"
-}
-
-function Pull-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path) {
-  $cleanRepo = Extract-RepoSlug $RepoSlug
-  if ([string]::IsNullOrWhiteSpace($cleanRepo)) { throw "Invalid shared repo slug: $RepoSlug" }
-  $cleanPath = ($Path.TrimStart('/'))
-  if ([string]::IsNullOrWhiteSpace($cleanPath)) { $cleanPath = "repos.conf" }
-  $encodedPath = ($cleanPath -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
-  $resp = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token
-  if (-not $resp -or -not $resp.content) { throw "$cleanPath in $cleanRepo is empty or unreadable." }
-  $b64 = ($resp.content -replace '\s', '')
-  $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
-  $repos = Parse-ReposConf $text
-  Set-Content -Path $ReposFile -Value (Format-ReposConf $repos) -Encoding UTF8 -NoNewline
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $cleanPath }
-  return ,$repos
-}
-
-function Push-SharedRepos([string]$Token, [string]$RepoSlug, [string]$Path, [string[]]$Repos) {
-  $cleanRepo = Extract-RepoSlug $RepoSlug
-  if ([string]::IsNullOrWhiteSpace($cleanRepo)) { throw "Invalid shared repo slug: $RepoSlug" }
-  $cleanPath = ($Path.TrimStart('/'))
-  if ([string]::IsNullOrWhiteSpace($cleanPath)) { $cleanPath = "repos.conf" }
-  $encodedPath = ($cleanPath -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
-  $existingSha = $null
-  try {
-    $existing = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token
-    $existingSha = $existing.sha
-  } catch {}
-  $confText = Format-ReposConf $Repos
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($confText))
-  $payload = @{
-    message = "Update shared repos.conf from Windows APK Manager"
-    content = $b64
-  }
-  if (-not [string]::IsNullOrWhiteSpace($existingSha)) {
-    $payload["sha"] = $existingSha
-  }
-  Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$encodedPath" -Token $Token -Method "PUT" -Body $payload | Out-Null
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $cleanPath }
 }
 
 function Find-Adb {
@@ -470,12 +493,16 @@ function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
   return ""
 }
 
-function Load-RepoList([string]$Token, [string]$ActiveSyncRepo, [string]$ActiveSyncPath) {
+function Load-RepoList([string]$Token) {
   $localCandidates = @(
     $ReposFile,
     (Join-Path $PSScriptRoot "repos.conf"),
     (Join-Path $PSScriptRoot "..\repos.conf")
   )
+  if ($env:ARCHIVE_WATCHER_EXE_DIR) {
+    $localCandidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "repos.conf")
+    $localCandidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "..\repos.conf")
+  }
   foreach ($p in $localCandidates) {
     if ($p -and (Test-Path $p)) {
       $parsed = Parse-ReposConf (Get-Content -Raw -Path $p)
@@ -483,14 +510,6 @@ function Load-RepoList([string]$Token, [string]$ActiveSyncRepo, [string]$ActiveS
         return @{ repos = $parsed; source = $p }
       }
     }
-  }
-  if ($ActiveSyncRepo) {
-    try {
-      $pulled = Pull-SharedRepos -Token $Token -RepoSlug $ActiveSyncRepo -Path $ActiveSyncPath
-      if ($pulled.Count -gt 0) {
-        return @{ repos = $pulled; source = "GitHub:${ActiveSyncRepo}/${ActiveSyncPath}" }
-      }
-    } catch {}
   }
   $discovered = @()
   try {
@@ -754,10 +773,6 @@ function Install-BuildsToDevices {
 
 #region Headless CLI mode (for scripts / automation)
 
-$SyncCfg = Load-JsonMap $SyncCfgFile
-if (-not $SyncRepo -and $SyncCfg.ContainsKey("repo")) { $SyncRepo = $SyncCfg["repo"] }
-if ($SyncCfg.ContainsKey("path") -and $SyncPath -eq "repos.conf") { $SyncPath = $SyncCfg["path"] }
-
 if ($Headless -or $AutoInstall) {
   $tok = Read-SavedToken
   if ([string]::IsNullOrWhiteSpace($tok)) {
@@ -769,13 +784,14 @@ if ($Headless -or $AutoInstall) {
   if ($Device) {
     $devs = @($devs | Where-Object { $_.serial -eq $Device })
   }
-  $loaded = Load-RepoList -Token $tok -ActiveSyncRepo $SyncRepo -ActiveSyncPath $SyncPath
+  $loaded = Load-RepoList -Token $tok
   $instDb = Load-JsonMap $InstalledDbFile
   $artCache = Load-JsonMap $ArtifactCacheFile
   $builds = Sync-BuildsData -Token $tok -Repos $loaded.repos -Adb $adbExe -TargetDevices $devs -InstalledDb $instDb -ArtifactCache $artCache -OnProgress {
     param($msg, $cur, $tot)
     Write-Host $msg -ForegroundColor DarkGray
   }
+  Save-BuildsState $builds
   foreach ($b in $builds) {
     Write-Host ("[{0,-8}] {1} {2} - {3}" -f $b.status, $b.repo, $b.run, $b.detail)
   }
@@ -797,14 +813,14 @@ if ($Headless -or $AutoInstall) {
 
 $script:AdbPath = Find-Adb
 $script:Token = Read-SavedToken
-$script:SyncRepo = $SyncRepo
-$script:SyncPath = if ($SyncPath) { $SyncPath } else { "repos.conf" }
 $script:Devices = New-Object System.Collections.Generic.List[hashtable]
 $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
 $script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
-$script:Builds = New-Object System.Collections.Generic.List[hashtable]
-$script:Repos = @()
+$savedBuildsData = Load-BuildsState
+$script:Builds = $savedBuildsData.builds
+$script:SavedBuildsAt = $savedBuildsData.savedAt
+$script:Repos = @($script:Builds | ForEach-Object { $_.repo } | Where-Object { $_ })
 
 $BgDark = [System.Drawing.Color]::FromArgb(18, 22, 29)
 $CardDark = [System.Drawing.Color]::FromArgb(27, 33, 43)
@@ -858,8 +874,6 @@ $SubtitleLabel.AutoSize = $true
 $SubtitleLabel.Location = New-Object System.Drawing.Point(18, 39)
 
 $BtnSettings = New-DarkButton "Settings" 95
-$BtnPush = New-DarkButton "Push Repos" 105
-$BtnPull = New-DarkButton "Pull Repos" 105
 $BtnSync = New-DarkButton "Sync Builds" 115 ([System.Drawing.Color]::FromArgb(36, 98, 178))
 
 $HeaderButtons = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -868,7 +882,7 @@ $HeaderButtons.FlowDirection = "RightToLeft"
 $HeaderButtons.WrapContents = $false
 $HeaderButtons.AutoSize = $true
 $HeaderButtons.Padding = New-Object System.Windows.Forms.Padding(0, 8, 0, 0)
-$HeaderButtons.Controls.AddRange(@($BtnSettings, $BtnPush, $BtnPull, $BtnSync))
+$HeaderButtons.Controls.AddRange(@($BtnSettings, $BtnSync))
 
 $HeaderPanel.Controls.Add($TitleLabel)
 $HeaderPanel.Controls.Add($SubtitleLabel)
@@ -1194,8 +1208,8 @@ function Show-PairDeviceDialog {
 
 function Show-SettingsDialog {
   $dlg = New-Object System.Windows.Forms.Form
-  $dlg.Text = "Settings - GitHub & Shared Repo"
-  $dlg.Size = New-Object System.Drawing.Size(440, 290)
+  $dlg.Text = "Settings - GitHub Token"
+  $dlg.Size = New-Object System.Drawing.Size(440, 208)
   $dlg.StartPosition = "CenterParent"
   $dlg.FormBorderStyle = "FixedDialog"
   $dlg.MaximizeBox = $false
@@ -1214,48 +1228,23 @@ function Show-SettingsDialog {
   $txtTok.Text = $script:Token
   $txtTok.BackColor = $CardDark; $txtTok.ForeColor = $TextMain
 
-  $lblRepo = New-Object System.Windows.Forms.Label
-  $lblRepo.Text = "Shared Sync Repository (owner/repo)"
-  $lblRepo.Location = New-Object System.Drawing.Point(16, 74)
-  $lblRepo.AutoSize = $true
-  $txtRepo = New-Object System.Windows.Forms.TextBox
-  $txtRepo.Location = New-Object System.Drawing.Point(16, 94)
-  $txtRepo.Size = New-Object System.Drawing.Size(392, 24)
-  $txtRepo.Text = $script:SyncRepo
-  $txtRepo.BackColor = $CardDark; $txtRepo.ForeColor = $TextMain
-
-  $lblPath = New-Object System.Windows.Forms.Label
-  $lblPath.Text = "Shared Config Path (default: repos.conf)"
-  $lblPath.Location = New-Object System.Drawing.Point(16, 132)
-  $lblPath.AutoSize = $true
-  $txtPath = New-Object System.Windows.Forms.TextBox
-  $txtPath.Location = New-Object System.Drawing.Point(16, 152)
-  $txtPath.Size = New-Object System.Drawing.Size(392, 24)
-  $txtPath.Text = $script:SyncPath
-  $txtPath.BackColor = $CardDark; $txtPath.ForeColor = $TextMain
+  $lblHint = New-Object System.Windows.Forms.Label
+  $lblHint.Text = "Repos load automatically from local repos.conf or your GitHub account."
+  $lblHint.ForeColor = $TextSub
+  $lblHint.Location = New-Object System.Drawing.Point(16, 68)
+  $lblHint.Size = New-Object System.Drawing.Size(392, 20)
 
   $lblErr = New-Object System.Windows.Forms.Label
   $lblErr.Text = ""
   $lblErr.ForeColor = [System.Drawing.Color]::FromArgb(245, 108, 108)
-  $lblErr.Location = New-Object System.Drawing.Point(16, 184)
+  $lblErr.Location = New-Object System.Drawing.Point(16, 94)
   $lblErr.Size = New-Object System.Drawing.Size(392, 22)
 
   $btnSave = New-DarkButton "Save" 100 ([System.Drawing.Color]::FromArgb(36, 98, 178))
-  $btnSave.Location = New-Object System.Drawing.Point(200, 212)
+  $btnSave.Location = New-Object System.Drawing.Point(200, 124)
   $btnSave.Add_Click({
     $lblErr.Text = ""
     try {
-      $rawRepo = $txtRepo.Text.Trim()
-      $cleanRepo = ""
-      if ($rawRepo) {
-        $cleanRepo = Extract-RepoSlug $rawRepo
-        if (-not $cleanRepo) {
-          $lblErr.Text = "Enter a valid Shared Sync Repository (owner/repo)."
-          return
-        }
-      }
-      $cleanPath = $txtPath.Text.Trim().Replace('\', '/').TrimStart('/')
-      if (-not $cleanPath) { $cleanPath = "repos.conf" }
       $cleanTok = Normalize-Token $txtTok.Text
       $loginNote = ""
       if ($cleanTok -and $cleanTok -ne $script:Token) {
@@ -1268,9 +1257,6 @@ function Show-SettingsDialog {
         $lblErr.Text = ""
       }
       $script:Token = Save-TokenValue $cleanTok
-      $script:SyncRepo = $cleanRepo
-      $script:SyncPath = $cleanPath
-      Save-JsonMap $SyncCfgFile @{ repo = $script:SyncRepo; path = $script:SyncPath }
       Set-Status "Settings saved.$loginNote"
       $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
       $dlg.Close()
@@ -1281,12 +1267,12 @@ function Show-SettingsDialog {
   })
 
   $btnCancel = New-DarkButton "Cancel" 100
-  $btnCancel.Location = New-Object System.Drawing.Point(308, 212)
+  $btnCancel.Location = New-Object System.Drawing.Point(308, 124)
   $btnCancel.Add_Click({ $dlg.Close() })
 
   $dlg.AcceptButton = $btnSave
   $dlg.CancelButton = $btnCancel
-  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblRepo, $txtRepo, $lblPath, $txtPath, $lblErr, $btnSave, $btnCancel))
+  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblHint, $lblErr, $btnSave, $btnCancel))
   [void]$dlg.ShowDialog($Form)
 }
 
@@ -1300,13 +1286,14 @@ function Run-Sync {
   try {
     Refresh-DeviceList
     $checked = Get-CheckedDevices
-    $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
+    $loaded = Load-RepoList -Token $script:Token
     $script:Repos = $loaded.repos
     Set-Status "Loaded $($script:Repos.Count) repos from $($loaded.source)..." 0 1
     $script:Builds = Sync-BuildsData -Token $script:Token -Repos $script:Repos -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb -ArtifactCache $script:ArtifactCache -OnProgress {
       param($msg, $cur, $tot)
       Set-Status $msg $cur ([Math]::Max($tot, 1))
     }
+    Save-BuildsState $script:Builds
     Render-Builds
     $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
     $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
@@ -1373,61 +1360,6 @@ $BtnPairDevice.Add_Click({ Show-PairDeviceDialog })
 $BtnSettings.Add_Click({ Show-SettingsDialog })
 $BtnSync.Add_Click({ Run-Sync })
 
-$BtnPull.Add_Click({
-  if (-not $script:Token -or -not $script:SyncRepo) {
-    Set-Status "Set your GitHub token and shared repo (owner/repo) in Settings first."
-    Show-SettingsDialog
-  }
-  if (-not $script:Token -or -not $script:SyncRepo) { return }
-  $BtnPull.Enabled = $false
-  $BtnPush.Enabled = $false
-  try {
-    Set-Status "Pulling $($script:SyncPath) from $($script:SyncRepo)..."
-    $pulled = Pull-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath
-    $script:Repos = $pulled
-    $existing = @{}
-    foreach ($b in $script:Builds) { $existing[$b.repo.ToLowerInvariant()] = $b }
-    $merged = New-Object System.Collections.Generic.List[hashtable]
-    foreach ($r in $pulled) {
-      $k = $r.ToLowerInvariant()
-      if ($existing.ContainsKey($k)) { $merged.Add($existing[$k]) }
-      else { $merged.Add(@{ repo = $r; run = ""; status = "IDLE"; detail = "Pulled from shared config - click Sync Builds"; pkg = ""; sha = ""; artId = ""; apkPath = ""; targets = @() }) }
-    }
-    $script:Builds = $merged
-    Render-Builds
-    Set-Status "Pulled $($pulled.Count) repo(s) from $($script:SyncRepo)/$($script:SyncPath)"
-  } catch {
-    Set-Status "Pull failed: $($_.Exception.Message)"
-  } finally {
-    $BtnPull.Enabled = $true
-    $BtnPush.Enabled = $true
-  }
-})
-
-$BtnPush.Add_Click({
-  if (-not $script:Token -or -not $script:SyncRepo) {
-    Set-Status "Set your GitHub token and shared repo (owner/repo) in Settings first."
-    Show-SettingsDialog
-  }
-  if (-not $script:Token -or -not $script:SyncRepo) { return }
-  $BtnPull.Enabled = $false
-  $BtnPush.Enabled = $false
-  try {
-    if ($script:Repos.Count -eq 0) {
-      $loaded = Load-RepoList -Token $script:Token -ActiveSyncRepo $script:SyncRepo -ActiveSyncPath $script:SyncPath
-      $script:Repos = $loaded.repos
-    }
-    Set-Status "Pushing $($script:Repos.Count) repo(s) to $($script:SyncRepo)/$($script:SyncPath)..."
-    Push-SharedRepos -Token $script:Token -RepoSlug $script:SyncRepo -Path $script:SyncPath -Repos $script:Repos
-    Set-Status "Pushed $($script:Repos.Count) repo(s) to $($script:SyncRepo)/$($script:SyncPath)"
-  } catch {
-    Set-Status "Push failed: $($_.Exception.Message)"
-  } finally {
-    $BtnPull.Enabled = $true
-    $BtnPush.Enabled = $true
-  }
-})
-
 $BtnInstallAll.Add_Click({
   $checked = Get-CheckedDevices
   if (-not $script:AdbPath -or $checked.Count -eq 0) {
@@ -1448,6 +1380,7 @@ $BtnInstallAll.Add_Click({
         $b.detail = $cmp.detail
       }
     }
+    Save-BuildsState $script:Builds
     Render-Builds
     $summary = "Install All complete | $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)."
     if ($res.firstError) { $summary = "$summary $($res.firstError)" }
@@ -1460,6 +1393,11 @@ $BtnInstallAll.Add_Click({
 
 $Form.Add_Shown({
   Refresh-DeviceList
+  if ($script:Builds.Count -gt 0) {
+    Render-Builds
+    $savedNote = if ($script:SavedBuildsAt) { " from $($script:SavedBuildsAt)" } else { "" }
+    Set-Status "Restored $($script:Builds.Count) saved build(s)$savedNote."
+  }
   if ($script:Token) {
     Set-Status "Auto-syncing GitHub Actions builds..."
     [System.Windows.Forms.Application]::DoEvents()
@@ -1468,7 +1406,7 @@ $Form.Add_Shown({
     } catch {
       Set-Status "Sync failed: $($_.Exception.Message)"
     }
-  } else {
+  } elseif ($script:Builds.Count -eq 0) {
     Set-Status "Click Settings to save your GitHub token, then Sync Builds."
   }
 })

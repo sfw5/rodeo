@@ -1,0 +1,27 @@
+name: Build Windows Executables
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "windows/**"
+      - ".github/workflows/build-windows-exe.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile standalone Windows launchers
+        shell: powershell
+        run: ./windows/launcher/Build-Exe.ps1
+
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-executables
+          path: windows/launcher/dist/*.exe
+          if-no-files-found: error

@@ -310,8 +310,6 @@
     </div>
     <div class="toolbar">
       <button id="btnSync" class="primary">Sync Builds</button>
-      <button id="btnPull">Pull Repos</button>
-      <button id="btnPush">Push Repos</button>
       <button id="btnSettings">Settings</button>
     </div>
   </header>
@@ -392,20 +390,13 @@
   <!-- Settings Modal -->
   <div id="settingsModal" class="backdrop" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="modal">
-      <h2>Settings — GitHub &amp; Shared Repo</h2>
+      <h2>Settings — GitHub Token</h2>
       <p id="tokenHint">Token is stored locally on Windows and never returned to the browser.</p>
       <div class="field">
         <label for="cfgToken">GitHub Personal Access Token (leave blank to keep saved)</label>
         <input id="cfgToken" type="password" placeholder="ghp_..." />
       </div>
-      <div class="field">
-        <label for="cfgRepo">Shared Sync Repository (owner/repo)</label>
-        <input id="cfgRepo" type="text" placeholder="owner/archive-watcher-config" />
-      </div>
-      <div class="field">
-        <label for="cfgPath">Shared Config Path</label>
-        <input id="cfgPath" type="text" value="repos.conf" />
-      </div>
+      <p>Repos are loaded automatically from your local <code>repos.conf</code> or your GitHub account.</p>
       <p id="settingsError" style="color:var(--danger);display:none"></p>
       <div class="modal-actions">
         <button id="btnClearToken" style="margin-right:auto;display:none">Clear Saved Token</button>
@@ -424,8 +415,6 @@
       hasToken: false,
       tokenSource: "",
       hiddenCount: 0,
-      syncRepo: "",
-      syncPath: "repos.conf",
       adbFound: false,
       busy: false,
     };
@@ -448,8 +437,6 @@
       state.hasToken = Boolean(data.hasToken);
       state.tokenSource = data.tokenSource || "";
       state.hiddenCount = Number(data.hiddenCount || 0);
-      state.syncRepo = data.syncRepo || "";
-      state.syncPath = data.syncPath || "repos.conf";
       state.adbFound = Boolean(data.adbFound);
       state.devices = Array.isArray(data.devices) ? data.devices : [];
       state.builds = Array.isArray(data.builds) ? data.builds : [];
@@ -596,8 +583,6 @@
       const installBtn = $("btnInstallAll");
 
       $("btnSync").disabled = state.busy;
-      $("btnPull").disabled = state.busy;
-      $("btnPush").disabled = state.busy;
       $("btnRefreshDevices").disabled = state.busy;
       $("btnPair").disabled = state.busy;
 
@@ -665,7 +650,7 @@
         updateButtons();
         const repos = Array.isArray(start.repos) ? start.repos : [];
         if (repos.length === 0) {
-          $("statusText").textContent = "No repositories found. Add repos to repos.conf or Pull from Settings.";
+          $("statusText").textContent = "No repositories found. Add repos to repos.conf or check your GitHub token.";
           return;
         }
         const selected = [...state.selectedSerials];
@@ -707,42 +692,6 @@
       }
     });
 
-    $("btnPull").addEventListener("click", async () => {
-      if (!state.hasToken || !state.syncRepo) {
-        $("statusText").textContent = "Set your GitHub token and shared repo (owner/repo) in Settings first.";
-        openSettings();
-        return;
-      }
-      state.busy = true;
-      updateButtons();
-      $("statusText").textContent = `Pulling ${state.syncPath} from ${state.syncRepo}…`;
-      try {
-        applyState(await api("/api/shared/pull", "POST", {}));
-      } catch (err) {
-        $("statusText").textContent = `Pull failed: ${err.message}`;
-        state.busy = false;
-        updateButtons();
-      }
-    });
-
-    $("btnPush").addEventListener("click", async () => {
-      if (!state.hasToken || !state.syncRepo) {
-        $("statusText").textContent = "Set your GitHub token and shared repo (owner/repo) in Settings first.";
-        openSettings();
-        return;
-      }
-      state.busy = true;
-      updateButtons();
-      $("statusText").textContent = `Pushing ${state.syncPath} to ${state.syncRepo}…`;
-      try {
-        applyState(await api("/api/shared/push", "POST", {}));
-      } catch (err) {
-        $("statusText").textContent = `Push failed: ${err.message}`;
-        state.busy = false;
-        updateButtons();
-      }
-    });
-
     $("btnPair").addEventListener("click", () => $("pairModal").classList.add("open"));
     $("btnClosePair").addEventListener("click", () => $("pairModal").classList.remove("open"));
 
@@ -775,8 +724,6 @@
 
     function openSettings() {
       $("cfgToken").value = "";
-      $("cfgRepo").value = state.syncRepo;
-      $("cfgPath").value = state.syncPath || "repos.conf";
       $("settingsError").textContent = "";
       $("settingsError").style.display = "none";
       const src = state.tokenSource ? ` (source: ${state.tokenSource})` : "";
@@ -798,8 +745,6 @@
         const updated = await api("/api/settings", "POST", {
           clearToken: true,
           token: "",
-          syncRepo: $("cfgRepo").value.trim(),
-          syncPath: $("cfgPath").value.trim() || "repos.conf",
         });
         applyState(updated);
         openSettings();
@@ -819,8 +764,6 @@
       try {
         const payload = {
           token: $("cfgToken").value.trim(),
-          syncRepo: $("cfgRepo").value.trim(),
-          syncPath: $("cfgPath").value.trim() || "repos.conf",
         };
         const updated = await api("/api/settings", "POST", payload);
         applyState(updated);

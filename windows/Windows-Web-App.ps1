@@ -6,18 +6,27 @@
 #>
 param(
   [int]$Port = 47831,
-  [switch]$NoBrowser
+  [switch]$NoBrowser,
+  [switch]$NoPause
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 trap {
+  $errLine = if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) { "Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "" }
+  $errMsg = "[ERROR] $($_.Exception.Message)"
   Write-Host ""
-  Write-Host "[ERROR] $($_.Exception.Message)" -ForegroundColor Red
-  if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) {
-    Write-Host "        Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" -ForegroundColor DarkGray
+  Write-Host $errMsg -ForegroundColor Red
+  if ($errLine) {
+    Write-Host "        $errLine" -ForegroundColor DarkGray
   }
-  if ($Host.Name -eq "ConsoleHost") {
+  try {
+    $logDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $logText = if ($errLine) { "$errMsg`r`n$errLine" } else { $errMsg }
+    Set-Content -Path (Join-Path $logDir "last-error-web.log") -Value $logText -Encoding UTF8
+  } catch {}
+  if (-not $NoPause -and $Host.Name -eq "ConsoleHost" -and $env:ARCHIVE_WATCHER_NO_PAUSE -ne "1") {
     Read-Host "Press Enter to exit" | Out-Null
   }
   exit 1
@@ -35,10 +44,10 @@ $CacheDir = Join-Path $env:LOCALAPPDATA "ArchiveWatcher\cache"
 $OutDir = Join-Path $env:USERPROFILE "Downloads\gh-builds"
 $TokenFile = Join-Path $ConfigDir "token"
 $ReposFile = Join-Path $ConfigDir "repos.conf"
-$SyncCfgFile = Join-Path $ConfigDir "sync.json"
 $HiddenDevicesFile = Join-Path $ConfigDir "hidden_devices.json"
 $InstalledDbFile = Join-Path $CacheDir "installed.json"
 $ArtifactCacheFile = Join-Path $CacheDir "artifacts.json"
+$BuildsStateFile = Join-Path $CacheDir "builds_state.json"
 New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $OutDir | Out-Null
 
 function Invoke-Native([string]$Exe, [string[]]$CmdArgs) {
@@ -71,6 +80,61 @@ function Save-JsonMap([string]$Path, [hashtable]$Map) {
   $dir = Split-Path -Parent $Path
   if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   ($Map | ConvertTo-Json -Depth 6) | Set-Content -Path $Path -Encoding UTF8
+}
+
+function Load-BuildsState {
+  $items = New-Object System.Collections.Generic.List[hashtable]
+  $savedAt = ""
+  if (Test-Path $BuildsStateFile) {
+    try {
+      $obj = Get-Content -Raw -Path $BuildsStateFile | ConvertFrom-Json
+      if ($null -ne $obj) {
+        if ($obj.savedAt) { $savedAt = [string]$obj.savedAt }
+        if ($null -ne $obj.builds) {
+          foreach ($b in @($obj.builds)) {
+            $repo = [string]$b.repo
+            if (-not $repo) { continue }
+            $apkPath = [string]$b.apkPath
+            if ($apkPath -and -not (Test-Path $apkPath)) { $apkPath = "" }
+            $items.Add(@{
+              repo    = $repo
+              run     = [string]$b.run
+              status  = if ($b.status) { [string]$b.status } else { "IDLE" }
+              detail  = [string]$b.detail
+              pkg     = [string]$b.pkg
+              sha     = [string]$b.sha
+              artId   = [string]$b.artId
+              apkPath = $apkPath
+            })
+          }
+        }
+      }
+    } catch {}
+  }
+  return @{ builds = $items.ToArray(); savedAt = $savedAt }
+}
+
+function Save-BuildsState($Builds) {
+  $arr = @()
+  if ($null -ne $Builds) {
+    $arr = @($Builds | ForEach-Object {
+      @{
+        repo    = [string]$_.repo
+        run     = [string]$_.run
+        status  = [string]$_.status
+        detail  = [string]$_.detail
+        pkg     = [string]$_.pkg
+        sha     = [string]$_.sha
+        artId   = [string]$_.artId
+        apkPath = [string]$_.apkPath
+      }
+    })
+  }
+  $payload = @{
+    savedAt = (Get-Date).ToString("yyyy-MM-dd HH:mm")
+    builds  = $arr
+  }
+  Save-JsonMap $BuildsStateFile $payload
 }
 
 function Normalize-Token([string]$Raw) {
@@ -388,15 +452,13 @@ function Compare-Build($Repo, $Pkg, $ApkSha, $Adb, $Targets, $InstDb) {
   }
 }
 
-$SyncCfg = Load-JsonMap $SyncCfgFile
+$savedBuilds = Load-BuildsState
 $script:State = @{
-  syncRepo    = if ($SyncCfg.ContainsKey("repo")) { $SyncCfg["repo"] } else { "" }
-  syncPath    = if ($SyncCfg.ContainsKey("path")) { $SyncCfg["path"] } else { "repos.conf" }
   adbPath     = Find-Adb
   devices     = @()
-  repos       = @()
-  builds      = @()
-  status      = "Ready."
+  repos       = @($savedBuilds.builds | ForEach-Object { $_.repo } | Where-Object { $_ })
+  builds      = @($savedBuilds.builds)
+  status      = if ($savedBuilds.builds.Count -gt 0 -and $savedBuilds.savedAt) { "Restored $($savedBuilds.builds.Count) saved build(s) from $($savedBuilds.savedAt)." } elseif ($savedBuilds.builds.Count -gt 0) { "Restored $($savedBuilds.builds.Count) saved build(s)." } else { "Ready." }
   progress    = 0
   progressMax = 1
   busy        = $false
@@ -414,8 +476,6 @@ function Get-PublicState {
   return @{
     hasToken    = [bool](-not [string]::IsNullOrWhiteSpace($tokInfo.token))
     tokenSource = $tokInfo.source
-    syncRepo    = $script:State.syncRepo
-    syncPath    = $script:State.syncPath
     adbFound    = [bool](-not [string]::IsNullOrWhiteSpace($script:State.adbPath))
     devices     = @($script:State.devices)
     hiddenCount = if ($script:HiddenDevices) { $script:HiddenDevices.Count } else { 0 }
@@ -448,67 +508,21 @@ function Read-JsonBody($Req) {
   }
 }
 
-function Pull-Shared([string]$Tok) {
-  $cleanRepo = Extract-RepoSlug $script:State.syncRepo
-  if (-not $cleanRepo) { throw "Set a valid shared owner/repo in Settings." }
-  $path = $script:State.syncPath.TrimStart('/')
-  if (-not $path) { $path = "repos.conf" }
-  $enc = ($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
-  $resp = Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok
-  if (-not $resp -or -not $resp.content) { throw "$path in $cleanRepo is empty or unreadable." }
-  $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($resp.content -replace '\s', '')))
-  $repos = Parse-ReposConf $text
-  Set-Content -Path $ReposFile -Value (Format-ReposConf $repos) -Encoding UTF8 -NoNewline
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $path }
-  $script:State.syncRepo = $cleanRepo
-  $script:State.syncPath = $path
-  $script:State.repos = $repos
-  $existing = @{}
-  foreach ($b in $script:State.builds) { $existing[$b.repo.ToLowerInvariant()] = $b }
-  $merged = New-Object System.Collections.Generic.List[hashtable]
-  foreach ($r in $repos) {
-    $k = $r.ToLowerInvariant()
-    if ($existing.ContainsKey($k)) { $merged.Add($existing[$k]) }
-    else { $merged.Add(@{ repo = $r; run = ""; status = "IDLE"; detail = "Pulled from shared config - click Sync Builds"; pkg = ""; sha = ""; artId = ""; apkPath = "" }) }
-  }
-  $script:State.builds = $merged.ToArray()
-  return ,$repos
-}
-
-function Push-Shared([string]$Tok) {
-  $cleanRepo = Extract-RepoSlug $script:State.syncRepo
-  if (-not $cleanRepo) { throw "Set a valid shared owner/repo in Settings." }
-  $path = $script:State.syncPath.TrimStart('/')
-  if (-not $path) { $path = "repos.conf" }
-  $enc = ($path -split '/' | ForEach-Object { [Uri]::EscapeDataString($_) }) -join '/'
-  $sha = $null
-  try { $sha = (Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok).sha } catch {}
-  $reposToPush = @($script:State.repos)
-  if ($reposToPush.Count -eq 0 -and (Test-Path $ReposFile)) {
-    $reposToPush = Parse-ReposConf (Get-Content -Raw -Path $ReposFile)
-  }
-  if ($reposToPush.Count -eq 0 -and $script:State.builds.Count -gt 0) {
-    $reposToPush = @($script:State.builds | ForEach-Object { $_.repo } | Where-Object { $_ })
-  }
-  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Format-ReposConf $reposToPush)))
-  $payload = @{ message = "Update shared repos.conf from Windows Web App"; content = $b64 }
-  if ($sha) { $payload["sha"] = $sha }
-  Invoke-GitHubApi -PathOrUrl "/repos/$cleanRepo/contents/$enc" -Token $Tok -Method "PUT" -Body $payload | Out-Null
-  Save-JsonMap $SyncCfgFile @{ repo = $cleanRepo; path = $path }
-  $script:State.syncRepo = $cleanRepo
-  $script:State.syncPath = $path
-  $script:State.repos = $reposToPush
-}
-
 function Resolve-Repos([string]$Tok) {
-  foreach ($p in @($ReposFile, (Join-Path $PSScriptRoot "repos.conf"), (Join-Path $PSScriptRoot "..\repos.conf"))) {
+  $candidates = @(
+    $ReposFile,
+    (Join-Path $PSScriptRoot "repos.conf"),
+    (Join-Path $PSScriptRoot "..\repos.conf")
+  )
+  if ($env:ARCHIVE_WATCHER_EXE_DIR) {
+    $candidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "repos.conf")
+    $candidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "..\repos.conf")
+  }
+  foreach ($p in $candidates) {
     if ($p -and (Test-Path $p)) {
       $parsed = Parse-ReposConf (Get-Content -Raw -Path $p)
       if ($parsed.Count -gt 0) { return $parsed }
     }
-  }
-  if ($script:State.syncRepo) {
-    try { return (Pull-Shared $Tok) } catch {}
   }
   $apiRepos = Invoke-GitHubApi -PathOrUrl "/user/repos?per_page=100&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member" -Token $Tok
   return @($apiRepos | ForEach-Object { $_.full_name } | Where-Object { $_ })
@@ -595,19 +609,6 @@ try {
           [void](Save-TokenValue $cleanTok)
           if ($userObj -and $userObj.login) { $loginNote = " Signed in as @$($userObj.login)." }
         }
-        $rawRepo = ([string]$body.syncRepo).Trim()
-        if ($rawRepo) {
-          $cleanRepo = Extract-RepoSlug $rawRepo
-          if (-not $cleanRepo) {
-            throw "Enter a valid Shared Sync Repository (owner/repo)."
-          }
-          $script:State.syncRepo = $cleanRepo
-        } else {
-          $script:State.syncRepo = ""
-        }
-        $sp = ([string]$body.syncPath).Trim().Replace('\', '/').TrimStart('/')
-        $script:State.syncPath = if ($sp) { $sp } else { "repos.conf" }
-        Save-JsonMap $SyncCfgFile @{ repo = $script:State.syncRepo; path = $script:State.syncPath }
         $script:State.status = "Settings saved.$loginNote"
         Send-Json $resp 200 (Get-PublicState)
       }
@@ -658,21 +659,6 @@ try {
         $out = (Invoke-Native $script:State.adbPath @("connect", $connAddr)).text
         $script:State.devices = @(Get-ConnectedAdbDevices -Adb $script:State.adbPath)
         Send-Json $resp 200 @{ ok = $true; output = $out; state = (Get-PublicState) }
-      }
-      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/shared/pull") {
-        $tok = Read-SavedToken
-        if (-not $tok) { throw "Save a GitHub token first." }
-        $repos = Pull-Shared $tok
-        $script:State.status = "Pulled $($repos.Count) repo(s) from $($script:State.syncRepo)/$($script:State.syncPath)."
-        Send-Json $resp 200 (Get-PublicState)
-      }
-      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/shared/push") {
-        $tok = Read-SavedToken
-        if (-not $tok) { throw "Save a GitHub token first." }
-        if ($script:State.repos.Count -eq 0) { $script:State.repos = @(Resolve-Repos $tok) }
-        Push-Shared $tok
-        $script:State.status = "Pushed $($script:State.repos.Count) repo(s) to $($script:State.syncRepo)/$($script:State.syncPath)."
-        Send-Json $resp 200 (Get-PublicState)
       }
       elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/sync/start") {
         $tok = Read-SavedToken
@@ -778,6 +764,7 @@ try {
         }
         if (-not $replaced) { $updatedList.Add($entry) }
         $script:State.builds = $updatedList.ToArray()
+        Save-BuildsState $script:State.builds
         $script:State.progressMax = $total
         $script:State.progress = [Math]::Min($idx + 1, $total)
         if ($script:State.progress -ge $total) {
@@ -866,6 +853,7 @@ try {
         }
 
         $script:State.builds = $builds.ToArray()
+        Save-BuildsState $script:State.builds
         $outN = @($script:State.builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
         $sameN = @($script:State.builds | Where-Object { $_.status -eq "SAME" }).Count
         $script:State.progress = $script:State.progressMax
@@ -932,6 +920,7 @@ try {
             $item.detail = $cmp.detail
           }
         }
+        Save-BuildsState $script:State.builds
         $summary = "Install All complete | $ok succeeded, $fail failed across $($targets.Count) device(s)."
         if ($firstErr) { $summary = "$summary $firstErr" }
         $script:State.status = $summary

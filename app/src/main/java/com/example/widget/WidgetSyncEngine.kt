@@ -17,6 +17,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -129,6 +131,25 @@ data class DiscoveredRepo(
   val htmlUrl: String = "",
 )
 
+data class PendingInstall(
+  val repoSlug: String,
+  val packageName: String,
+  val runNumber: Int,
+  val versionName: String,
+  val expectedSha256: String,
+  val prevLastUpdateTime: Long,
+  val startedAtMs: Long,
+)
+
+data class InstallConfirmation(
+  val repoSlug: String,
+  val packageName: String,
+  val runNumber: Int,
+  val versionName: String,
+  val installedAtMs: Long,
+  val isUpdate: Boolean = false,
+)
+
 sealed interface AssistantEvent {
   data class ReadyForAutoInstall(
     val repoSlug: String,
@@ -141,26 +162,44 @@ sealed interface AssistantEvent {
   data class PackageInstalled(
     val repoSlug: String,
     val packageName: String,
+    val runNumber: Int = 0,
+    val versionName: String = "",
+    val isUpdate: Boolean = false,
+  ) : AssistantEvent
+
+  data class DownloadFailed(
+    val repoSlug: String,
+    val message: String,
+  ) : AssistantEvent
+
+  data class InstallNotCompleted(
+    val repoSlug: String,
+    val message: String,
   ) : AssistantEvent
 }
 
 object WidgetSyncEngine {
   private const val PREFS_NAME = "build_progress_widget_prefs"
   private const val KEY_REPOS = "tracked_repos"
+  private const val KEY_REPOS_SEEDED = "repos_seeded_from_asset"
   private const val KEY_TOKEN = "github_token"
   private const val KEY_NOTIFS = "notifications_enabled"
   private const val KEY_AUTO_DOWNLOAD = "auto_download_enabled"
   private const val KEY_AUTO_INSTALL = "auto_install_enabled"
   private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
   private const val KEY_SNAPSHOT = "snapshot_json"
+  private const val KEY_PENDING_INSTALL = "pending_install_json"
   private const val KEY_NOTIFIED_RUNS = "notified_runs"
   private const val KEY_AUTO_DOWNLOADED_RUNS = "auto_downloaded_runs"
   private const val KEY_NO_APK_RUNS = "no_apk_runs"
   private const val KEY_SAF_TREE_URI = "saf_output_tree_uri"
   private const val USER_AGENT = "GitHubAssistant-Android/1.0"
   private const val MAX_EXTRACT_MB = 512
+  private const val DOWNLOAD_RETRY_COOLDOWN_MS = 10L * 60L * 1000L
 
   private val syncMutex = Mutex()
+  private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
+  private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
 
@@ -168,10 +207,26 @@ object WidgetSyncEngine {
   val events: SharedFlow<AssistantEvent> = _events.asSharedFlow()
 
   fun loadConfig(context: Context): WidgetConfig {
-    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val rawRepos = prefs.getString(KEY_REPOS, "") ?: ""
-    val repos =
+    var repos =
       rawRepos.split("\n").mapNotNull { extractRepoSlug(it) }.distinctBy { it.lowercase() }
+    if (repos.isEmpty() && !prefs.getBoolean(KEY_REPOS_SEEDED, false)) {
+      val seeded =
+        runCatching {
+          appCtx.assets.open("repos.conf").bufferedReader(Charsets.UTF_8).use {
+            SharedRepoSync.parseReposConf(it.readText())
+          }
+        }.getOrDefault(emptyList())
+      if (seeded.isNotEmpty()) {
+        repos = seeded
+        prefs.edit()
+          .putString(KEY_REPOS, seeded.joinToString("\n"))
+          .putBoolean(KEY_REPOS_SEEDED, true)
+          .apply()
+      }
+    }
     return WidgetConfig(
       trackedRepos = repos,
       githubToken = normalizeToken(prefs.getString(KEY_TOKEN, "") ?: ""),
@@ -187,7 +242,137 @@ object WidgetSyncEngine {
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_REPOS, clean.joinToString("\n"))
+      .putBoolean(KEY_REPOS_SEEDED, true)
       .apply()
+  }
+
+  fun recordPendingInstall(context: Context, apkFile: File) {
+    if (!apkFile.exists()) return
+    val appCtx = context.applicationContext
+    val pkgInfo = ApkPackageInstaller.inspectApkPackage(appCtx, apkFile) ?: return
+    val sha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
+    val prevInstalled = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName)
+    val snap = loadSnapshot(appCtx)
+    val matchedRepo =
+      snap.repos.firstOrNull {
+        it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
+      } ?: snap.repos.firstOrNull {
+        it.apkPackageName.equals(pkgInfo.packageName, ignoreCase = true)
+      }
+    val json =
+      JSONObject().apply {
+        put("repoSlug", matchedRepo?.repoSlug ?: pkgInfo.packageName)
+        put("packageName", pkgInfo.packageName)
+        put("runNumber", matchedRepo?.runNumber ?: 0)
+        put("versionName", pkgInfo.versionName)
+        put("expectedSha256", sha)
+        put("prevLastUpdateTime", prevInstalled?.lastUpdateTime ?: 0L)
+        put("startedAtMs", System.currentTimeMillis())
+      }
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_PENDING_INSTALL, json.toString())
+      .apply()
+  }
+
+  fun loadPendingInstall(context: Context): PendingInstall? {
+    val raw =
+      context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_PENDING_INSTALL, null)
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+      val o = JSONObject(raw)
+      val pkg = o.optString("packageName").takeIf { it.isNotBlank() } ?: return null
+      PendingInstall(
+        repoSlug = o.optString("repoSlug").ifBlank { pkg },
+        packageName = pkg,
+        runNumber = o.optInt("runNumber", 0),
+        versionName = o.optString("versionName"),
+        expectedSha256 = o.optString("expectedSha256"),
+        prevLastUpdateTime = o.optLong("prevLastUpdateTime", 0L),
+        startedAtMs = o.optLong("startedAtMs", 0L),
+      )
+    }.getOrNull()
+  }
+
+  fun clearPendingInstall(context: Context) {
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .remove(KEY_PENDING_INSTALL)
+      .apply()
+  }
+
+  suspend fun verifyPendingInstall(context: Context): InstallConfirmation? = withContext(Dispatchers.IO) {
+    val appCtx = context.applicationContext
+    val pending = loadPendingInstall(appCtx) ?: return@withContext null
+    clearPendingInstall(appCtx)
+
+    val installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
+    val shaMatches =
+      installed != null &&
+        pending.expectedSha256.isNotBlank() &&
+        !installed.apkSha256.isNullOrBlank() &&
+        installed.apkSha256 == pending.expectedSha256
+    val freshUpdate =
+      installed != null &&
+        installed.lastUpdateTime > pending.prevLastUpdateTime &&
+        installed.lastUpdateTime >= (pending.startedAtMs - 5_000L)
+
+    if (installed != null && (shaMatches || freshUpdate)) {
+      val wasUpdate = pending.prevLastUpdateTime > 0L
+      val confirmedAt = System.currentTimeMillis()
+      val confirmation =
+        InstallConfirmation(
+          repoSlug = pending.repoSlug,
+          packageName = pending.packageName,
+          runNumber = pending.runNumber,
+          versionName = installed.versionName.ifBlank { pending.versionName },
+          installedAtMs = confirmedAt,
+          isUpdate = wasUpdate,
+        )
+      val snap = loadSnapshot(appCtx)
+      val updatedRepos =
+        snap.repos.map { item ->
+          if (item.repoSlug.equals(pending.repoSlug, ignoreCase = true) ||
+            item.apkPackageName.equals(pending.packageName, ignoreCase = true)
+          ) {
+            val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
+            item.copy(
+              stage = WidgetRepoStage.INSTALLED,
+              progressPercent = 100,
+              badgeText = "INSTALLED",
+              detailText = "${runTag}Installed on device",
+              apkPackageName = item.apkPackageName.ifBlank { pending.packageName },
+              installedAtMs = confirmedAt,
+            )
+          } else {
+            item
+          }
+        }
+      saveAndBroadcast(appCtx, snap.copy(repos = sortReposForProductivity(updatedRepos)))
+      if (loadConfig(appCtx).notificationsEnabled) {
+        WidgetNotificationHelper.showInstalledNotification(appCtx, pending.packageName, pending.repoSlug)
+      }
+      _events.tryEmit(
+        AssistantEvent.PackageInstalled(
+          repoSlug = confirmation.repoSlug,
+          packageName = confirmation.packageName,
+          runNumber = confirmation.runNumber,
+          versionName = confirmation.versionName,
+          isUpdate = confirmation.isUpdate,
+        ),
+      )
+      confirmation
+    } else {
+      val msg =
+        if (installed != null && pending.expectedSha256.isNotBlank() && !installed.apkSha256.isNullOrBlank()) {
+          "Update wasn't completed for ${pending.repoSlug} (signature mismatch or cancelled)."
+        } else {
+          "Install wasn't completed for ${pending.repoSlug}."
+        }
+      _events.tryEmit(AssistantEvent.InstallNotCompleted(pending.repoSlug, msg))
+      null
+    }
   }
 
   fun saveToken(context: Context, rawToken: String) {
@@ -552,18 +737,33 @@ object WidgetSyncEngine {
     }
     val snap = reconcileWithDevicePackages(appCtx)
     val ageMs = System.currentTimeMillis() - snap.updatedAt
+    val now = System.currentTimeMillis()
     val hasPendingDownload =
       cfg.autoDownloadEnabled &&
         snap.repos.any {
           it.stage == WidgetRepoStage.READY &&
             it.downloadUrl.isNotBlank() &&
-            !isNoApkRun(appCtx, it.repoSlug, it.runId, it.artifactId)
+            !isNoApkRun(appCtx, it.repoSlug, it.runId, it.artifactId) &&
+            !isInDownloadCooldown(it.repoSlug, it.runId, it.artifactId, now)
         }
     if (snap.updatedAt == 0L || ageMs >= minIntervalMs || snap.activeCount > 0 || hasPendingDownload) {
       syncAllRepos(appCtx, allowAutoDownload = true)
     } else {
       snap
     }
+  }
+
+  private fun downloadCooldownKey(repoSlug: String, runId: Long, artifactId: Long): String =
+    "${repoSlug.lowercase()}:$runId:$artifactId"
+
+  private fun isInDownloadCooldown(
+    repoSlug: String,
+    runId: Long,
+    artifactId: Long,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Boolean {
+    val failedAt = failedDownloadAtMs[downloadCooldownKey(repoSlug, runId, artifactId)] ?: return false
+    return (nowMs - failedAt) < DOWNLOAD_RETRY_COOLDOWN_MS
   }
 
   suspend fun syncAllRepos(
@@ -600,7 +800,8 @@ object WidgetSyncEngine {
           ) {
             val stagedExists = item.stagedApkPath.isNotBlank() && File(item.stagedApkPath).exists()
             val shouldDownload =
-              !hasRunBeenDownloaded(appCtx, slug, item.runId, item.artifactId) || !stagedExists
+              (!hasRunBeenDownloaded(appCtx, slug, item.runId, item.artifactId) || !stagedExists) &&
+                !isInDownloadCooldown(slug, item.runId, item.artifactId)
             if (allowAutoDownload && cfg.autoDownloadEnabled && shouldDownload) {
               toAutoDownload.add(item)
             } else if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
@@ -642,218 +843,288 @@ object WidgetSyncEngine {
     onProgressText: ((String) -> Unit)? = null,
   ): RepoWidgetItem? = withContext(Dispatchers.IO) {
     val appCtx = context.applicationContext
-    val cfg = loadConfig(appCtx)
-    val snap = loadSnapshot(appCtx)
-    val item =
-      snap.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
-        ?: return@withContext null
-    if (item.downloadUrl.isBlank()) return@withContext null
-
-    updateRepoItem(
-      appCtx,
-      item.copy(
-        stage = WidgetRepoStage.DOWNLOADING,
-        progressPercent = 2,
-        badgeText = "DL 2%",
-        detailText = "Downloading ${item.assetName.ifBlank { "build artifact" }}…",
-      ),
-    )
-    onProgressText?.invoke("Downloading ${item.repoSlug}…")
-
-    val engine = ZipExtractionEngine(appCtx)
-    val repoShort = item.repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
-    val runPrefix = if (item.runNumber > 0) "${repoShort}_r${item.runNumber}" else repoShort
-    val isDirectApk = item.assetName.lowercase().endsWith(".apk")
-    val downloadFile =
-      if (isDirectApk) {
-        File(engine.getCentralOutputDir(), "${runPrefix}_${item.assetName}".replace(Regex("[^A-Za-z0-9._-]"), "_"))
-      } else {
-        File(engine.getUsedZipsDir(), "${runPrefix}.zip".replace(Regex("[^A-Za-z0-9._-]"), "_"))
+    val dlKey = repoSlug.lowercase()
+    if (!activeDownloads.add(dlKey)) {
+      return@withContext null
+    }
+    try {
+      val cfg = loadConfig(appCtx)
+      val snap = loadSnapshot(appCtx)
+      val item =
+        snap.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
+          ?: return@withContext null
+      if (item.downloadUrl.isBlank()) {
+        val msg = "No downloadable artifact URL for $repoSlug"
+        _events.tryEmit(AssistantEvent.DownloadFailed(repoSlug, msg))
+        return@withContext null
       }
 
-    return@withContext runCatching {
-      val conn = openDownloadConnection(item.downloadUrl, cfg.githubToken)
-      try {
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          throw IllegalStateException("Download HTTP $code")
-        }
-        val total = conn.contentLengthLong.takeIf { it > 0L } ?: item.sizeBytes
-        var downloaded = 0L
-        var lastBucket = -1
-        BufferedInputStream(conn.inputStream).use { input ->
-          FileOutputStream(downloadFile).use { output ->
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-              val read = input.read(buf)
-              if (read <= 0) break
-              output.write(buf, 0, read)
-              downloaded += read
-              if (total > 0L) {
-                val pct = ((downloaded * 85f) / total).toInt().coerceIn(5, 85)
-                val bucket = pct / 10
-                if (bucket != lastBucket) {
-                  lastBucket = bucket
-                  updateRepoItem(
-                    appCtx,
-                    item.copy(
-                      stage = WidgetRepoStage.DOWNLOADING,
-                      progressPercent = pct,
-                      badgeText = "DL $pct%",
-                      detailText = "${FormatUtils.formatBytes(downloaded)} / ${FormatUtils.formatBytes(total)}",
-                    ),
-                  )
-                }
-              }
-            }
-          }
-        }
-      } finally {
-        conn.disconnect()
+      val cooldownKey = downloadCooldownKey(item.repoSlug, item.runId, item.artifactId)
+      if (forceInstall) {
+        failedDownloadAtMs.remove(cooldownKey)
       }
 
       updateRepoItem(
         appCtx,
         item.copy(
           stage = WidgetRepoStage.DOWNLOADING,
-          progressPercent = 92,
-          badgeText = "UNZIP",
-          detailText = "Extracting APK…",
+          progressPercent = 2,
+          badgeText = "DL 2%",
+          detailText = "Downloading ${item.assetName.ifBlank { "build artifact" }}…",
         ),
       )
+      onProgressText?.invoke("Downloading ${item.repoSlug}…")
 
-      val savedTree =
-        appCtx.getSharedPreferences("zip_extractor_prefs", Context.MODE_PRIVATE)
-          .getString(KEY_SAF_TREE_URI, null)
-          ?.takeIf { it.isNotBlank() }
-          ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+      val engine = ZipExtractionEngine(appCtx)
+      val repoShort = item.repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+      val runPrefix = if (item.runNumber > 0) "${repoShort}_r${item.runNumber}" else repoShort
+      val urlPath = item.downloadUrl.substringBefore('?')
+      val isGitHubArtifactZip =
+        item.downloadUrl.contains("/actions/artifacts/", ignoreCase = true) ||
+          urlPath.endsWith("/zip", ignoreCase = true)
+      val partFile = File(engine.getUsedZipsDir(), "${runPrefix}_${System.nanoTime()}.part")
+      var targetFile: File? = null
 
-      val extractedFolderPath = engine.getCentralOutputDir().absolutePath
-      val apkCount: Int
-      val bestApk: File?
-
-      if (isDirectApk) {
-        if (savedTree != null) {
-          runCatching { engine.mirrorSingleFileToSafFolder(savedTree, downloadFile) }
-        }
-        apkCount = 1
-        bestApk = downloadFile
-      } else {
-        val extracted =
-          engine.extractArchive(
-            sourceUri = Uri.fromFile(downloadFile),
-            zipFileName = downloadFile.name,
-            maxExtractSizeMb = MAX_EXTRACT_MB,
-            safOutputTreeUri = savedTree,
-            namePrefix = runPrefix,
-            keepZipInTempFolder = true,
-          )
-        apkCount = extracted.apkArtifacts.size
-        bestApk =
-          ApkPackageInstaller.pickBestApkFromFiles(extracted.extractedApkPaths.map(::File))
-      }
-
-      val pkgInfo = bestApk?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it) }
-      val apkSha = bestApk?.let { ApkPackageInstaller.computeFileSha256(it) }.orEmpty()
-
-      // Remove superseded older run APKs and zips for this repo so storage stays updated
-      if (bestApk != null && item.runNumber > 0) {
-        val currentRunToken = "${repoShort}_r${item.runNumber}"
-        val legacyPrefix = "${repoShort}_r"
-        engine.getCentralOutputDir().listFiles()?.forEach { f ->
-          if (f.isFile && f.name.startsWith(legacyPrefix) && !f.name.startsWith("${currentRunToken}_") && f.absolutePath != bestApk.absolutePath) {
-            runCatching { f.delete() }
+      return@withContext runCatching {
+        val conn = openDownloadConnection(item.downloadUrl, cfg.githubToken)
+        try {
+          val code = conn.responseCode
+          if (code !in 200..299) {
+            val detail = readHttpErrorMessage(conn, code)
+            if (code == 410) {
+              markNoApkRun(appCtx, item.repoSlug, item.runId, item.artifactId)
+            }
+            throw IllegalStateException(detail)
           }
-        }
-        engine.getUsedZipsDir().listFiles()?.forEach { f ->
-          if (f.isFile && f.name.startsWith(legacyPrefix) && f.absolutePath != downloadFile.absolutePath) {
-            runCatching { f.delete() }
+          val total = conn.contentLengthLong.takeIf { it > 0L } ?: item.sizeBytes
+          var downloaded = 0L
+          var lastBucket = -1
+          BufferedInputStream(conn.inputStream).use { input ->
+            FileOutputStream(partFile).use { output ->
+              val buf = ByteArray(16 * 1024)
+              while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                output.write(buf, 0, read)
+                downloaded += read
+                if (total > 0L) {
+                  val pct = ((downloaded * 85f) / total).toInt().coerceIn(5, 85)
+                  val bucket = pct / 10
+                  if (bucket != lastBucket) {
+                    lastBucket = bucket
+                    updateRepoItem(
+                      appCtx,
+                      item.copy(
+                        stage = WidgetRepoStage.DOWNLOADING,
+                        progressPercent = pct,
+                        badgeText = "DL $pct%",
+                        detailText = "${FormatUtils.formatBytes(downloaded)} / ${FormatUtils.formatBytes(total)}",
+                      ),
+                    )
+                  }
+                }
+              }
+            }
           }
-        }
-      }
-
-      val isInstalled =
-        bestApk != null &&
-          ApkPackageInstaller.isStagedApkCurrentlyInstalled(
-            context = appCtx,
-            packageName = pkgInfo?.packageName,
-            requiredVersionCode = pkgInfo?.versionCode,
-            requiredVersionName = pkgInfo?.versionName,
-            stagedApkSha256 = apkSha,
-            stagedApkFile = bestApk,
-            recordedInstalledAtMs = item.installedAtMs,
-          )
-      val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
-      val detail =
-        when {
-          bestApk == null -> "${runTag}No APK inside artifact"
-          isInstalled -> "${runTag}Installed on device"
-          else -> "NEW · ${runTag}Ready · Tap to install"
+          if (downloaded <= 0L) {
+            throw IllegalStateException("Downloaded file was empty")
+          }
+          if (conn.contentLengthLong > 0L && downloaded < conn.contentLengthLong) {
+            throw IllegalStateException("Download interrupted (${FormatUtils.formatBytes(downloaded)} / ${FormatUtils.formatBytes(conn.contentLengthLong)})")
+          }
+        } finally {
+          conn.disconnect()
         }
 
-      val finalStage =
-        when {
-          bestApk == null -> WidgetRepoStage.STAGED
-          isInstalled -> WidgetRepoStage.INSTALLED
-          else -> WidgetRepoStage.STAGED
-        }
-      val finalBadge =
-        when {
-          bestApk == null -> "NO APK"
-          isInstalled -> "INSTALLED"
-          else -> "NEW"
+        // Determine whether downloaded payload is a ZIP wrapper containing APK(s) or a direct APK.
+        // GitHub Actions artifact URLs are always ZIP archives even if the artifact name ends in .apk.
+        val treatAsZipWrapper = isGitHubArtifactZip || zipContainsInnerApk(partFile)
+        val savedFile =
+          if (treatAsZipWrapper) {
+            File(engine.getUsedZipsDir(), "${runPrefix}.zip".replace(Regex("[^A-Za-z0-9._-]"), "_"))
+          } else {
+            val apkName =
+              item.assetName.ifBlank { "${runPrefix}.apk" }.let {
+                if (it.lowercase().endsWith(".apk")) it else "$it.apk"
+              }
+            File(engine.getCentralOutputDir(), "${runPrefix}_${apkName}".replace(Regex("[^A-Za-z0-9._-]"), "_"))
+          }
+        targetFile = savedFile
+        if (savedFile.exists()) savedFile.delete()
+        if (!partFile.renameTo(savedFile)) {
+          partFile.copyTo(savedFile, overwrite = true)
+          partFile.delete()
         }
 
-      val stagedItem =
-        item.copy(
-          stage = finalStage,
-          progressPercent = 100,
-          badgeText = finalBadge,
-          detailText = detail,
-          stagedFolderPath = extractedFolderPath,
-          stagedApkPath = bestApk?.absolutePath.orEmpty(),
-          stagedApkCount = apkCount,
-          apkPackageName = pkgInfo?.packageName.orEmpty(),
-          apkVersionName = pkgInfo?.versionName.orEmpty(),
-          apkVersionCode = pkgInfo?.versionCode ?: 0L,
-          apkSha256 = apkSha,
-          installedAtMs = if (isInstalled) System.currentTimeMillis() else 0L,
+        updateRepoItem(
+          appCtx,
+          item.copy(
+            stage = WidgetRepoStage.DOWNLOADING,
+            progressPercent = 92,
+            badgeText = if (treatAsZipWrapper) "UNZIP" else "VERIFY",
+            detailText = if (treatAsZipWrapper) "Extracting APK…" else "Verifying APK…",
+          ),
         )
-      updateRepoItem(appCtx, stagedItem)
 
-      if (bestApk != null) {
-        markRunDownloaded(appCtx, item.repoSlug, item.runId, item.artifactId)
-        if (!isInstalled && cfg.notificationsEnabled) {
-          WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
+        val savedTree =
+          appCtx.getSharedPreferences("zip_extractor_prefs", Context.MODE_PRIVATE)
+            .getString(KEY_SAF_TREE_URI, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        val extractedFolderPath = engine.getCentralOutputDir().absolutePath
+        val apkCount: Int
+        val bestApk: File?
+
+        if (!treatAsZipWrapper) {
+          if (savedTree != null) {
+            runCatching { engine.mirrorSingleFileToSafFolder(savedTree, savedFile) }
+          }
+          apkCount = 1
+          bestApk = savedFile
+        } else {
+          val extracted =
+            engine.extractArchive(
+              sourceUri = Uri.fromFile(savedFile),
+              zipFileName = savedFile.name,
+              maxExtractSizeMb = MAX_EXTRACT_MB,
+              safOutputTreeUri = savedTree,
+              namePrefix = runPrefix,
+              keepZipInTempFolder = true,
+            )
+          apkCount = extracted.apkArtifacts.size
+          bestApk =
+            ApkPackageInstaller.pickBestApkFromFiles(extracted.extractedApkPaths.map(::File))
         }
-        if (!isInstalled && (triggerAutoInstall || forceInstall)) {
-          _events.tryEmit(
-            AssistantEvent.ReadyForAutoInstall(
-              repoSlug = stagedItem.repoSlug,
-              apkPath = bestApk.absolutePath,
-              folderPath = extractedFolderPath,
-              runNumber = stagedItem.runNumber,
-              forceInstall = forceInstall,
-            ),
+
+        val pkgInfo = bestApk?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it) }
+        val apkSha = bestApk?.let { ApkPackageInstaller.computeFileSha256(it) }.orEmpty()
+
+        if (bestApk != null && pkgInfo == null) {
+          bestApk.delete()
+          throw IllegalStateException("Downloaded APK is invalid or corrupted")
+        }
+
+        // Remove superseded older run APKs and zips for this repo so storage stays clean
+        if (bestApk != null && item.runNumber > 0) {
+          val currentRunToken = "${repoShort}_r${item.runNumber}"
+          val legacyPrefix = "${repoShort}_r"
+          engine.getCentralOutputDir().listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith(legacyPrefix) && !f.name.startsWith("${currentRunToken}_") && f.absolutePath != bestApk.absolutePath) {
+              runCatching { f.delete() }
+            }
+          }
+          engine.getUsedZipsDir().listFiles()?.forEach { f ->
+            if (f.isFile && f.name.startsWith(legacyPrefix) && f.absolutePath != savedFile.absolutePath) {
+              runCatching { f.delete() }
+            }
+          }
+        }
+
+        failedDownloadAtMs.remove(cooldownKey)
+
+        val isInstalled =
+          bestApk != null &&
+            ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+              context = appCtx,
+              packageName = pkgInfo?.packageName,
+              requiredVersionCode = pkgInfo?.versionCode,
+              requiredVersionName = pkgInfo?.versionName,
+              stagedApkSha256 = apkSha,
+              stagedApkFile = bestApk,
+              recordedInstalledAtMs = item.installedAtMs,
+            )
+        val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
+        val detail =
+          when {
+            bestApk == null -> "${runTag}No APK inside artifact"
+            isInstalled -> "${runTag}Installed on device"
+            else -> "NEW · ${runTag}Ready · Tap Install"
+          }
+
+        val finalStage =
+          when {
+            bestApk == null -> WidgetRepoStage.STAGED
+            isInstalled -> WidgetRepoStage.INSTALLED
+            else -> WidgetRepoStage.STAGED
+          }
+        val finalBadge =
+          when {
+            bestApk == null -> "NO APK"
+            isInstalled -> "INSTALLED"
+            else -> "NEW"
+          }
+
+        val stagedItem =
+          item.copy(
+            stage = finalStage,
+            progressPercent = 100,
+            badgeText = finalBadge,
+            detailText = detail,
+            stagedFolderPath = extractedFolderPath,
+            stagedApkPath = bestApk?.absolutePath.orEmpty(),
+            stagedApkCount = apkCount,
+            apkPackageName = pkgInfo?.packageName.orEmpty(),
+            apkVersionName = pkgInfo?.versionName.orEmpty(),
+            apkVersionCode = pkgInfo?.versionCode ?: 0L,
+            apkSha256 = apkSha,
+            installedAtMs = if (isInstalled) System.currentTimeMillis() else 0L,
           )
+        updateRepoItem(appCtx, stagedItem)
+
+        if (bestApk != null) {
+          markRunDownloaded(appCtx, item.repoSlug, item.runId, item.artifactId)
+          if (!isInstalled && cfg.notificationsEnabled) {
+            WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
+          }
+          if (!isInstalled && (triggerAutoInstall || forceInstall)) {
+            _events.tryEmit(
+              AssistantEvent.ReadyForAutoInstall(
+                repoSlug = stagedItem.repoSlug,
+                apkPath = bestApk.absolutePath,
+                folderPath = extractedFolderPath,
+                runNumber = stagedItem.runNumber,
+                forceInstall = forceInstall,
+              ),
+            )
+          }
+        } else {
+          markNoApkRun(appCtx, item.repoSlug, item.runId, item.artifactId)
         }
-      } else {
-        markNoApkRun(appCtx, item.repoSlug, item.runId, item.artifactId)
+        stagedItem
+      }.getOrElse { err ->
+        partFile.delete()
+        targetFile?.takeIf { !it.name.endsWith(".zip", ignoreCase = true) }?.delete()
+        failedDownloadAtMs[cooldownKey] = System.currentTimeMillis()
+        val reason = err.message?.takeIf { it.isNotBlank() } ?: "network error"
+        updateRepoItem(
+          appCtx,
+          item.copy(
+            stage = WidgetRepoStage.READY,
+            progressPercent = 100,
+            badgeText = "RETRY",
+            detailText = "Download failed: $reason",
+          ),
+        )
+        _events.tryEmit(AssistantEvent.DownloadFailed(item.repoSlug, reason))
+        null
       }
-      stagedItem
-    }.getOrElse { err ->
-      downloadFile.delete()
-      updateRepoItem(
-        appCtx,
-        item.copy(
-          stage = WidgetRepoStage.READY,
-          progressPercent = 100,
-          badgeText = "NEW",
-          detailText = "NEW · Download failed (${err.message ?: "error"}) · Tap to retry",
-        ),
-      )
-      null
+    } finally {
+      activeDownloads.remove(dlKey)
     }
+  }
+
+  private fun zipContainsInnerApk(file: File): Boolean {
+    return runCatching {
+      ZipFile(file).use { zf ->
+        val entries = zf.entries()
+        while (entries.hasMoreElements()) {
+          val e = entries.nextElement()
+          if (!e.isDirectory && e.name.lowercase().endsWith(".apk")) return@use true
+        }
+        false
+      }
+    }.getOrDefault(false)
   }
 
   suspend fun reconcileWithDevicePackages(
@@ -1338,17 +1609,35 @@ object WidgetSyncEngine {
     }
   }
 
+  private fun readHttpErrorMessage(conn: HttpURLConnection, code: Int): String {
+    val apiMsg =
+      runCatching {
+        val body = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+        if (body.isBlank()) ""
+        else runCatching { JSONObject(body).optString("message") }.getOrDefault("").ifBlank { body.take(120) }
+      }.getOrDefault("")
+    return when (code) {
+      401 -> "GitHub token rejected (401) — update token in Settings"
+      403 -> if (apiMsg.isNotBlank()) "Access denied (403): $apiMsg" else "Access denied (403) — check token scope"
+      404 -> "Artifact not found (404)"
+      410 -> "Artifact expired (410) — run a new build"
+      else -> if (apiMsg.isNotBlank()) "HTTP $code: $apiMsg" else "HTTP $code"
+    }
+  }
+
   private fun openDownloadConnection(url: String, token: String): HttpURLConnection {
     var currentUrl = url
-    repeat(5) {
+    repeat(6) {
+      val isGitHubApi = currentUrl.contains("api.github.com", ignoreCase = true)
       val conn =
         (URL(currentUrl).openConnection() as HttpURLConnection).apply {
           instanceFollowRedirects = false
           requestMethod = "GET"
           connectTimeout = 20_000
-          readTimeout = 60_000
+          readTimeout = 90_000
           setRequestProperty("User-Agent", USER_AGENT)
-          if (token.isNotBlank() && currentUrl.contains("api.github.com", ignoreCase = true)) {
+          setRequestProperty("Accept", if (isGitHubApi) "application/vnd.github+json" else "*/*")
+          if (token.isNotBlank() && isGitHubApi) {
             setRequestProperty("Authorization", "Bearer $token")
           }
         }
@@ -1357,7 +1646,7 @@ object WidgetSyncEngine {
         val next = conn.getHeaderField("Location")
         conn.disconnect()
         if (next.isNullOrBlank()) throw IllegalStateException("Empty redirect location")
-        currentUrl = next
+        currentUrl = URL(URL(currentUrl), next).toString()
       } else {
         return conn
       }
