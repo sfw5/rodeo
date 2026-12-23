@@ -16,8 +16,9 @@ android {
     applicationId = "com.aistudio.archivewatcher.zpvktm"
     minSdk = 24
     targetSdk = 37
-    versionCode = 1
-    versionName = "1.0"
+    val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+    versionCode = if (ciRunNumber != null && ciRunNumber > 1) ciRunNumber else 1
+    versionName = if (ciRunNumber != null && ciRunNumber > 1) "1.0.$ciRunNumber" else "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

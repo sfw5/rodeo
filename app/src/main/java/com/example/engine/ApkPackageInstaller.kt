@@ -1,8 +1,10 @@
 package com.example.engine
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -13,6 +15,7 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ParsedApkPackageInfo(
   val packageName: String,
@@ -28,6 +31,17 @@ data class InstalledAppInfo(
   val apkSha256: String?,
 )
 
+sealed interface InstallCompatibility {
+  data object Compatible : InstallCompatibility
+  data class SignatureMismatch(val packageName: String, val message: String) : InstallCompatibility
+  data class VersionDowngrade(
+    val packageName: String,
+    val installedVersionCode: Long,
+    val apkVersionCode: Long,
+    val message: String,
+  ) : InstallCompatibility
+}
+
 sealed interface InstallLaunchResult {
   data object Launched : InstallLaunchResult
   data object PermissionRequired : InstallLaunchResult
@@ -37,6 +51,7 @@ sealed interface InstallLaunchResult {
 object ApkPackageInstaller {
   private val ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86")
   private val shaCache = ConcurrentHashMap<String, String>()
+  private val requestCodeCounter = AtomicInteger(5200)
 
   fun canInstallPackages(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -146,6 +161,96 @@ object ApkPackageInstaller {
     }.getOrNull()
   }
 
+  private fun extractSigningCertDigests(info: PackageInfo?): Set<String> {
+    if (info == null) return emptySet()
+    val sigs =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val signingInfo = info.signingInfo
+        when {
+          signingInfo == null -> emptyArray()
+          signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+          else -> signingInfo.signingCertificateHistory
+        }
+      } else {
+        @Suppress("DEPRECATION")
+        info.signatures ?: emptyArray()
+      }
+    if (sigs.isNullOrEmpty()) return emptySet()
+    return sigs.mapNotNull { sig ->
+      runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+      }.getOrNull()
+    }.toSet()
+  }
+
+  fun checkInstallCompatibility(context: Context, apkFile: File): InstallCompatibility {
+    if (!apkFile.exists() || !apkFile.isFile) return InstallCompatibility.Compatible
+    val pm = context.packageManager
+    val flags =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        PackageManager.GET_SIGNING_CERTIFICATES.toLong()
+      } else {
+        @Suppress("DEPRECATION")
+        PackageManager.GET_SIGNATURES.toLong()
+      }
+
+    val archiveInfo =
+      runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.PackageInfoFlags.of(flags))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.getPackageArchiveInfo(apkFile.absolutePath, flags.toInt())
+        }
+      }.getOrNull() ?: return InstallCompatibility.Compatible
+
+    val pkgName = archiveInfo.packageName?.takeIf { it.isNotBlank() } ?: return InstallCompatibility.Compatible
+    val installedInfo =
+      runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.getPackageInfo(pkgName, PackageManager.PackageInfoFlags.of(flags))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.getPackageInfo(pkgName, flags.toInt())
+        }
+      }.getOrNull() ?: return InstallCompatibility.Compatible
+
+    val installedSigs = extractSigningCertDigests(installedInfo)
+    val archiveSigs = extractSigningCertDigests(archiveInfo)
+    if (installedSigs.isNotEmpty() && archiveSigs.isNotEmpty() && installedSigs.intersect(archiveSigs).isEmpty()) {
+      return InstallCompatibility.SignatureMismatch(
+        packageName = pkgName,
+        message =
+          "Installed app ($pkgName) uses a different signing key. Uninstall once so future builds overwrite in place.",
+      )
+    }
+
+    val installedCode =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) installedInfo.longVersionCode
+      else {
+        @Suppress("DEPRECATION")
+        installedInfo.versionCode.toLong()
+      }
+    val archiveCode =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) archiveInfo.longVersionCode
+      else {
+        @Suppress("DEPRECATION")
+        archiveInfo.versionCode.toLong()
+      }
+    if (installedCode > 0L && archiveCode > 0L && archiveCode < installedCode) {
+      return InstallCompatibility.VersionDowngrade(
+        packageName = pkgName,
+        installedVersionCode = installedCode,
+        apkVersionCode = archiveCode,
+        message =
+          "Cannot overwrite $pkgName (installed v$installedCode is newer than APK v$archiveCode).",
+      )
+    }
+
+    return InstallCompatibility.Compatible
+  }
+
   fun getInstalledAppInfo(context: Context, packageName: String?): InstalledAppInfo? {
     if (packageName.isNullOrBlank()) return null
     return runCatching {
@@ -236,13 +341,105 @@ object ApkPackageInstaller {
     }
   }
 
-  fun launchPackageInstaller(context: Context, apkFile: File): InstallLaunchResult {
+  private fun installViaPackageInstallerSession(
+    context: Context,
+    apkFile: File,
+    repoLabel: String = "",
+  ): InstallLaunchResult {
+    val appCtx = context.applicationContext
+    val parsed = inspectApkPackage(appCtx, apkFile)
+    val installer = appCtx.packageManager.packageInstaller
+    val params =
+      PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+        setSize(apkFile.length())
+        if (parsed != null && parsed.packageName.isNotBlank()) {
+          setAppPackageName(parsed.packageName)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          setInstallReason(PackageManager.INSTALL_REASON_USER)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          setRequestUpdateOwnership(true)
+        }
+      }
+
+    var sessionId = -1
+    var session: PackageInstaller.Session? = null
+    return try {
+      sessionId = installer.createSession(params)
+      session = installer.openSession(sessionId)
+      FileInputStream(apkFile).use { input ->
+        session.openWrite("base.apk", 0, apkFile.length()).use { output ->
+          val buf = ByteArray(64 * 1024)
+          while (true) {
+            val read = input.read(buf)
+            if (read <= 0) break
+            output.write(buf, 0, read)
+          }
+          session.fsync(output)
+        }
+      }
+
+      val callbackIntent =
+        Intent(appCtx, ApkInstallResultReceiver::class.java).apply {
+          action = ApkInstallResultReceiver.ACTION_INSTALL_RESULT
+          putExtra(ApkInstallResultReceiver.EXTRA_APK_PATH, apkFile.absolutePath)
+          putExtra(
+            ApkInstallResultReceiver.EXTRA_REPO_LABEL,
+            repoLabel.ifBlank { parsed?.packageName ?: apkFile.name },
+          )
+        }
+      val piFlags =
+        PendingIntent.FLAG_UPDATE_CURRENT or
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+      val pendingIntent =
+        PendingIntent.getBroadcast(
+          appCtx,
+          requestCodeCounter.incrementAndGet(),
+          callbackIntent,
+          piFlags,
+        )
+      session.commit(pendingIntent.intentSender)
+      session.close()
+      session = null
+      InstallLaunchResult.Launched
+    } catch (err: Throwable) {
+      runCatching { session?.abandon() }
+      runCatching { session?.close() }
+      if (sessionId >= 0) {
+        runCatching { installer.abandonSession(sessionId) }
+      }
+      InstallLaunchResult.Error(err.message ?: "PackageInstaller session failed")
+    }
+  }
+
+  fun launchPackageInstaller(
+    context: Context,
+    apkFile: File,
+    repoLabel: String = "",
+  ): InstallLaunchResult {
     if (!apkFile.exists() || !apkFile.isFile) {
       return InstallLaunchResult.Error("APK file not found: ${apkFile.name}")
     }
     if (!canInstallPackages(context)) {
       return InstallLaunchResult.PermissionRequired
     }
+
+    when (val compat = checkInstallCompatibility(context, apkFile)) {
+      is InstallCompatibility.SignatureMismatch -> return InstallLaunchResult.Error(compat.message)
+      is InstallCompatibility.VersionDowngrade -> return InstallLaunchResult.Error(compat.message)
+      InstallCompatibility.Compatible -> Unit
+    }
+
+    val sessionResult = installViaPackageInstallerSession(context, apkFile, repoLabel)
+    if (sessionResult is InstallLaunchResult.Launched) {
+      return sessionResult
+    }
+
+    // Fallback to ACTION_VIEW only if PackageInstaller session could not be created
     return runCatching {
       context.startActivity(buildInstallerViewIntent(context, apkFile, addNewTaskFlag = true))
       InstallLaunchResult.Launched

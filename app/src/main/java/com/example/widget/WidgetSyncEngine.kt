@@ -193,6 +193,7 @@ object WidgetSyncEngine {
   private const val KEY_AUTO_DOWNLOADED_RUNS = "auto_downloaded_runs"
   private const val KEY_NO_APK_RUNS = "no_apk_runs"
   private const val KEY_SAF_TREE_URI = "saf_output_tree_uri"
+  private const val TOKEN_MIRROR_FILE = ".gh_token_store"
   private const val USER_AGENT = "GitHubAssistant-Android/1.0"
   private const val MAX_EXTRACT_MB = 512
   private const val DOWNLOAD_RETRY_COOLDOWN_MS = 10L * 60L * 1000L
@@ -227,14 +228,46 @@ object WidgetSyncEngine {
           .apply()
       }
     }
+    var storedToken = normalizeToken(prefs.getString(KEY_TOKEN, "") ?: "")
+    if (storedToken.isBlank()) {
+      val mirrored = readTokenMirror(appCtx)
+      if (mirrored.isNotBlank()) {
+        storedToken = mirrored
+        prefs.edit().putString(KEY_TOKEN, mirrored).commit()
+      }
+    }
     return WidgetConfig(
       trackedRepos = repos,
-      githubToken = normalizeToken(prefs.getString(KEY_TOKEN, "") ?: ""),
+      githubToken = storedToken,
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFS, true),
       autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
     )
+  }
+
+  private fun readTokenMirror(appCtx: Context): String {
+    return runCatching {
+      val file = File(appCtx.filesDir, TOKEN_MIRROR_FILE)
+      if (!file.exists() || !file.isFile) ""
+      else normalizeToken(file.readText(Charsets.UTF_8))
+    }.getOrDefault("")
+  }
+
+  private fun writeTokenMirror(appCtx: Context, cleanToken: String) {
+    runCatching {
+      val target = File(appCtx.filesDir, TOKEN_MIRROR_FILE)
+      if (cleanToken.isBlank()) {
+        if (target.exists()) target.delete()
+      } else {
+        val tmp = File(appCtx.filesDir, "$TOKEN_MIRROR_FILE.tmp")
+        tmp.writeText(cleanToken, Charsets.UTF_8)
+        if (!tmp.renameTo(target)) {
+          target.writeText(cleanToken, Charsets.UTF_8)
+          tmp.delete()
+        }
+      }
+    }
   }
 
   fun saveTrackedRepos(context: Context, repos: List<String>) {
@@ -243,7 +276,7 @@ object WidgetSyncEngine {
       .edit()
       .putString(KEY_REPOS, clean.joinToString("\n"))
       .putBoolean(KEY_REPOS_SEEDED, true)
-      .apply()
+      .commit()
   }
 
   fun recordPendingInstall(context: Context, apkFile: File) {
@@ -375,11 +408,18 @@ object WidgetSyncEngine {
     }
   }
 
+  fun notifyInstallFailure(repoSlug: String, message: String) {
+    _events.tryEmit(AssistantEvent.InstallNotCompleted(repoSlug, message))
+  }
+
   fun saveToken(context: Context, rawToken: String) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    val clean = normalizeToken(rawToken)
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
-      .putString(KEY_TOKEN, normalizeToken(rawToken))
-      .apply()
+      .putString(KEY_TOKEN, clean)
+      .commit()
+    writeTokenMirror(appCtx, clean)
   }
 
   fun saveNotificationsEnabled(context: Context, enabled: Boolean) {

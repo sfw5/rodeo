@@ -1373,16 +1373,27 @@ try {
           foreach ($item in $pendingApk) {
             $itemErr = ""
             foreach ($d in $adbTargets) {
-              $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", "-t", $item.apkPath)
+              # 1. Standard in-place overwrite (preserves all app data & token cache for both release and debug APKs).
+              #    Do NOT pass -d initially because Android 10+ rejects -d on non-debuggable release APKs.
+              $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-t", $item.apkPath)
               $outText = ($ir.text | Out-String).Trim()
               $succeeded = ($ir.exitCode -eq 0 -and $outText -match '\bSuccess\b' -and $outText -notmatch 'Failure\s*\[')
-              if (-not $succeeded -and $outText -match 'INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|SHARED_USER_INCOMPATIBLE|CONFLICTING_PROVIDER|ALREADY_EXISTS|DUPLICATE_PERMISSION|TEST_ONLY)') {
+              $reinstalledClean = $false
+              # 2. Only retry in-place with -d if Android reported a version downgrade (preserves data for debuggable APKs).
+              if (-not $succeeded -and $outText -match 'INSTALL_FAILED_VERSION_DOWNGRADE') {
+                $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", "-t", $item.apkPath)
+                $outText = ($ir.text | Out-String).Trim()
+                $succeeded = ($ir.exitCode -eq 0 -and $outText -match '\bSuccess\b' -and $outText -notmatch 'Failure\s*\[')
+              }
+              # 3. Last resort only when Android blocks in-place replacement due to signature/provider/non-debuggable downgrade conflict.
+              if (-not $succeeded -and $outText -match 'INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|SHARED_USER_INCOMPATIBLE|CONFLICTING_PROVIDER|DUPLICATE_PERMISSION)') {
                 $pkgToReplace = if ($item.pkg) { $item.pkg } else { Read-ApkPackageName $item.apkPath }
                 if ($pkgToReplace) {
                   [void](Invoke-Native $script:State.adbPath @("-s", $d.serial, "uninstall", $pkgToReplace))
-                  $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-d", "-t", $item.apkPath)
+                  $ir = Invoke-Native $script:State.adbPath @("-s", $d.serial, "install", "-r", "-t", $item.apkPath)
                   $outText = ($ir.text | Out-String).Trim()
                   $succeeded = ($ir.exitCode -eq 0 -and $outText -match '\bSuccess\b' -and $outText -notmatch 'Failure\s*\[')
+                  if ($succeeded) { $reinstalledClean = $true }
                 }
               }
               if ($succeeded) {
@@ -1391,6 +1402,9 @@ try {
                 $script:InstalledDb["$($d.serial)|$($item.repo)"] = $rec
                 $script:InstalledDb[$item.repo] = $rec
                 Save-JsonMap $InstalledDbFile $script:InstalledDb
+                if ($reinstalledClean -and -not $firstErr) {
+                  $firstErr = "$($item.repo): reinstalled after signing-key/version conflict"
+                }
               } else {
                 $fail++
                 $reason = if ($outText -match 'Failure\s*\[([^\]]+)\]') { $matches[1] } elseif ($outText) { ($outText -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 1).Trim() } else { "exit $($ir.exitCode)" }

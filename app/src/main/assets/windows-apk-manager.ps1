@@ -1237,16 +1237,25 @@ function Install-BuildsToDevices {
       $step++
       $serial = $dev.serial
       if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
-      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+      # 1. Standard in-place overwrite (preserves all app data & token cache for both release and debug APKs).
+      #    Do NOT pass -d initially because Android 10+ rejects -d on non-debuggable release APKs.
+      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath)
       $out = ($ir.text | Out-String).Trim()
       $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
       $overwrote = $false
-      if (-not $succeeded -and $out -match 'INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|SHARED_USER_INCOMPATIBLE|CONFLICTING_PROVIDER|ALREADY_EXISTS|DUPLICATE_PERMISSION|TEST_ONLY)') {
+      # 2. Only retry in-place with -d if Android reported a version downgrade (preserves data for debuggable APKs).
+      if (-not $succeeded -and $out -match 'INSTALL_FAILED_VERSION_DOWNGRADE') {
+        $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+        $out = ($ir.text | Out-String).Trim()
+        $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
+      }
+      # 3. Last resort only when Android blocks in-place replacement due to signature/provider/non-debuggable downgrade conflict.
+      if (-not $succeeded -and $out -match 'INSTALL_FAILED_(UPDATE_INCOMPATIBLE|VERSION_DOWNGRADE|SHARED_USER_INCOMPATIBLE|CONFLICTING_PROVIDER|DUPLICATE_PERMISSION)') {
         $pkgToReplace = if ($item.pkg) { $item.pkg } else { Read-ApkPackageName $item.apkPath }
         if ($pkgToReplace) {
-          if ($OnProgress) { & $OnProgress "Overwriting existing $($pkgToReplace) on $($dev.model)..." $step $totalSteps }
+          if ($OnProgress) { & $OnProgress "Reinstalling $($pkgToReplace) after conflict on $($dev.model)..." $step $totalSteps }
           [void](Invoke-Native $Adb @("-s", $serial, "uninstall", $pkgToReplace))
-          $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+          $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath)
           $out = ($ir.text | Out-String).Trim()
           $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
           if ($succeeded) { $overwrote = $true }
@@ -1265,7 +1274,7 @@ function Install-BuildsToDevices {
         $InstalledDb[$item.repo] = $rec
         Save-JsonMap $InstalledDbFile $InstalledDb
         if ($overwrote -and $OnProgress) {
-          & $OnProgress "Overwrote $($item.repo) on $($dev.model)" $step $totalSteps
+          & $OnProgress "Reinstalled $($item.repo) after signing-key/version conflict on $($dev.model)" $step $totalSteps
         }
       } else {
         $failCount++

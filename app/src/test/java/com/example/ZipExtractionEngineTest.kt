@@ -446,4 +446,24 @@ class ZipExtractionEngineTest {
     assertEquals("FAIL", failedItem.badgeText)
     installedApk.delete()
   }
+
+  @Test
+  fun `token persists synchronously and recovers from private mirror if prefs key is cleared`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    WidgetSyncEngine.saveToken(context, "ghp_persist_test_123456")
+    assertEquals("ghp_persist_test_123456", WidgetSyncEngine.loadConfig(context).githubToken)
+
+    // Simulate interrupted prefs write leaving KEY_TOKEN blank while app filesDir remains intact
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE)
+      .edit()
+      .remove("github_token")
+      .commit()
+
+    val recovered = WidgetSyncEngine.loadConfig(context).githubToken
+    assertEquals("ghp_persist_test_123456", recovered)
+
+    // Explicit clear removes both SharedPreferences and private mirror
+    WidgetSyncEngine.saveToken(context, "")
+    assertEquals("", WidgetSyncEngine.loadConfig(context).githubToken)
+  }
 }

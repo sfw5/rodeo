@@ -1,0 +1,116 @@
+package com.example.engine
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import com.example.widget.WidgetSyncEngine
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+/**
+ * Receives commit results from [PackageInstaller.Session] so APK updates happen
+ * in-place with explicit user confirmation when needed and accurate status feedback.
+ */
+class ApkInstallResultReceiver : BroadcastReceiver() {
+
+  override fun onReceive(context: Context, intent: Intent) {
+    val appCtx = context.applicationContext
+    val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+    val statusMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
+    val pkgName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME).orEmpty()
+    val apkPath = intent.getStringExtra(EXTRA_APK_PATH).orEmpty()
+    val repoLabel = intent.getStringExtra(EXTRA_REPO_LABEL).orEmpty().ifBlank { pkgName.ifBlank { "App" } }
+
+    when (status) {
+      PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+        val confirmIntent =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+          } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_INTENT)
+          }
+        if (confirmIntent != null) {
+          confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          runCatching { appCtx.startActivity(confirmIntent) }.onFailure { err ->
+            WidgetSyncEngine.clearPendingInstall(appCtx)
+            WidgetSyncEngine.notifyInstallFailure(
+              repoLabel,
+              err.message ?: "Could not open Android update prompt",
+            )
+          }
+        }
+      }
+
+      PackageInstaller.STATUS_SUCCESS -> {
+        val pendingResult = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+          try {
+            val confirmed = WidgetSyncEngine.verifyPendingInstall(appCtx)
+            WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
+            val toastText =
+              if (confirmed != null) {
+                val runPart = if (confirmed.runNumber > 0) " #${confirmed.runNumber}" else ""
+                val verb = if (confirmed.isUpdate) "Updated" else "Installed"
+                "$verb ${confirmed.repoSlug}$runPart successfully"
+              } else {
+                "Updated $repoLabel successfully"
+              }
+            Handler(Looper.getMainLooper()).post {
+              Toast.makeText(appCtx, toastText, Toast.LENGTH_LONG).show()
+            }
+          } finally {
+            pendingResult.finish()
+          }
+        }
+      }
+
+      PackageInstaller.STATUS_FAILURE_ABORTED -> {
+        WidgetSyncEngine.clearPendingInstall(appCtx)
+        WidgetSyncEngine.notifyInstallFailure(repoLabel, "Install cancelled for $repoLabel.")
+      }
+
+      else -> {
+        WidgetSyncEngine.clearPendingInstall(appCtx)
+        val compat =
+          apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }?.let {
+            ApkPackageInstaller.checkInstallCompatibility(appCtx, it)
+          }
+        val friendly =
+          when {
+            compat is InstallCompatibility.SignatureMismatch -> compat.message
+            compat is InstallCompatibility.VersionDowngrade -> compat.message
+            status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+              statusMsg.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+              statusMsg.contains("SIGNATURES", ignoreCase = true) ->
+              "Cannot overwrite $repoLabel because the installed app uses a different signing key. Uninstall once to switch keys so future updates overwrite in place."
+            statusMsg.contains("VERSION_DOWNGRADE", ignoreCase = true) ->
+              "Cannot overwrite $repoLabel with an older versionCode ($statusMsg)."
+            status == PackageInstaller.STATUS_FAILURE_STORAGE ->
+              "Not enough free storage to update $repoLabel."
+            statusMsg.isNotBlank() ->
+              "Update failed for $repoLabel: $statusMsg"
+            else ->
+              "Update failed for $repoLabel (code $status)."
+          }
+        WidgetSyncEngine.notifyInstallFailure(repoLabel, friendly)
+        Handler(Looper.getMainLooper()).post {
+          Toast.makeText(appCtx, friendly, Toast.LENGTH_LONG).show()
+        }
+      }
+    }
+  }
+
+  companion object {
+    const val ACTION_INSTALL_RESULT = "com.example.action.APK_INSTALL_RESULT"
+    const val EXTRA_APK_PATH = "extra_apk_path"
+    const val EXTRA_REPO_LABEL = "extra_repo_label"
+  }
+}

@@ -90,6 +90,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
 
           is AssistantEvent.PackageInstalled -> {
+            isInstallerSessionOpen = false
             val confirmation =
               InstallConfirmation(
                 repoSlug = event.repoSlug,
@@ -103,6 +104,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             val verb = if (event.isUpdate) "Updated" else "Installed"
             val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
             emitMessage("$verb ${event.repoSlug}$runPart successfully")
+            launchNextQueuedInstall(_uiState.value.widgetSnapshot)
           }
 
           is AssistantEvent.DownloadFailed -> {
@@ -110,7 +112,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
 
           is AssistantEvent.InstallNotCompleted -> {
+            isInstallerSessionOpen = false
             emitMessage(event.message)
+            launchNextQueuedInstall(_uiState.value.widgetSnapshot)
           }
         }
       }
@@ -242,28 +246,38 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun installApkFile(apkFile: File, fromAutoTrigger: Boolean = false) {
-    WidgetSyncEngine.recordPendingInstall(appContext, apkFile)
-    when (val result = ApkPackageInstaller.launchPackageInstaller(appContext, apkFile)) {
-      InstallLaunchResult.Launched -> {
-        isInstallerSessionOpen = true
-        emitMessage(
-          if (fromAutoTrigger) "Installing ${apkFile.name}"
-          else "Opening installer for ${apkFile.name}",
-        )
-      }
+    val matchedRepo =
+      _uiState.value.widgetSnapshot.repos.firstOrNull {
+        it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
+      }?.repoSlug.orEmpty()
+    isInstallerSessionOpen = true
+    viewModelScope.launch {
+      val result =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+          WidgetSyncEngine.recordPendingInstall(appContext, apkFile)
+          ApkPackageInstaller.launchPackageInstaller(appContext, apkFile, repoLabel = matchedRepo)
+        }
+      when (result) {
+        InstallLaunchResult.Launched -> {
+          emitMessage(
+            if (fromAutoTrigger) "Updating ${matchedRepo.ifBlank { apkFile.name }}…"
+            else "Preparing update for ${matchedRepo.ifBlank { apkFile.name }}…",
+          )
+        }
 
-      InstallLaunchResult.PermissionRequired -> {
-        WidgetSyncEngine.clearPendingInstall(appContext)
-        isInstallerSessionOpen = false
-        pendingInstallAfterPermission = apkFile
-        emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
-        ApkPackageInstaller.openUnknownSourcesSettings(appContext)
-      }
+        InstallLaunchResult.PermissionRequired -> {
+          WidgetSyncEngine.clearPendingInstall(appContext)
+          isInstallerSessionOpen = false
+          pendingInstallAfterPermission = apkFile
+          emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
+          ApkPackageInstaller.openUnknownSourcesSettings(appContext)
+        }
 
-      is InstallLaunchResult.Error -> {
-        WidgetSyncEngine.clearPendingInstall(appContext)
-        isInstallerSessionOpen = false
-        emitMessage(result.message)
+        is InstallLaunchResult.Error -> {
+          WidgetSyncEngine.clearPendingInstall(appContext)
+          isInstallerSessionOpen = false
+          emitMessage(result.message)
+        }
       }
     }
   }
