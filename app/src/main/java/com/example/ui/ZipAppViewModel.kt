@@ -572,7 +572,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun downloadRepo(repoSlug: String) {
     viewModelScope.launch {
-      emitMessage("Downloading APK for $repoSlug…")
+      emitMessage("Checking & downloading $repoSlug…")
       val staged =
         WidgetSyncEngine.downloadAndExtractRepo(
           context = appContext,
@@ -581,10 +581,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           forceInstall = true,
         )
       refreshLocalStorage()
-      if (staged != null && staged.stagedApkPath.isBlank()) {
+      if (staged != null && staged.stage == WidgetRepoStage.INSTALLED) {
+        emitMessage("Latest $repoSlug build is already installed (SHA-256 verified) — download skipped")
+      } else if (staged != null && staged.stagedApkPath.isBlank()) {
         emitMessage("No .apk found in $repoSlug artifact")
-      } else if (staged != null && staged.stage == WidgetRepoStage.INSTALLED) {
-        emitMessage("Latest $repoSlug build is already installed on device")
       }
     }
   }

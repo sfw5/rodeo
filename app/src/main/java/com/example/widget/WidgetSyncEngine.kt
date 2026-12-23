@@ -17,6 +17,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +71,7 @@ data class RepoWidgetItem(
   val apkVersionCode: Long = 0L,
   val artifactId: Long = 0L,
   val apkSha256: String = "",
+  val artifactDigestSha256: String = "",
   val installedAtMs: Long = 0L,
   val installedRunNumber: Int = 0,
   val isInstalledOnDevice: Boolean = false,
@@ -406,6 +408,141 @@ object WidgetSyncEngine {
     }
   }
 
+  internal data class InstalledRecord(
+    val runNumber: Int,
+    val packageName: String,
+    val apkSha256: String,
+    val variant: String,
+    val artifactId: Long,
+    val zipSha256: String,
+    val artifactDigestSha256: String,
+    val updatedAtMs: Long,
+  )
+
+  internal data class Sha256InstallMatch(
+    val matched: Boolean,
+    val packageName: String,
+    val installedApkSha256: String,
+    val installedAtMs: Long,
+    val matchedRunNumber: Int,
+  )
+
+  fun normalizeSha256Digest(raw: String?): String {
+    val trimmed = raw?.trim()?.lowercase(Locale.US).orEmpty()
+    val hex =
+      if (trimmed.startsWith("sha256:")) trimmed.removePrefix("sha256:").trim()
+      else trimmed
+    return if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) hex else ""
+  }
+
+  private fun loadInstalledRecord(context: Context, repoSlug: String): InstalledRecord? {
+    if (repoSlug.isBlank()) return null
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    val rec = root.optJSONObject(repoSlug.lowercase(Locale.US)) ?: return null
+    return InstalledRecord(
+      runNumber = rec.optInt("runNumber", 0),
+      packageName = rec.optString("packageName"),
+      apkSha256 = normalizeSha256Digest(rec.optString("sha256")),
+      variant = rec.optString("variant"),
+      artifactId = rec.optLong("artifactId", 0L),
+      zipSha256 = normalizeSha256Digest(rec.optString("zipSha256")),
+      artifactDigestSha256 = normalizeSha256Digest(rec.optString("artifactDigestSha256")),
+      updatedAtMs = rec.optLong("updatedAtMs", 0L),
+    )
+  }
+
+  internal fun matchesInstalledBySha256(
+    liveInstalledApkSha256: String?,
+    recorded: InstalledRecord?,
+    candidateArtifactId: Long,
+    candidateDigestSha256: String,
+    candidateApkSha256: String = "",
+    localStagedApkSha256: String = "",
+  ): Boolean {
+    val liveSha = normalizeSha256Digest(liveInstalledApkSha256)
+    if (liveSha.isBlank()) return false
+
+    // 1. Direct APK SHA-256 comparison against live installed sourceDir
+    val normCandApk = normalizeSha256Digest(candidateApkSha256)
+    if (normCandApk.isNotBlank() && normCandApk == liveSha) return true
+
+    val normLocalStaged = normalizeSha256Digest(localStagedApkSha256)
+    if (normLocalStaged.isNotBlank() && normLocalStaged == liveSha) return true
+
+    // 2. Remote artifact SHA-256 digest matches live installed APK directly (raw .apk artifact)
+    val normCandDigest = normalizeSha256Digest(candidateDigestSha256)
+    if (normCandDigest.isNotBlank() && normCandDigest == liveSha) return true
+
+    // 3. Recorded installed artifact proof: live device APK SHA-256 MUST still match recorded APK SHA-256
+    if (recorded == null) return false
+    val normRecApk = normalizeSha256Digest(recorded.apkSha256)
+    if (normRecApk.isBlank() || normRecApk != liveSha) return false
+
+    val normRecZip = normalizeSha256Digest(recorded.zipSha256)
+    val normRecDigest = normalizeSha256Digest(recorded.artifactDigestSha256)
+
+    // 3a. Candidate GitHub artifact digest equals the installed build's ZIP SHA-256 or recorded digest
+    if (normCandDigest.isNotBlank()) {
+      if (normRecZip.isNotBlank() && normCandDigest == normRecZip) return true
+      if (normRecDigest.isNotBlank() && normCandDigest == normRecDigest) return true
+    }
+
+    // 3b. No conflicting remote digest: same artifactId whose installed APK SHA-256 still matches device
+    val hasConflictingDigest =
+      normCandDigest.isNotBlank() &&
+        ((normRecZip.isNotBlank() && normCandDigest != normRecZip) ||
+          (normRecDigest.isNotBlank() && normCandDigest != normRecDigest))
+    if (!hasConflictingDigest && candidateArtifactId > 0L && recorded.artifactId == candidateArtifactId) {
+      return true
+    }
+
+    return false
+  }
+
+  internal fun checkInstalledMatchBySha256(
+    context: Context,
+    repoSlug: String,
+    packageHint: String,
+    artifactId: Long,
+    artifactDigestSha256: String,
+    candidateApkSha256: String = "",
+    stagedApkPath: String = "",
+  ): Sha256InstallMatch {
+    val appCtx = context.applicationContext
+    val recorded = loadInstalledRecord(appCtx, repoSlug)
+    val pkg = packageHint.ifBlank { recorded?.packageName.orEmpty() }
+    if (pkg.isBlank()) {
+      return Sha256InstallMatch(false, "", "", 0L, 0)
+    }
+    val installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkg)
+      ?: return Sha256InstallMatch(false, pkg, "", 0L, 0)
+    val liveSha = normalizeSha256Digest(installed.apkSha256)
+    val localStagedSha =
+      stagedApkPath
+        .takeIf { it.isNotBlank() }
+        ?.let(::File)
+        ?.takeIf { it.isFile }
+        ?.let { normalizeSha256Digest(ApkPackageInstaller.computeFileSha256(it)) }
+        .orEmpty()
+    val matched =
+      matchesInstalledBySha256(
+        liveInstalledApkSha256 = liveSha,
+        recorded = recorded,
+        candidateArtifactId = artifactId,
+        candidateDigestSha256 = artifactDigestSha256,
+        candidateApkSha256 = candidateApkSha256,
+        localStagedApkSha256 = localStagedSha,
+      )
+    return Sha256InstallMatch(
+      matched = matched,
+      packageName = pkg,
+      installedApkSha256 = liveSha,
+      installedAtMs = installed.lastUpdateTime,
+      matchedRunNumber = recorded?.runNumber ?: 0,
+    )
+  }
+
   fun recordInstalledRun(
     context: Context,
     repoSlug: String,
@@ -413,6 +550,9 @@ object WidgetSyncEngine {
     packageName: String,
     sha256: String = "",
     assetName: String = "",
+    artifactId: Long = 0L,
+    zipSha256: String = "",
+    artifactDigestSha256: String = "",
   ) {
     if (repoSlug.isBlank()) return
     val appCtx = context.applicationContext
@@ -420,12 +560,38 @@ object WidgetSyncEngine {
     val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
     val key = repoSlug.lowercase()
     val prev = root.optJSONObject(key)
+    val normNewSha = normalizeSha256Digest(sha256)
+    val prevSha = normalizeSha256Digest(prev?.optString("sha256"))
+    val apkChanged = normNewSha.isNotBlank() && prevSha.isNotBlank() && normNewSha != prevSha
+    val normZipSha = normalizeSha256Digest(zipSha256)
+    val normDigestSha = normalizeSha256Digest(artifactDigestSha256)
     val variant = extractArtifactVariant(assetName).ifBlank { prev?.optString("variant").orEmpty() }
+    val resolvedArtifactId =
+      when {
+        artifactId > 0L -> artifactId
+        !apkChanged -> prev?.optLong("artifactId", 0L) ?: 0L
+        else -> 0L
+      }
+    val resolvedZipSha =
+      when {
+        normZipSha.isNotBlank() -> normZipSha
+        !apkChanged -> normalizeSha256Digest(prev?.optString("zipSha256"))
+        else -> ""
+      }
+    val resolvedDigestSha =
+      when {
+        normDigestSha.isNotBlank() -> normDigestSha
+        !apkChanged -> normalizeSha256Digest(prev?.optString("artifactDigestSha256"))
+        else -> ""
+      }
     val obj =
       JSONObject().apply {
         put("runNumber", if (runNumber > 0) runNumber else (prev?.optInt("runNumber", 0) ?: 0))
         put("packageName", packageName.ifBlank { prev?.optString("packageName").orEmpty() })
-        put("sha256", sha256.ifBlank { prev?.optString("sha256").orEmpty() })
+        put("sha256", normNewSha.ifBlank { prevSha })
+        if (resolvedArtifactId > 0L) put("artifactId", resolvedArtifactId)
+        if (resolvedZipSha.isNotBlank()) put("zipSha256", resolvedZipSha)
+        if (resolvedDigestSha.isNotBlank()) put("artifactDigestSha256", resolvedDigestSha)
         if (variant.isNotBlank()) put("variant", variant)
         put("updatedAtMs", System.currentTimeMillis())
       }
@@ -707,6 +873,8 @@ object WidgetSyncEngine {
               packageName = resolvedPkg,
               sha256 = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 },
               assetName = item.assetName,
+              artifactId = item.artifactId,
+              artifactDigestSha256 = item.artifactDigestSha256,
             )
             item.copy(
               stage = WidgetRepoStage.INSTALLED,
@@ -871,6 +1039,7 @@ object WidgetSyncEngine {
                     apkVersionCode = o.optLong("apkVersionCode", 0L),
                     artifactId = o.optLong("artifactId", 0L),
                     apkSha256 = o.optString("apkSha256"),
+                    artifactDigestSha256 = o.optString("artifactDigestSha256"),
                     installedAtMs = o.optLong("installedAtMs", 0L),
                     installedRunNumber = o.optInt("installedRunNumber", 0),
                     isInstalledOnDevice = o.optBoolean("isInstalledOnDevice", false),
@@ -921,6 +1090,7 @@ object WidgetSyncEngine {
             put("apkVersionCode", item.apkVersionCode)
             put("artifactId", item.artifactId)
             put("apkSha256", item.apkSha256)
+            put("artifactDigestSha256", item.artifactDigestSha256)
             put("installedAtMs", item.installedAtMs)
             put("installedRunNumber", item.installedRunNumber)
             put("isInstalledOnDevice", item.isInstalledOnDevice)
@@ -1313,6 +1483,70 @@ object WidgetSyncEngine {
         failedDownloadAtMs.remove(cooldownKey)
       }
 
+      val engine = ZipExtractionEngine(appCtx)
+      val repoShort = item.repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+      val runPrefix = buildRunPrefix(repoShort, item.runNumber, item.artifactId)
+
+      // Pre-download SHA-256 verification: never download if live installed APK already matches this build
+      val localDiskApk =
+        if (item.runNumber > 0 && item.artifactId > 0L) {
+          val prefix = "${runPrefix}_"
+          val existingApks =
+            engine.getCentralOutputDir().listFiles()
+              ?.filter { it.isFile && it.name.startsWith(prefix) && it.name.lowercase(Locale.US).endsWith(".apk") }
+              .orEmpty()
+          ApkPackageInstaller.pickBestApkFromFiles(existingApks)
+        } else {
+          null
+        }
+      val candidateStagedPath =
+        item.stagedApkPath.takeIf { it.isNotBlank() && File(it).isFile }
+          ?: localDiskApk?.absolutePath.orEmpty()
+      val preDownloadMatch =
+        checkInstalledMatchBySha256(
+          context = appCtx,
+          repoSlug = item.repoSlug,
+          packageHint = item.apkPackageName,
+          artifactId = item.artifactId,
+          artifactDigestSha256 = item.artifactDigestSha256,
+          candidateApkSha256 =
+            if (item.runNumber > 0 && item.artifactId > 0L) item.apkSha256 else "",
+          stagedApkPath = candidateStagedPath,
+        )
+      if (preDownloadMatch.matched) {
+        failedDownloadAtMs.remove(cooldownKey)
+        val resolvedPkg = item.apkPackageName.ifBlank { preDownloadMatch.packageName }
+        val resolvedInstalledAt =
+          resolveInstalledTimestamp(appCtx, resolvedPkg, preDownloadMatch.installedAtMs.takeIf { it > 0L } ?: item.installedAtMs)
+        recordInstalledRun(
+          context = appCtx,
+          repoSlug = item.repoSlug,
+          runNumber = item.runNumber,
+          packageName = resolvedPkg,
+          sha256 = preDownloadMatch.installedApkSha256,
+          assetName = item.assetName,
+          artifactId = item.artifactId,
+          artifactDigestSha256 = item.artifactDigestSha256,
+        )
+        val installedItem =
+          item.copy(
+            stage = WidgetRepoStage.INSTALLED,
+            progressPercent = 100,
+            badgeText = "INSTALLED",
+            detailText = formatInstalledDetail(item.runNumber, resolvedInstalledAt),
+            stagedApkPath = candidateStagedPath,
+            apkPackageName = resolvedPkg,
+            apkSha256 = preDownloadMatch.installedApkSha256.ifBlank { item.apkSha256 },
+            installedAtMs = resolvedInstalledAt,
+            installedRunNumber = item.runNumber.takeIf { it > 0 } ?: preDownloadMatch.matchedRunNumber,
+            isInstalledOnDevice = true,
+          )
+        updateRepoItem(appCtx, installedItem)
+        markRunDownloaded(appCtx, item.repoSlug, item.runId, item.artifactId)
+        onProgressText?.invoke("${item.repoSlug} already installed (SHA-256 verified)")
+        return@withContext installedItem
+      }
+
       updateRepoItem(
         appCtx,
         item.copy(
@@ -1324,9 +1558,6 @@ object WidgetSyncEngine {
       )
       onProgressText?.invoke("Downloading ${item.repoSlug}…")
 
-      val engine = ZipExtractionEngine(appCtx)
-      val repoShort = item.repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
-      val runPrefix = buildRunPrefix(repoShort, item.runNumber, item.artifactId)
       val urlPath = item.downloadUrl.substringBefore('?')
       val isGitHubArtifactZip =
         item.downloadUrl.contains("/actions/artifacts/", ignoreCase = true) ||
@@ -1403,6 +1634,14 @@ object WidgetSyncEngine {
         if (!partFile.renameTo(savedFile)) {
           partFile.copyTo(savedFile, overwrite = true)
           partFile.delete()
+        }
+
+        val downloadedFileSha256 =
+          normalizeSha256Digest(ApkPackageInstaller.computeFileSha256(savedFile))
+        val expectedDigest = normalizeSha256Digest(item.artifactDigestSha256)
+        if (expectedDigest.isNotBlank() && downloadedFileSha256.isNotBlank() && downloadedFileSha256 != expectedDigest) {
+          savedFile.delete()
+          throw IllegalStateException("SHA-256 mismatch with GitHub artifact digest")
         }
 
         updateRepoItem(
@@ -1507,9 +1746,27 @@ object WidgetSyncEngine {
             else -> "NEW"
           }
 
+        val zipShaToSave = if (treatAsZipWrapper) downloadedFileSha256 else ""
+        val effectiveDigest =
+          expectedDigest.ifBlank { if (!treatAsZipWrapper) downloadedFileSha256 else "" }
+
         if (resolvedPkg.isNotBlank()) {
           if (isInstalled) {
-            recordInstalledRun(appCtx, item.repoSlug, item.runNumber, resolvedPkg, apkSha, item.assetName)
+            recordInstalledRun(
+              context = appCtx,
+              repoSlug = item.repoSlug,
+              runNumber = item.runNumber,
+              packageName = resolvedPkg,
+              sha256 = apkSha,
+              assetName = item.assetName,
+              artifactId = item.artifactId,
+              zipSha256 = zipShaToSave,
+              artifactDigestSha256 = effectiveDigest,
+            )
+            // Remove redundant downloaded archive when it matches the already-installed APK
+            if (treatAsZipWrapper) {
+              runCatching { savedFile.delete() }
+            }
           } else {
             recordInstalledRun(appCtx, item.repoSlug, 0, resolvedPkg, "")
           }
@@ -1528,6 +1785,7 @@ object WidgetSyncEngine {
             apkVersionName = pkgInfo?.versionName.orEmpty(),
             apkVersionCode = pkgInfo?.versionCode ?: 0L,
             apkSha256 = apkSha,
+            artifactDigestSha256 = effectiveDigest,
             installedAtMs = resolvedInstalledAt,
             installedRunNumber = if (isInstalled) item.runNumber else devStatus.installedRunNumber,
             isInstalledOnDevice = isInstalled || devStatus.isInstalled,
@@ -1636,7 +1894,16 @@ object WidgetSyncEngine {
             if (installedMatch) {
               val resolvedInstalledAt =
                 resolveInstalledTimestamp(appCtx, item.apkPackageName, item.installedAtMs)
-              recordInstalledRun(appCtx, item.repoSlug, item.runNumber, item.apkPackageName, item.apkSha256, item.assetName)
+              recordInstalledRun(
+                context = appCtx,
+                repoSlug = item.repoSlug,
+                runNumber = item.runNumber,
+                packageName = item.apkPackageName,
+                sha256 = item.apkSha256,
+                assetName = item.assetName,
+                artifactId = item.artifactId,
+                artifactDigestSha256 = item.artifactDigestSha256,
+              )
               val nextItem =
                 item.copy(
                   stage = WidgetRepoStage.INSTALLED,
@@ -1797,7 +2064,16 @@ object WidgetSyncEngine {
     val resolvedPkg = matched.apkPackageName.ifBlank { packageName }
     val resolvedInstalledAt =
       resolveInstalledTimestamp(appCtx, resolvedPkg, matched.installedAtMs)
-    recordInstalledRun(appCtx, matched.repoSlug, matched.runNumber, resolvedPkg, matched.apkSha256, matched.assetName)
+    recordInstalledRun(
+      context = appCtx,
+      repoSlug = matched.repoSlug,
+      runNumber = matched.runNumber,
+      packageName = resolvedPkg,
+      sha256 = matched.apkSha256,
+      assetName = matched.assetName,
+      artifactId = matched.artifactId,
+      artifactDigestSha256 = matched.artifactDigestSha256,
+    )
     val updated =
       matched.copy(
         stage = WidgetRepoStage.INSTALLED,
@@ -1858,6 +2134,7 @@ object WidgetSyncEngine {
     val name: String,
     val downloadUrl: String,
     val sizeBytes: Long,
+    val digestSha256: String = "",
   )
 
   private fun findBestApkArtifactInRun(
@@ -1893,6 +2170,7 @@ object WidgetSyncEngine {
             name = name,
             downloadUrl = url,
             sizeBytes = art.optLong("size_in_bytes", 0L),
+            digestSha256 = normalizeSha256Digest(art.optString("digest")),
           )
       }
     }
@@ -2070,6 +2348,7 @@ object WidgetSyncEngine {
     val bestAssetName = bestArtifact?.name.orEmpty()
     val bestUrl = bestArtifact?.downloadUrl.orEmpty()
     val bestSize = bestArtifact?.sizeBytes ?: 0L
+    val bestDigest = bestArtifact?.digestSha256.orEmpty()
 
     // Preserve STAGED or INSTALLED state only when BOTH runId and artifactId match AND device check agrees
     val sameRunAndArtifact =
@@ -2093,7 +2372,16 @@ object WidgetSyncEngine {
             recordedInstalledAtMs = existing.installedAtMs,
           )
         if (isInstalled && existing.apkPackageName.isNotBlank()) {
-          recordInstalledRun(context, slug, runNumber, existing.apkPackageName, existing.apkSha256)
+          recordInstalledRun(
+            context = context,
+            repoSlug = slug,
+            runNumber = runNumber,
+            packageName = existing.apkPackageName,
+            sha256 = existing.apkSha256,
+            assetName = bestAssetName.ifBlank { existing.assetName },
+            artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+            artifactDigestSha256 = bestDigest.ifBlank { existing.artifactDigestSha256 },
+          )
         }
         val devStatus = resolveDeviceInstalledRun(context, slug, existing.apkPackageName)
         return if (isInstalled) {
@@ -2110,6 +2398,7 @@ object WidgetSyncEngine {
             assetName = bestAssetName.ifBlank { existing.assetName },
             sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+            artifactDigestSha256 = bestDigest.ifBlank { existing.artifactDigestSha256 },
             installedAtMs = resolvedInstalledAt,
             installedRunNumber = runNumber,
             isInstalledOnDevice = true,
@@ -2126,6 +2415,7 @@ object WidgetSyncEngine {
             assetName = bestAssetName.ifBlank { existing.assetName },
             sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+            artifactDigestSha256 = bestDigest.ifBlank { existing.artifactDigestSha256 },
             installedAtMs = 0L,
             installedRunNumber = devStatus.installedRunNumber,
             isInstalledOnDevice = devStatus.isInstalled,
@@ -2141,7 +2431,16 @@ object WidgetSyncEngine {
           installedInfo != null &&
             (existing.apkSha256.isBlank() || installedInfo.apkSha256.isNullOrBlank())
         if (shaMatches || presentFallback) {
-          recordInstalledRun(context, slug, runNumber, existing.apkPackageName, existing.apkSha256)
+          recordInstalledRun(
+            context = context,
+            repoSlug = slug,
+            runNumber = runNumber,
+            packageName = existing.apkPackageName,
+            sha256 = existing.apkSha256,
+            assetName = bestAssetName.ifBlank { existing.assetName },
+            artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+            artifactDigestSha256 = bestDigest.ifBlank { existing.artifactDigestSha256 },
+          )
           return existing.copy(
             branch = branch.ifBlank { existing.branch },
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
@@ -2150,6 +2449,7 @@ object WidgetSyncEngine {
             assetName = bestAssetName.ifBlank { existing.assetName },
             sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
+            artifactDigestSha256 = bestDigest.ifBlank { existing.artifactDigestSha256 },
             installedRunNumber = runNumber,
             isInstalledOnDevice = true,
           )
@@ -2181,7 +2481,16 @@ object WidgetSyncEngine {
               stagedApkFile = matchedDiskApk,
             )
           if (isInstalled) {
-            recordInstalledRun(context, slug, runNumber, pkgInfo.packageName, apkSha, bestAssetName)
+            recordInstalledRun(
+              context = context,
+              repoSlug = slug,
+              runNumber = runNumber,
+              packageName = pkgInfo.packageName,
+              sha256 = apkSha,
+              assetName = bestAssetName,
+              artifactId = bestArtifactId,
+              artifactDigestSha256 = bestDigest,
+            )
           } else {
             recordInstalledRun(context, slug, 0, pkgInfo.packageName, "")
           }
@@ -2213,12 +2522,59 @@ object WidgetSyncEngine {
             apkVersionCode = pkgInfo.versionCode,
             artifactId = bestArtifactId,
             apkSha256 = apkSha,
+            artifactDigestSha256 = bestDigest,
             installedAtMs = resolvedInstalledAt,
             installedRunNumber = if (isInstalled) runNumber else devStatus.installedRunNumber,
             isInstalledOnDevice = isInstalled || devStatus.isInstalled,
           )
         }
       }
+    }
+
+    // Before marking READY for download, check if the live installed APK matches this artifact via SHA-256
+    val shaMatch =
+      checkInstalledMatchBySha256(
+        context = context,
+        repoSlug = slug,
+        packageHint = existing?.apkPackageName.orEmpty(),
+        artifactId = bestArtifactId,
+        artifactDigestSha256 = bestDigest,
+      )
+    if (shaMatch.matched) {
+      val resolvedInstalledAt =
+        resolveInstalledTimestamp(context, shaMatch.packageName, shaMatch.installedAtMs.takeIf { it > 0L } ?: (existing?.installedAtMs ?: 0L))
+      recordInstalledRun(
+        context = context,
+        repoSlug = slug,
+        runNumber = runNumber,
+        packageName = shaMatch.packageName,
+        sha256 = shaMatch.installedApkSha256,
+        assetName = bestAssetName,
+        artifactId = bestArtifactId,
+        artifactDigestSha256 = bestDigest,
+      )
+      return RepoWidgetItem(
+        repoSlug = slug,
+        runId = runId,
+        runNumber = runNumber,
+        branch = branch,
+        workflowTitle = displayTitle,
+        stage = WidgetRepoStage.INSTALLED,
+        progressPercent = 100,
+        badgeText = "INSTALLED",
+        detailText = formatInstalledDetail(runNumber, resolvedInstalledAt),
+        downloadUrl = bestUrl,
+        assetName = bestAssetName,
+        sizeBytes = bestSize,
+        htmlUrl = htmlUrl,
+        apkPackageName = shaMatch.packageName,
+        artifactId = bestArtifactId,
+        apkSha256 = shaMatch.installedApkSha256,
+        artifactDigestSha256 = bestDigest,
+        installedAtMs = resolvedInstalledAt,
+        installedRunNumber = runNumber.takeIf { it > 0 } ?: shaMatch.matchedRunNumber,
+        isInstalledOnDevice = true,
+      )
     }
 
     val devStatus = resolveDeviceInstalledRun(context, slug, existing?.apkPackageName.orEmpty())
@@ -2242,6 +2598,7 @@ object WidgetSyncEngine {
       htmlUrl = htmlUrl,
       apkPackageName = devStatus.packageName,
       artifactId = bestArtifactId,
+      artifactDigestSha256 = bestDigest,
       installedRunNumber = devStatus.installedRunNumber,
       isInstalledOnDevice = devStatus.isInstalled,
     )

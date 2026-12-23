@@ -739,4 +739,146 @@ class ZipExtractionEngineTest {
       com.example.engine.FormatUtils.formatInstallTimestamp(lastYear, now),
     )
   }
+
+  @Test
+  fun `sha256 digest normalization and pre-download skip match only when live installed APK matches`() {
+    val apkShaA = "a".repeat(64)
+    val apkShaB = "b".repeat(64)
+    val zipShaA = "c".repeat(64)
+    val zipShaB = "d".repeat(64)
+
+    assertEquals(apkShaA, WidgetSyncEngine.normalizeSha256Digest("SHA256:${apkShaA.uppercase()}"))
+    assertEquals(apkShaA, WidgetSyncEngine.normalizeSha256Digest(apkShaA))
+    assertEquals("", WidgetSyncEngine.normalizeSha256Digest("sha1:${apkShaA}"))
+    assertEquals("", WidgetSyncEngine.normalizeSha256Digest("not-a-hash"))
+    assertEquals("", WidgetSyncEngine.normalizeSha256Digest(null))
+
+    val recorded =
+      WidgetSyncEngine.InstalledRecord(
+        runNumber = 42,
+        packageName = "com.example.sha.skip",
+        apkSha256 = apkShaA,
+        variant = "release",
+        artifactId = 9001L,
+        zipSha256 = zipShaA,
+        artifactDigestSha256 = zipShaA,
+        updatedAtMs = 1_000L,
+      )
+
+    // Matching remote artifact digest + live installed APK matches recorded APK -> skip download
+    assertTrue(
+      WidgetSyncEngine.matchesInstalledBySha256(
+        liveInstalledApkSha256 = apkShaA,
+        recorded = recorded,
+        candidateArtifactId = 9002L,
+        candidateDigestSha256 = "sha256:$zipShaA",
+      ),
+    )
+
+    // Different remote artifact digest -> must download
+    assertFalse(
+      WidgetSyncEngine.matchesInstalledBySha256(
+        liveInstalledApkSha256 = apkShaA,
+        recorded = recorded,
+        candidateArtifactId = 9001L,
+        candidateDigestSha256 = "sha256:$zipShaB",
+      ),
+    )
+
+    // Live installed APK changed externally -> must download even if digest/artifactId matched old record
+    assertFalse(
+      WidgetSyncEngine.matchesInstalledBySha256(
+        liveInstalledApkSha256 = apkShaB,
+        recorded = recorded,
+        candidateArtifactId = 9001L,
+        candidateDigestSha256 = "sha256:$zipShaA",
+      ),
+    )
+
+    // App uninstalled (no live SHA) -> must download
+    assertFalse(
+      WidgetSyncEngine.matchesInstalledBySha256(
+        liveInstalledApkSha256 = null,
+        recorded = recorded,
+        candidateArtifactId = 9001L,
+        candidateDigestSha256 = "sha256:$zipShaA",
+      ),
+    )
+
+    // Direct APK digest matches live installed APK even with no recorded history -> skip download
+    assertTrue(
+      WidgetSyncEngine.matchesInstalledBySha256(
+        liveInstalledApkSha256 = apkShaB,
+        recorded = null,
+        candidateArtifactId = 9999L,
+        candidateDigestSha256 = "sha256:$apkShaB",
+      ),
+    )
+
+    // End-to-end check with recorded installed build & device PackageManager
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.example.sha.predownload"
+    val installedApk = File(context.cacheDir, "installed_predownload.apk").apply { writeText("predownload-bytes-v1") }
+    val liveSha = ApkPackageInstaller.computeFileSha256(installedApk).orEmpty()
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0"
+        @Suppress("DEPRECATION")
+        versionCode = 1
+        longVersionCode = 1L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = testPkg
+            sourceDir = installedApk.absolutePath
+          }
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    WidgetSyncEngine.recordInstalledRun(
+      context = context,
+      repoSlug = "owner/sha-skip",
+      runNumber = 12,
+      packageName = testPkg,
+      sha256 = liveSha,
+      assetName = "release-apk",
+      artifactId = 555L,
+      zipSha256 = zipShaA,
+      artifactDigestSha256 = zipShaA,
+    )
+
+    assertTrue(
+      WidgetSyncEngine.checkInstalledMatchBySha256(
+        context = context,
+        repoSlug = "owner/sha-skip",
+        packageHint = testPkg,
+        artifactId = 556L,
+        artifactDigestSha256 = zipShaA,
+      ).matched,
+    )
+    assertFalse(
+      WidgetSyncEngine.checkInstalledMatchBySha256(
+        context = context,
+        repoSlug = "owner/sha-skip",
+        packageHint = testPkg,
+        artifactId = 556L,
+        artifactDigestSha256 = zipShaB,
+      ).matched,
+    )
+
+    // Changing installed APK bytes invalidates the old record immediately
+    installedApk.writeText("predownload-bytes-v2-different")
+    installedApk.setLastModified(System.currentTimeMillis() + 5_000L)
+    assertFalse(
+      WidgetSyncEngine.checkInstalledMatchBySha256(
+        context = context,
+        repoSlug = "owner/sha-skip",
+        packageHint = testPkg,
+        artifactId = 555L,
+        artifactDigestSha256 = zipShaA,
+      ).matched,
+    )
+
+    installedApk.delete()
+  }
 }
