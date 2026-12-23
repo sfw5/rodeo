@@ -227,27 +227,34 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
 
+    var launchedFreshInstall = false
     val pendingUninstallReinstall = pendingReinstallAfterUninstall
     if (pendingUninstallReinstall != null) {
-      val stillInstalled =
-        ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
-      if (!stillInstalled) {
-        pendingReinstallAfterUninstall = null
-        if (pendingUninstallReinstall.apkFile.exists()) {
-          emitMessage("Old app removed — installing ${pendingUninstallReinstall.repoSlug}…")
-          enqueueOrLaunchInstall(pendingUninstallReinstall.apkFile)
-        } else {
-          emitMessage("APK file missing — tap Sync to download again")
+      pendingReinstallAfterUninstall = null
+      launchedFreshInstall = true
+      viewModelScope.launch {
+        var stillInstalled =
+          ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
+        if (stillInstalled) {
+          delay(450L)
+          stillInstalled =
+            ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
         }
-      } else {
-        // User cancelled uninstall dialog; clear so we don't loop unexpectedly
-        pendingReinstallAfterUninstall = null
+        if (!stillInstalled) {
+          if (pendingUninstallReinstall.apkFile.exists()) {
+            emitMessage("Old app removed — installing ${pendingUninstallReinstall.repoSlug}…")
+            installApkFile(pendingUninstallReinstall.apkFile, forceViewIntent = true)
+          } else {
+            emitMessage("APK file missing — tap Sync to download again")
+          }
+        }
       }
     }
 
     val pending = pendingInstallAfterPermission
     if (canInstallNow && pending != null) {
       pendingInstallAfterPermission = null
+      launchedFreshInstall = true
       enqueueOrLaunchInstall(pending)
     }
 
@@ -255,6 +262,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val shouldForceSyncOnOpen =
       pendingSyncOnOpen &&
         !returningFromInstaller &&
+        !launchedFreshInstall &&
         (now - lastAutoSyncStartedAtMs) >= 3_000L
     pendingSyncOnOpen = false
 
@@ -270,11 +278,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
     viewModelScope.launch {
       try {
-        WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
-          _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+        if (!launchedFreshInstall) {
+          WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
+            _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+          }
         }
         val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-        launchNextQueuedInstall(reconciled)
+        if (!launchedFreshInstall) {
+          launchNextQueuedInstall(reconciled)
+        }
         if (shouldStartSync) {
           val synced =
             if (shouldForceSyncOnOpen) {
@@ -335,17 +347,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun installApkFile(apkFile: File, fromAutoTrigger: Boolean = false) {
+  fun installApkFile(
+    apkFile: File,
+    fromAutoTrigger: Boolean = false,
+    forceViewIntent: Boolean = false,
+  ) {
     val matchedRepo =
       _uiState.value.widgetSnapshot.repos.firstOrNull {
         it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
       }?.repoSlug.orEmpty()
+    val useViewFallback = forceViewIntent || (!fromAutoTrigger && isInstallerSessionOpen)
     isInstallerSessionOpen = true
     viewModelScope.launch {
       val result =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
           WidgetSyncEngine.recordPendingInstall(appContext, apkFile)
-          ApkPackageInstaller.launchPackageInstaller(appContext, apkFile, repoLabel = matchedRepo)
+          ApkPackageInstaller.launchPackageInstaller(
+            context = appContext,
+            apkFile = apkFile,
+            repoLabel = matchedRepo,
+            forceViewIntent = useViewFallback,
+          )
         }
       when (result) {
         InstallLaunchResult.Launched -> {

@@ -38,18 +38,21 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             intent.getParcelableExtra(Intent.EXTRA_INTENT)
           }
         if (confirmIntent != null) {
-          confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          runCatching { appCtx.startActivity(confirmIntent) }.onFailure { err ->
+          ApkPackageInstaller.dispatchUserActionIntent(appCtx, confirmIntent).onFailure { err ->
+            ApkPackageInstaller.onSessionFinished(apkPath)
             WidgetSyncEngine.clearPendingInstall(appCtx)
             WidgetSyncEngine.notifyInstallFailure(
               repoLabel,
               err.message ?: "Could not open Android update prompt",
             )
           }
+        } else {
+          ApkPackageInstaller.onSessionFinished(apkPath)
         }
       }
 
       PackageInstaller.STATUS_SUCCESS -> {
+        ApkPackageInstaller.onSessionFinished(apkPath)
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
           try {
@@ -73,11 +76,13 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
       }
 
       PackageInstaller.STATUS_FAILURE_ABORTED -> {
+        ApkPackageInstaller.onSessionFinished(apkPath)
         WidgetSyncEngine.clearPendingInstall(appCtx)
         WidgetSyncEngine.notifyInstallFailure(repoLabel, "Install cancelled for $repoLabel.")
       }
 
       else -> {
+        ApkPackageInstaller.onSessionFinished(apkPath)
         WidgetSyncEngine.clearPendingInstall(appCtx)
         val apkFile = apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
         val compat = apkFile?.let { ApkPackageInstaller.checkInstallCompatibility(appCtx, it) }

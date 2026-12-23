@@ -86,17 +86,28 @@ class InstallTrampolineActivity : Activity() {
         return@launch
       }
 
+      val timeoutRunnable = Runnable { finishAndRemoveTaskCompat() }
+      mainHandler.post {
+        ApkPackageInstaller.setActiveHost(this@InstallTrampolineActivity) {
+          mainHandler.removeCallbacks(timeoutRunnable)
+          finishAndRemoveTaskCompat()
+        }
+        mainHandler.postDelayed(timeoutRunnable, 6_000L)
+      }
       WidgetSyncEngine.recordPendingInstall(appCtx, targetApk)
-      val result = ApkPackageInstaller.launchPackageInstaller(appCtx, targetApk, repoLabel = resolvedRepo)
+      val result = ApkPackageInstaller.launchPackageInstaller(this@InstallTrampolineActivity, targetApk, repoLabel = resolvedRepo)
       mainHandler.post {
         when (result) {
           InstallLaunchResult.Launched -> Unit
           InstallLaunchResult.PermissionRequired -> {
+            mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
             Toast.makeText(appCtx, "Enable 'Install unknown apps' permission to install", Toast.LENGTH_LONG).show()
             ApkPackageInstaller.openUnknownSourcesSettings(appCtx)
+            finishAndRemoveTaskCompat()
           }
           is InstallLaunchResult.SignatureMismatch -> {
+            mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
             Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
             runCatching {
@@ -107,18 +118,28 @@ class InstallTrampolineActivity : Activity() {
                 },
               )
             }
+            finishAndRemoveTaskCompat()
           }
           is InstallLaunchResult.Error -> {
+            mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
             Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
+            finishAndRemoveTaskCompat()
           }
         }
-        finishAndRemoveTaskCompat()
       }
     }
   }
 
+  override fun onDestroy() {
+    ApkPackageInstaller.clearActiveHost(this)
+    super.onDestroy()
+  }
+
   private fun finishAndRemoveTaskCompat() {
-    runCatching { finishAndRemoveTask() }.onFailure { finish() }
+    ApkPackageInstaller.clearActiveHost(this)
+    if (!isFinishing && !isDestroyed) {
+      runCatching { finishAndRemoveTask() }.onFailure { finish() }
+    }
   }
 }

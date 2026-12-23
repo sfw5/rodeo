@@ -34,7 +34,13 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
+    com.example.engine.ApkPackageInstaller.setActiveHost(this)
     viewModel.onAppResumed()
+  }
+
+  override fun onPause() {
+    com.example.engine.ApkPackageInstaller.clearActiveHost(this)
+    super.onPause()
   }
 
   override fun onStop() {

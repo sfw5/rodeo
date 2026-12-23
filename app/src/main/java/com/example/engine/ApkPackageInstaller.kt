@@ -65,6 +65,82 @@ object ApkPackageInstaller {
   private val ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86")
   private val shaCache = ConcurrentHashMap<String, String>()
   private val requestCodeCounter = AtomicInteger(5200)
+  private const val REPEAT_TAP_FALLBACK_WINDOW_MS = 12_000L
+
+  @Volatile private var activeHostRef: java.lang.ref.WeakReference<android.app.Activity>? = null
+  @Volatile private var activeHostOnDispatched: (() -> Unit)? = null
+  @Volatile private var lastSessionApkPath: String = ""
+  @Volatile private var lastSessionCommittedAtMs: Long = 0L
+
+  fun setActiveHost(activity: android.app.Activity?, onDispatched: (() -> Unit)? = null) {
+    activeHostRef = activity?.let { java.lang.ref.WeakReference(it) }
+    activeHostOnDispatched = onDispatched
+  }
+
+  fun clearActiveHost(activity: android.app.Activity) {
+    if (activeHostRef?.get() === activity) {
+      activeHostRef = null
+      activeHostOnDispatched = null
+    }
+  }
+
+  fun onSessionFinished(apkPath: String = "") {
+    if (apkPath.isBlank() || apkPath == lastSessionApkPath) {
+      lastSessionApkPath = ""
+      lastSessionCommittedAtMs = 0L
+    }
+    val cb = activeHostOnDispatched
+    activeHostOnDispatched = null
+    if (cb != null) {
+      android.os.Handler(android.os.Looper.getMainLooper()).post { cb() }
+    }
+  }
+
+  fun shouldFallbackToViewIntent(apkPath: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+    return apkPath.isNotBlank() &&
+      apkPath == lastSessionApkPath &&
+      lastSessionCommittedAtMs > 0L &&
+      (nowMs - lastSessionCommittedAtMs) in 0L..REPEAT_TAP_FALLBACK_WINDOW_MS
+  }
+
+  fun dispatchUserActionIntent(
+    context: Context,
+    confirmIntent: Intent,
+  ): Result<Unit> {
+    val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
+    val onDispatched = activeHostOnDispatched
+    activeHostOnDispatched = null
+    val result =
+      runCatching {
+        if (host != null) {
+          host.startActivity(confirmIntent)
+        } else {
+          confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          context.applicationContext.startActivity(confirmIntent)
+        }
+      }
+    if (onDispatched != null) {
+      android.os.Handler(android.os.Looper.getMainLooper()).post { onDispatched() }
+    }
+    return result
+  }
+
+  private fun abandonStaleSessionsForPackage(
+    installer: PackageInstaller,
+    packageName: String?,
+  ) {
+    runCatching {
+      installer.mySessions.forEach { info ->
+        val matches =
+          packageName.isNullOrBlank() ||
+            info.appPackageName.isNullOrBlank() ||
+            info.appPackageName == packageName
+        if (matches) {
+          runCatching { installer.abandonSession(info.sessionId) }
+        }
+      }
+    }
+  }
 
   fun canInstallPackages(context: Context): Boolean {
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -448,6 +524,7 @@ object ApkPackageInstaller {
     val appCtx = context.applicationContext
     val parsed = inspectApkPackage(appCtx, apkFile)
     val installer = appCtx.packageManager.packageInstaller
+    abandonStaleSessionsForPackage(installer, parsed?.packageName)
     val params =
       PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
         setSize(apkFile.length())
@@ -459,9 +536,6 @@ object ApkPackageInstaller {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-          setRequestUpdateOwnership(true)
         }
       }
 
@@ -485,6 +559,7 @@ object ApkPackageInstaller {
       val callbackIntent =
         Intent(appCtx, ApkInstallResultReceiver::class.java).apply {
           action = ApkInstallResultReceiver.ACTION_INSTALL_RESULT
+          data = Uri.parse("archivewatcher://install/$sessionId")
           putExtra(ApkInstallResultReceiver.EXTRA_APK_PATH, apkFile.absolutePath)
           putExtra(
             ApkInstallResultReceiver.EXTRA_REPO_LABEL,
@@ -501,11 +576,15 @@ object ApkPackageInstaller {
           callbackIntent,
           piFlags,
         )
+      lastSessionApkPath = apkFile.absolutePath
+      lastSessionCommittedAtMs = System.currentTimeMillis()
       session.commit(pendingIntent.intentSender)
       session.close()
       session = null
       InstallLaunchResult.Launched
     } catch (err: Throwable) {
+      lastSessionApkPath = ""
+      lastSessionCommittedAtMs = 0L
       runCatching { session?.abandon() }
       runCatching { session?.close() }
       if (sessionId >= 0) {
@@ -519,6 +598,7 @@ object ApkPackageInstaller {
     context: Context,
     apkFile: File,
     repoLabel: String = "",
+    forceViewIntent: Boolean = false,
   ): InstallLaunchResult {
     if (!apkFile.exists() || !apkFile.isFile) {
       return InstallLaunchResult.Error("APK file not found: ${apkFile.name}")
@@ -541,14 +621,40 @@ object ApkPackageInstaller {
       InstallCompatibility.Compatible -> Unit
     }
 
+    val useViewFallback = forceViewIntent || shouldFallbackToViewIntent(apkFile.absolutePath)
+    if (useViewFallback) {
+      val parsed = inspectApkPackage(context.applicationContext, apkFile)
+      abandonStaleSessionsForPackage(context.applicationContext.packageManager.packageInstaller, parsed?.packageName)
+      lastSessionApkPath = ""
+      lastSessionCommittedAtMs = 0L
+      val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: context
+      return runCatching {
+        host.startActivity(buildInstallerViewIntent(host, apkFile, addNewTaskFlag = host !is android.app.Activity))
+        val cb = activeHostOnDispatched
+        activeHostOnDispatched = null
+        if (cb != null) {
+          android.os.Handler(android.os.Looper.getMainLooper()).post { cb() }
+        }
+        InstallLaunchResult.Launched
+      }.getOrElse { err ->
+        InstallLaunchResult.Error(err.message ?: "Failed to launch Android Package Installer")
+      }
+    }
+
     val sessionResult = installViaPackageInstallerSession(context, apkFile, repoLabel)
     if (sessionResult is InstallLaunchResult.Launched) {
       return sessionResult
     }
 
     // Fallback to ACTION_VIEW only if PackageInstaller session could not be created
+    val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: context
     return runCatching {
-      context.startActivity(buildInstallerViewIntent(context, apkFile, addNewTaskFlag = true))
+      host.startActivity(buildInstallerViewIntent(host, apkFile, addNewTaskFlag = host !is android.app.Activity))
+      val cb = activeHostOnDispatched
+      activeHostOnDispatched = null
+      if (cb != null) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post { cb() }
+      }
       InstallLaunchResult.Launched
     }.getOrElse { err ->
       InstallLaunchResult.Error(err.message ?: "Failed to launch Android Package Installer")
