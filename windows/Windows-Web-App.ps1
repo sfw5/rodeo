@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 trap {
-  $errLine = if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) { "Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "" }
+  $errLine = if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber -and $_.InvocationInfo.Line) { "Line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())" } else { "" }
   $errMsg = "[ERROR] $($_.Exception.Message)"
   Write-Host ""
   Write-Host $errMsg -ForegroundColor Red
@@ -449,8 +449,9 @@ function Get-FolderExeDigest([string]$Folder) {
 
 function Score-Artifact([string]$Name, [string]$RepoSlug) {
   $n = $Name.ToLowerInvariant()
-  if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc') { return 0 }
+  if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc|source|src|pdb') { return 0 }
   if ($n -match '\.(txt|json|xml|md)$') { return 0 }
+  if (-not $n.EndsWith(".apk") -and ($n -match '\.(exe|msi|msix|bat|cmd|ps1|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$|(?:^|[^a-z0-9])(exe|exes|executable|executables|windows|win32|win64|winx64|winx86|winarm|desktop|macos|darwin|osx|linux|ubuntu|ios)(?:$|[^a-z0-9])|win[-_ ]?(x64|x86|arm|64|32)')) { return 0 }
   $score = 0
   if ($n.EndsWith(".apk")) { $score += 100 } elseif ($n.Contains("apk")) { $score += 80 }
   if ($n.Contains("release")) { $score += 30 }
@@ -465,11 +466,10 @@ function Score-Artifact([string]$Name, [string]$RepoSlug) {
 function Score-WinArtifact([string]$Name, [string]$RepoSlug) {
   $n = $Name.ToLowerInvariant()
   if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc|source|src|pdb') { return 0 }
-  if ($n -match '\.(txt|json|xml|md)$') { return 0 }
-  $hasWinHint = ($n -match 'windows|executables|\.exe|win64|win32|win[-_ ]?x64|win[-_ ]?arm|\bwin\b|desktop')
-  if (($n -match 'apk|aab|android') -and -not $hasWinHint) { return 0 }
+  if ($n -match '\.(txt|json|xml|md|apk|aab|msi|msix|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$') { return 0 }
+  if ($n -match '(?:^|[^a-z0-9])(apk|aab|android|macos|darwin|osx|linux|ubuntu|ios|msi|msix|nupkg|dmg|ipa|deb|rpm|appimage)(?:$|[^a-z0-9])') { return 0 }
   $score = 0
-  if ($n.EndsWith(".exe")) { $score += 120 } elseif ($n.Contains("exe")) { $score += 65 }
+  if ($n.EndsWith(".exe")) { $score += 120 } elseif ($n -match '(?:^|[^a-z0-9])(exe|exes|executable|executables)(?:$|[^a-z0-9])') { $score += 75 }
   if ($n.Contains("windows")) { $score += 85 }
   if ($n.Contains("executables")) { $score += 75 }
   if ($n -match 'win64|win32|win[-_ ]?x64|win[-_ ]?arm') { $score += 60 }
@@ -597,7 +597,9 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
   $targetArr = @($Targets | Where-Object { $null -ne $_ -and $_ -is [System.Collections.IDictionary] })
   $adbTargets = @($targetArr | Where-Object { -not $_.isWindows })
   $winSelected = @($targetArr | Where-Object { $_.isWindows }).Count -gt 0
-  $wantWin = $WinListed -or ($WinCfg.autoDetect -and $winSelected)
+  $doApk = $WantApk -and ($adbTargets.Count -gt 0)
+  $doWin = $winSelected -and ($WinListed -or $WinCfg.autoDetect)
+  if (-not $doApk -and -not $doWin) { return $out }
   $abi = if ($adbTargets.Count -gt 0 -and $adbTargets[0].abi) { $adbTargets[0].abi } else { "" }
 
   $entry = @{ repo = $Repo; kind = "apk"; run = ""; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = ""; exeCount = 0 }
@@ -605,18 +607,18 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
   try {
     $runs = Invoke-GitHubApi -PathOrUrl "/repos/$Repo/actions/runs?per_page=3" -Token $Tok
   } catch {
-    if ($WantApk) {
+    if ($doApk) {
       $entry.status = "FAILED"; $entry.detail = "$($_.Exception.Message)"
       $out.Add($entry)
-    } elseif ($WinListed) {
+    } elseif ($doWin -and $WinListed) {
       $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "FAILED"; detail = "$($_.Exception.Message)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 })
     }
     return $out
   }
   $latest = $runs.workflow_runs | Select-Object -First 1
   if ($null -eq $latest) {
-    if ($WantApk) { $entry.detail = "No workflow runs"; $out.Add($entry) }
-    elseif ($WinListed) { $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No workflow runs"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 }) }
+    if ($doApk) { $entry.detail = "No workflow runs"; $out.Add($entry) }
+    elseif ($doWin -and $WinListed) { $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No workflow runs"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 }) }
     return $out
   }
   $entry.run = "#$($latest.run_number)"
@@ -638,18 +640,18 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
     }
     if ($null -eq $artsResp -or $null -eq $artsResp.artifacts) { continue }
     $liveArts = @($artsResp.artifacts | Where-Object { -not $_.expired })
-    if ($WantApk -and $null -eq $chosenApkArt) {
+    if ($doApk -and $null -eq $chosenApkArt) {
       $scoredApk = @($liveArts | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $Repo) } } | Where-Object { $_.score -gt 0 } | Sort-Object -Property score -Descending)
       if ($scoredApk.Count -gt 0) { $chosenApkRun = $cand; $chosenApkArt = $scoredApk[0].art }
     }
-    if ($wantWin -and $null -eq $chosenWinArt) {
+    if ($doWin -and $null -eq $chosenWinArt) {
       $scoredWin = @($liveArts | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-WinArtifact $_.name $Repo) } } | Where-Object { $_.score -gt 0 } | Sort-Object -Property score -Descending)
       if ($scoredWin.Count -gt 0) { $chosenWinRun = $cand; $chosenWinArt = $scoredWin[0].art }
     }
-    if (($null -ne $chosenApkArt -or -not $WantApk) -and ($null -ne $chosenWinArt -or -not $wantWin)) { break }
+    if (($null -ne $chosenApkArt -or -not $doApk) -and ($null -ne $chosenWinArt -or -not $doWin)) { break }
   }
 
-  if ($WantApk) {
+  if ($doApk) {
     if ($null -eq $chosenApkArt) {
       if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
       $out.Add($entry)
@@ -698,7 +700,7 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
     }
   }
 
-  if ($wantWin) {
+  if ($doWin) {
     $installDir = Get-WinRepoInstallDir $Repo
     if ($null -eq $chosenWinArt) {
       if ($WinListed) {
@@ -773,7 +775,11 @@ $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
 $script:HiddenDevices = Load-JsonMap $HiddenDevicesFile
 $script:WinConfig = Load-WinReposConfig
-$script:State.devices = @(Get-AllTargetDevices -Adb $script:State.adbPath)
+$initialDevices = New-Object System.Collections.Generic.List[hashtable]
+if (-not ($script:HiddenDevices -and $script:HiddenDevices.ContainsKey($WinDeviceSerial))) {
+  $initialDevices.Add((Get-LocalWindowsDevice))
+}
+$script:State.devices = $initialDevices.ToArray()
 
 function Get-PublicState {
   $tokInfo = Get-TokenInfo
@@ -861,21 +867,48 @@ foreach ($tryPort in ($Port..($Port + 10))) {
   }
 }
 if ($null -eq $Listener) {
-  throw "Could not start local server on ports ${Port}-$($Port + 10). Close any existing copy and try again."
+  try {
+    $tcp = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
+    $tcp.Start()
+    $freePort = ([System.Net.IPEndPoint]$tcp.LocalEndpoint).Port
+    $tcp.Stop()
+    $candidate = New-Object System.Net.HttpListener
+    $tryPrefix = "http://127.0.0.1:${freePort}/"
+    $candidate.Prefixes.Add($tryPrefix)
+    $candidate.Start()
+    $Listener = $candidate
+    $Port = $freePort
+    $Prefix = $tryPrefix
+  } catch {
+    try { if ($candidate) { $candidate.Close() } } catch {}
+  }
+}
+if ($null -eq $Listener) {
+  throw "Could not start local server on ports ${Port}-$($Port + 10) or a dynamic port. Close any existing copy and try again."
+}
+
+if ($env:ARCHIVE_WATCHER_READY_FILE) {
+  try { Set-Content -Path $env:ARCHIVE_WATCHER_READY_FILE -Value $Prefix -Encoding ASCII -NoNewline } catch {}
 }
 
 Write-Host "Windows APK Manager Web App running at $Prefix" -ForegroundColor Cyan
 Write-Host "Keep this window open while using the app. Press Ctrl+C to stop." -ForegroundColor DarkGray
 
 if (-not $NoBrowser) {
-  $edge = @(
+  $browserExe = @(
     "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-    "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe"
+    "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
+    "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
   ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-  if ($edge) {
-    Start-Process $edge "--app=$Prefix"
-  } else {
-    Start-Process $Prefix
+  try {
+    if ($browserExe) {
+      Start-Process -FilePath $browserExe -ArgumentList "--app=$Prefix" -WindowStyle Normal | Out-Null
+    } else {
+      Start-Process -FilePath $Prefix -WindowStyle Normal | Out-Null
+    }
+  } catch {
+    try { Start-Process $Prefix | Out-Null } catch {}
   }
 }
 

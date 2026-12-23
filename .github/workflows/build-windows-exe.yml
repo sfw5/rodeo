@@ -3,9 +3,8 @@ name: Build Windows Executables
 on:
   push:
     branches: [ main, master ]
-    paths:
-      - "windows/**"
-      - ".github/workflows/build-windows-exe.yml"
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:

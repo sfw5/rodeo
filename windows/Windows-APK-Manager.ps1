@@ -501,10 +501,13 @@ function Get-FolderExeDigest([string]$Folder, [switch]$Recurse) {
 
 function Score-Artifact([string]$Name, [string]$RepoSlug) {
   $n = $Name.ToLowerInvariant()
-  if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc') {
+  if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc|source|src|pdb') {
     return 0
   }
   if ($n -match '\.(txt|json|xml|md)$') { return 0 }
+  if (-not $n.EndsWith(".apk") -and ($n -match '\.(exe|msi|msix|bat|cmd|ps1|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$|(?:^|[^a-z0-9])(exe|exes|executable|executables|windows|win32|win64|winx64|winx86|winarm|desktop|macos|darwin|osx|linux|ubuntu|ios)(?:$|[^a-z0-9])|win[-_ ]?(x64|x86|arm|64|32)')) {
+    return 0
+  }
   $score = 0
   if ($n.EndsWith(".apk")) { $score += 100 }
   elseif ($n.Contains("apk")) { $score += 80 }
@@ -523,12 +526,13 @@ function Score-WinArtifact([string]$Name, [string]$RepoSlug) {
   if ($n -match 'log|report|result|coverage|metadata|surefire|lint|checkstyle|jacoco|cache|gradle|trace|bundle-tool|mapping|symbol|proguard|javadoc|doc|source|src|pdb') {
     return 0
   }
-  if ($n -match '\.(txt|json|xml|md)$') { return 0 }
-  $hasWinHint = ($n -match 'windows|executables|\.exe|win64|win32|win[-_ ]?x64|win[-_ ]?arm|\bwin\b|desktop')
-  if (($n -match 'apk|aab|android') -and -not $hasWinHint) { return 0 }
+  if ($n -match '\.(txt|json|xml|md|apk|aab|msi|msix|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$') { return 0 }
+  if ($n -match '(?:^|[^a-z0-9])(apk|aab|android|macos|darwin|osx|linux|ubuntu|ios|msi|msix|nupkg|dmg|ipa|deb|rpm|appimage)(?:$|[^a-z0-9])') {
+    return 0
+  }
   $score = 0
   if ($n.EndsWith(".exe")) { $score += 120 }
-  elseif ($n.Contains("exe")) { $score += 65 }
+  elseif ($n -match '(?:^|[^a-z0-9])(exe|exes|executable|executables)(?:$|[^a-z0-9])') { $score += 75 }
   if ($n.Contains("windows")) { $score += 85 }
   if ($n.Contains("executables")) { $score += 75 }
   if ($n -match 'win64|win32|win[-_ ]?x64|win[-_ ]?arm') { $score += 60 }
@@ -771,10 +775,11 @@ function Sync-BuildsData {
   for ($i = 0; $i -lt $allRepos.Count; $i++) {
     $repo = $allRepos[$i]
     $repoKey = $repo.ToLowerInvariant()
-    $wantApk = $trackedSet.ContainsKey($repoKey)
+    $wantApk = ($adbTargets.Count -gt 0) -and $trackedSet.ContainsKey($repoKey)
     $winListed = $winRepoSet.ContainsKey($repoKey)
-    $wantWin = $winListed -or ($WinConfig.autoDetect -and $winSelected)
+    $wantWin = $winSelected -and ($winListed -or $WinConfig.autoDetect)
     if ($OnProgress) { & $OnProgress "Checking ($($i + 1)/$($allRepos.Count)): $repo" ($i) ($allRepos.Count) }
+    if (-not $wantApk -and -not $wantWin) { continue }
 
     $entry = @{
       repo       = $repo
@@ -799,7 +804,7 @@ function Sync-BuildsData {
         $entry.status = "FAILED"
         $entry.detail = "Could not fetch workflow runs"
         $results.Add($entry)
-      } elseif ($winListed) {
+      } elseif ($wantWin -and $winListed) {
         $results.Add(@{
           repo = $repo; kind = "exe"; run = ""; status = "FAILED"; detail = "Could not fetch workflow runs";
           pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
@@ -813,7 +818,7 @@ function Sync-BuildsData {
         $entry.status = "IDLE"
         $entry.detail = "No workflow runs"
         $results.Add($entry)
-      } elseif ($winListed) {
+      } elseif ($wantWin -and $winListed) {
         $results.Add(@{
           repo = $repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No workflow runs";
           pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
@@ -1475,9 +1480,16 @@ function Update-InstallAllButton {
 }
 
 function Render-Builds {
+  $checked = @(Get-CheckedDevices)
+  $hasWin = @($checked | Where-Object { $_.isWindows }).Count -gt 0
+  $hasAdb = @($checked | Where-Object { -not $_.isWindows }).Count -gt 0
   $BuildView.BeginUpdate()
   $BuildView.Items.Clear()
   foreach ($b in $script:Builds) {
+    if ($hasWin -or $hasAdb) {
+      if ($b.kind -eq "exe" -and -not $hasWin) { continue }
+      if ($b.kind -ne "exe" -and -not $hasAdb) { continue }
+    }
     $displayRepo = if ($b.kind -eq "exe") { "$($b.repo) [EXE]" } else { $b.repo }
     $lvi = New-Object System.Windows.Forms.ListViewItem($displayRepo)
     [void]$lvi.SubItems.Add($b.run)
@@ -1869,7 +1881,7 @@ function Run-Sync {
 
 $DevList.Add_ItemCheck({
   $Form.BeginInvoke([Action]{
-    Update-InstallAllButton
+    Render-Builds
   }) | Out-Null
 })
 

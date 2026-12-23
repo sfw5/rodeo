@@ -36,16 +36,11 @@ namespace ArchiveWatcherLauncher
                 Directory.CreateDirectory(cacheDir);
 
                 string errorLogPath = Path.Combine(cacheDir, ErrorLogName);
-                try
-                {
-                    if (File.Exists(errorLogPath))
-                    {
-                        File.Delete(errorLogPath);
-                    }
-                }
-                catch
-                {
-                }
+                string readyFilePath = Path.Combine(cacheDir, "web-ready.txt");
+                TryDeleteFile(errorLogPath);
+#if MODE_WEB
+                TryDeleteFile(readyFilePath);
+#endif
 
                 Assembly asm = Assembly.GetExecutingAssembly();
                 string scriptPath = Path.Combine(runtimeDir, ScriptName);
@@ -58,9 +53,21 @@ namespace ArchiveWatcherLauncher
 #endif
 
                 string exeDir = Path.GetDirectoryName(asm.Location);
+                string escapedScript = scriptPath.Replace("'", "''");
+                string escapedLog = errorLogPath.Replace("'", "''");
+                string psCommand =
+                    "$ErrorActionPreference='Stop';" +
+                    "try { & '" + escapedScript + "' " + ExtraArgs + " } " +
+                    "catch { " +
+                    "try { " +
+                    "$msg = ($_ | Out-String).Trim(); " +
+                    "if (-not $msg) { $msg = $_.Exception.Message }; " +
+                    "Set-Content -Path '" + escapedLog + "' -Value $msg -Encoding UTF8 " +
+                    "} catch {}; " +
+                    "exit 1 }";
+                string encodedCmd = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(psCommand));
                 string psArgs = (UseSta ? "-STA " : "") +
-                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" +
-                    scriptPath + "\" " + ExtraArgs;
+                    "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + encodedCmd;
 
                 string psExe = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
@@ -79,6 +86,7 @@ namespace ArchiveWatcherLauncher
                 psi.CreateNoWindow = true;
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.EnvironmentVariables["ARCHIVE_WATCHER_NO_PAUSE"] = "1";
+                psi.EnvironmentVariables["ARCHIVE_WATCHER_READY_FILE"] = readyFilePath;
                 if (!string.IsNullOrEmpty(exeDir))
                 {
                     psi.EnvironmentVariables["ARCHIVE_WATCHER_EXE_DIR"] = exeDir;
@@ -97,9 +105,39 @@ namespace ArchiveWatcherLauncher
                 }
 
 #if MODE_WEB
-                if (proc.WaitForExit(2000) && proc.ExitCode != 0)
+                bool ready = false;
+                for (int i = 0; i < 60; i++)
                 {
-                    ShowErrorLog(errorLogPath, AppTitle, proc.ExitCode);
+                    if (File.Exists(readyFilePath))
+                    {
+                        ready = true;
+                        break;
+                    }
+                    if (proc.HasExited)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(250);
+                }
+                if (!ready)
+                {
+                    if (proc.HasExited)
+                    {
+                        ShowErrorLog(errorLogPath, AppTitle, proc.ExitCode);
+                    }
+                    else if (File.Exists(errorLogPath))
+                    {
+                        ShowErrorLog(errorLogPath, AppTitle, -1);
+                    }
+                    else
+                    {
+                        MessageBox.Show(
+                            "Archive Watcher Web did not finish starting within 15 seconds.\n\nTry closing any background powershell.exe instances or run Start-Windows-Web-App.bat to see console output.",
+                            AppTitle,
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error
+                        );
+                    }
                 }
 #else
                 proc.WaitForExit();
@@ -120,6 +158,39 @@ namespace ArchiveWatcherLauncher
             }
         }
 
+        static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        static bool FilesEqual(byte[] expected, string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                byte[] existing = File.ReadAllBytes(path);
+                if (existing.Length != expected.Length) return false;
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    if (existing[i] != expected[i]) return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         static void ExtractResource(Assembly asm, string resourceName, string targetPath)
         {
             using (Stream stream = asm.GetManifestResourceStream(resourceName))
@@ -128,24 +199,35 @@ namespace ArchiveWatcherLauncher
                 {
                     throw new InvalidOperationException("Missing embedded resource: " + resourceName);
                 }
-                string tmpPath = targetPath + ".tmp";
-                using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                byte[] data;
+                using (MemoryStream ms = new MemoryStream())
                 {
-                    stream.CopyTo(fs);
+                    stream.CopyTo(ms);
+                    data = ms.ToArray();
                 }
-                if (File.Exists(targetPath))
+                if (FilesEqual(data, targetPath))
+                {
+                    return;
+                }
+                string tmpPath = targetPath + ".tmp";
+                File.WriteAllBytes(tmpPath, data);
+                for (int attempt = 0; attempt < 5; attempt++)
                 {
                     try
                     {
-                        File.Delete(targetPath);
+                        if (File.Exists(targetPath))
+                        {
+                            File.Delete(targetPath);
+                        }
+                        File.Move(tmpPath, targetPath);
+                        return;
                     }
                     catch
                     {
+                        if (attempt == 4) throw;
                         Thread.Sleep(150);
-                        File.Delete(targetPath);
                     }
                 }
-                File.Move(tmpPath, targetPath);
             }
         }
 

@@ -553,6 +553,7 @@
         cb.addEventListener("change", () => {
           if (cb.checked) state.selectedSerials.add(dev.serial);
           else state.selectedSerials.delete(dev.serial);
+          renderBuilds();
           updateButtons();
         });
 
@@ -604,15 +605,24 @@
       const tbody = $("buildRows");
       const empty = $("buildEmpty");
       tbody.textContent = "";
-      $("repoCount").textContent = `${state.builds.length} repo${state.builds.length === 1 ? "" : "s"}`;
+      const selectedDevs = state.devices.filter((d) => state.selectedSerials.has(d.serial));
+      const hasWin = selectedDevs.some((d) => d.isWindows || d.serial === "local-windows");
+      const hasAdb = selectedDevs.some((d) => !(d.isWindows || d.serial === "local-windows"));
+      const visibleBuilds = (hasWin || hasAdb)
+        ? state.builds.filter((b) => (b.kind === "exe" ? hasWin : hasAdb))
+        : state.builds;
+      $("repoCount").textContent = `${visibleBuilds.length} build${visibleBuilds.length === 1 ? "" : "s"}`;
 
-      if (state.builds.length === 0) {
+      if (visibleBuilds.length === 0) {
         empty.style.display = "block";
+        empty.textContent = state.builds.length === 0
+          ? "No builds loaded yet."
+          : "No matching builds for the selected device type.";
         return;
       }
       empty.style.display = "none";
 
-      for (const b of state.builds) {
+      for (const b of visibleBuilds) {
         const tr = document.createElement("tr");
         const isExe = b.kind === "exe";
 
@@ -726,6 +736,7 @@
       state.selectedSerials.clear();
       if (!allChecked) state.devices.forEach((d) => state.selectedSerials.add(d.serial));
       renderDevices();
+      renderBuilds();
       updateButtons();
     });
 
@@ -954,6 +965,11 @@
 
     (async () => {
       await refreshState();
+      if (state.adbFound) {
+        try {
+          applyState(await api("/api/devices", "POST", {}));
+        } catch {}
+      }
       if (state.hasToken && !state.busy) {
         await syncBuilds({ silentMissingToken: true });
       }

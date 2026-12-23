@@ -134,6 +134,12 @@ class ZipExtractionEngineTest {
     assertFalse(WidgetSyncEngine.isApkArtifactName("lint-report"))
     assertFalse(WidgetSyncEngine.isApkArtifactName("mapping-txt"))
     assertFalse(WidgetSyncEngine.isLikelyApkArtifact("unit-test-results"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("windows-executables", "sfw5/rodeo"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("ArchiveWatcher-Desktop.exe", "sfw5/rodeo"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("rodeo-win64-release", "sfw5/rodeo"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("app-windows-desktop"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("app-macos-release"))
+    assertFalse(WidgetSyncEngine.isLikelyApkArtifact("app-linux-x64"))
 
     assertEquals(
       "sfw5/Rodeo",

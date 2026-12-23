@@ -528,15 +528,21 @@ object WidgetSyncEngine {
     }
   }
 
+  private val NON_ANDROID_ARTIFACT_REGEX =
+    Regex("""(\.(?:exe|msi|msix|bat|cmd|ps1|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$|(?:^|[^a-z0-9])(?:exes?|executables?|windows|win(?:32|64|[-_ ]?(?:x64|x86|arm))?|desktop|macos|darwin|osx|linux|ubuntu|ios)(?:$|[^a-z0-9]))""")
+
   fun scoreArtifact(name: String, repoSlug: String = ""): Int {
     val lower = name.trim().lowercase()
     val excluded = listOf(
       "log", "report", "result", "coverage", "metadata", "surefire",
       "lint", "checkstyle", "jacoco", "cache", "gradle", "trace", "bundle-tool",
-      "mapping", "symbol", "proguard", "doc", "javadoc"
+      "mapping", "symbol", "proguard", "doc", "javadoc", "source", "pdb"
     )
     if (excluded.any { lower.contains(it) }) return -1
     if (lower.endsWith(".txt") || lower.endsWith(".json") || lower.endsWith(".xml") || lower.endsWith(".md")) {
+      return -1
+    }
+    if (NON_ANDROID_ARTIFACT_REGEX.containsMatchIn(lower) && !lower.endsWith(".apk")) {
       return -1
     }
 
