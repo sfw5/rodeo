@@ -395,6 +395,16 @@ private fun InstallSuccessBanner(
           maxLines = 2,
           overflow = TextOverflow.Ellipsis,
         )
+        if (confirmation.installedAtMs > 0L) {
+          Text(
+            text = "Completed ${FormatUtils.formatInstallTimestamp(confirmation.installedAtMs)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("install_success_timestamp"),
+          )
+        }
       }
       TextButton(
         onClick = onOpenApp,
@@ -579,12 +589,24 @@ private fun RepoBuildCard(
               modifier = Modifier.size(16.dp),
             )
           }
+          val footerText =
+            if (item.stage == WidgetRepoStage.INSTALLED && item.installedAtMs > 0L) {
+              WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
+            } else {
+              item.detailText.ifBlank { "Tap Sync to check latest build" }
+            }
           Text(
-            text = item.detailText.ifBlank { "Tap Sync to check latest build" },
+            text = footerText,
             style = MaterialTheme.typography.bodySmall,
             color = if (isFailedDownload || item.stage == WidgetRepoStage.FAILED) statusColors.error else MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier =
+              if (item.stage == WidgetRepoStage.INSTALLED && item.installedAtMs > 0L) {
+                Modifier.testTag("installed_timestamp_${item.repoSlug}")
+              } else {
+                Modifier
+              },
           )
         }
 

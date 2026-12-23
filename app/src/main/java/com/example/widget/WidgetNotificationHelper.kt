@@ -262,7 +262,12 @@ object WidgetNotificationHelper {
     mgr.notify(repoNotifId(item.repoSlug), notif)
   }
 
-  fun showInstalledNotification(context: Context, packageName: String, repoSlug: String) {
+  fun showInstalledNotification(
+    context: Context,
+    packageName: String,
+    repoSlug: String,
+    installedAtMs: Long = 0L,
+  ) {
     if (isAppInForeground() || !hasPermission(context)) return
     ensureChannels(context)
     val openPi =
@@ -272,18 +277,24 @@ object WidgetNotificationHelper {
         Intent(context, MainActivity::class.java),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val notif =
+    val ts = com.example.engine.FormatUtils.formatInstallTimestamp(installedAtMs)
+    val bodyText =
+      if (ts.isNotBlank()) "$packageName finished installing · $ts"
+      else "$packageName finished installing on this device."
+    val builder =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("Installed · $repoSlug")
-        .setContentText("$packageName finished installing on this device.")
+        .setContentText(bodyText)
         .setPriority(NotificationCompat.PRIORITY_DEFAULT)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(openPi)
-        .build()
+    if (installedAtMs > 0L) {
+      builder.setWhen(installedAtMs).setShowWhen(true)
+    }
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(repoNotifId(repoSlug.ifBlank { packageName }), notif)
+    mgr.notify(repoNotifId(repoSlug.ifBlank { packageName }), builder.build())
   }
 
   fun showTestNotification(context: Context) {

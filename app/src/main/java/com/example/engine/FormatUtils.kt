@@ -55,6 +55,21 @@ object FormatUtils {
     return SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.US).format(Date(timestamp))
   }
 
+  fun formatInstallTimestamp(timestamp: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (timestamp <= 0L) return ""
+    val targetCal = java.util.Calendar.getInstance().apply { timeInMillis = timestamp }
+    val nowCal = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+    val sameYear = targetCal.get(java.util.Calendar.YEAR) == nowCal.get(java.util.Calendar.YEAR)
+    val sameDay =
+      sameYear &&
+        targetCal.get(java.util.Calendar.DAY_OF_YEAR) == nowCal.get(java.util.Calendar.DAY_OF_YEAR)
+    return when {
+      sameDay -> "Today, ${SimpleDateFormat("HH:mm", Locale.US).format(Date(timestamp))}"
+      sameYear -> SimpleDateFormat("MMM d, HH:mm", Locale.US).format(Date(timestamp))
+      else -> formatDateTime(timestamp)
+    }
+  }
+
   fun shortHash(hash: String, prefixLength: Int = 12): String {
     if (hash.isBlank()) return "Pending"
     return if (hash.length <= prefixLength) hash else "${hash.take(prefixLength)}…"

@@ -703,4 +703,40 @@ class ZipExtractionEngineTest {
     assertEquals(android.content.Intent.ACTION_DELETE, uninstallIntent.action)
     assertEquals("package:com.example.demo", uninstallIntent.dataString)
   }
+
+  @Test
+  fun `completed install timestamps format cleanly for today, earlier this year, and previous years`() {
+    assertEquals("", com.example.engine.FormatUtils.formatInstallTimestamp(0L))
+    assertEquals("#56 · Installed on device", WidgetSyncEngine.formatInstalledDetail(56, 0L))
+
+    val now = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 23, 14, 30, 0)
+    }.timeInMillis
+    val earlierToday = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.DECEMBER, 23, 9, 5, 0)
+    }.timeInMillis
+    val earlierThisYear = java.util.Calendar.getInstance().apply {
+      set(2026, java.util.Calendar.MARCH, 4, 18, 45, 0)
+    }.timeInMillis
+    val lastYear = java.util.Calendar.getInstance().apply {
+      set(2025, java.util.Calendar.NOVEMBER, 12, 8, 15, 0)
+    }.timeInMillis
+
+    assertEquals(
+      "Today, 09:05",
+      com.example.engine.FormatUtils.formatInstallTimestamp(earlierToday, now),
+    )
+    assertEquals(
+      "#56 · Installed Today, 09:05",
+      WidgetSyncEngine.formatInstalledDetail(56, earlierToday, now),
+    )
+    assertEquals(
+      "Mar 4, 18:45",
+      com.example.engine.FormatUtils.formatInstallTimestamp(earlierThisYear, now),
+    )
+    assertEquals(
+      "Nov 12, 2025 · 08:15",
+      com.example.engine.FormatUtils.formatInstallTimestamp(lastYear, now),
+    )
+  }
 }
