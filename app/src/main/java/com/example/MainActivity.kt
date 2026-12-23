@@ -28,12 +28,19 @@ class MainActivity : ComponentActivity() {
 
   override fun onStart() {
     super.onStart()
+    WidgetNotificationHelper.onActivityStarted(this)
     viewModel.onAppForegrounded()
   }
 
   override fun onResume() {
     super.onResume()
     viewModel.onAppResumed()
+  }
+
+  override fun onStop() {
+    WidgetNotificationHelper.onActivityStopped()
+    viewModel.onAppBackgrounded()
+    super.onStop()
   }
 
   override fun onNewIntent(intent: Intent) {

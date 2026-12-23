@@ -466,4 +466,195 @@ class ZipExtractionEngineTest {
     WidgetSyncEngine.saveToken(context, "")
     assertEquals("", WidgetSyncEngine.loadConfig(context).githubToken)
   }
+
+  @Test
+  fun `run comparison resolves installed run from versionCode and sha history and computes deltas`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.example.runcompare.app"
+    val installedApk = File(context.cacheDir, "installed_r54.apk").apply { writeText("apk-run-54-bytes") }
+    val installedSha = ApkPackageInstaller.computeFileSha256(installedApk).orEmpty()
+
+    val appInfo =
+      android.content.pm.ApplicationInfo().apply {
+        packageName = testPkg
+        sourceDir = installedApk.absolutePath
+      }
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0.54"
+        @Suppress("DEPRECATION")
+        versionCode = 54
+        longVersionCode = 54L
+        applicationInfo = appInfo
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    // Resolves run #54 directly from installed package versionCode
+    val statusFromVersion = WidgetSyncEngine.resolveDeviceInstalledRun(context, "owner/demo", testPkg)
+    assertTrue(statusFromVersion.isInstalled)
+    assertEquals(54, statusFromVersion.installedRunNumber)
+
+    // Also resolves via recorded SHA history even when versionCode == 1
+    val legacyPkg = "com.example.runcompare.legacy"
+    val legacyPkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = legacyPkg
+        versionName = "1.0"
+        @Suppress("DEPRECATION")
+        versionCode = 1
+        longVersionCode = 1L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = legacyPkg
+            sourceDir = installedApk.absolutePath
+          }
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(legacyPkgInfo)
+    WidgetSyncEngine.recordInstalledRun(context, "owner/legacy", 48, legacyPkg, installedSha)
+    val statusFromSha = WidgetSyncEngine.resolveDeviceInstalledRun(context, "owner/legacy", legacyPkg)
+    assertTrue(statusFromSha.isInstalled)
+    assertEquals(48, statusFromSha.installedRunNumber)
+
+    // Comparison formatting: behind, up to date, building, not installed
+    val behind =
+      requireNotNull(
+        WidgetSyncEngine.formatRunComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/demo",
+            runNumber = 56,
+            stage = WidgetRepoStage.STAGED,
+            installedRunNumber = 54,
+            isInstalledOnDevice = true,
+          ),
+        ),
+      )
+    assertEquals("Installed #54 → Latest #56", behind.label)
+    assertEquals("2 behind", behind.deltaText)
+    assertTrue(behind.isBehind)
+    assertFalse(behind.isUpToDate)
+
+    val upToDate =
+      requireNotNull(
+        WidgetSyncEngine.formatRunComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/demo",
+            runNumber = 56,
+            stage = WidgetRepoStage.INSTALLED,
+            installedRunNumber = 56,
+            isInstalledOnDevice = true,
+          ),
+        ),
+      )
+    assertEquals("Installed #56 = Latest #56", upToDate.label)
+    assertEquals("Up to date", upToDate.deltaText)
+    assertTrue(upToDate.isUpToDate)
+
+    val building =
+      requireNotNull(
+        WidgetSyncEngine.formatRunComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/demo",
+            runNumber = 57,
+            stage = WidgetRepoStage.BUILDING,
+            installedRunNumber = 56,
+            isInstalledOnDevice = true,
+          ),
+        ),
+      )
+    assertEquals("Installed #56 → Latest #57", building.label)
+    assertEquals("Building (+1)", building.deltaText)
+
+    val fresh =
+      requireNotNull(
+        WidgetSyncEngine.formatRunComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/newapp",
+            runNumber = 12,
+            stage = WidgetRepoStage.READY,
+            installedRunNumber = 0,
+            isInstalledOnDevice = false,
+          ),
+        ),
+      )
+    assertEquals("Not installed → Latest #12", fresh.label)
+    assertEquals("New", fresh.deltaText)
+
+    installedApk.delete()
+  }
+
+  @Test
+  fun `autoWatch is disabled by default and notifications are muted while app is open`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    // Auto-watch must default to OFF and not schedule periodic JobScheduler sync
+    val defaultCfg = WidgetSyncEngine.loadConfig(context)
+    assertFalse(defaultCfg.autoWatchEnabled)
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/demo"))
+    com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
+    val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
+    assertTrue(scheduler.allPendingJobs.none { it.id == 7010 })
+
+    // Enabling auto-watch schedules the periodic job; disabling cancels it
+    WidgetSyncEngine.saveAutoWatchEnabled(context, true)
+    assertTrue(WidgetSyncEngine.loadConfig(context).autoWatchEnabled)
+    com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
+    assertTrue(scheduler.allPendingJobs.any { it.id == 7010 })
+    WidgetSyncEngine.saveAutoWatchEnabled(context, false)
+    com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
+    assertTrue(scheduler.allPendingJobs.none { it.id == 7010 })
+
+    // Notifications must NOT post while the app is open in the foreground
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+
+    val stagedApk = File(context.cacheDir, "notif_test.apk").apply { writeText("apk") }
+    val item =
+      RepoWidgetItem(
+        repoSlug = "owner/demo",
+        runNumber = 99,
+        stage = WidgetRepoStage.STAGED,
+        downloadUrl = "https://api.github.com/repos/owner/demo/actions/artifacts/1/zip",
+        stagedApkPath = stagedApk.absolutePath,
+      )
+
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    assertTrue(com.example.widget.WidgetNotificationHelper.isAppInForeground())
+    com.example.widget.WidgetNotificationHelper.showBuildSuccessfulNotification(context, item)
+    com.example.widget.WidgetNotificationHelper.showReadyToInstallNotification(context, item)
+    com.example.widget.WidgetNotificationHelper.showInstalledNotification(context, "com.example.demo", "owner/demo")
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+
+    // When app is in the background, Build Complete notifications include Download & Install actions and coalesce to 1 slot per repo
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    assertFalse(com.example.widget.WidgetNotificationHelper.isAppInForeground())
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+
+    val readyItem = item.copy(stage = WidgetRepoStage.READY, stagedApkPath = "")
+    com.example.widget.WidgetNotificationHelper.showBuildSuccessfulNotification(context, readyItem)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val buildNotif = shadowNotifMgr.allNotifications.first()
+    assertEquals(
+      "Build Complete · owner/demo",
+      buildNotif.extras.getString(android.app.Notification.EXTRA_TITLE),
+    )
+    assertEquals(listOf("Download", "Install"), buildNotif.actions.map { it.title.toString() })
+
+    com.example.widget.WidgetNotificationHelper.showReadyToInstallNotification(context, item)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val stagedNotif = shadowNotifMgr.allNotifications.first()
+    assertEquals(
+      "Build Complete · owner/demo",
+      stagedNotif.extras.getString(android.app.Notification.EXTRA_TITLE),
+    )
+    assertEquals(listOf("Download", "Install"), stagedNotif.actions.map { it.title.toString() })
+
+    com.example.widget.WidgetNotificationHelper.cancelRepoNotification(context, "owner/demo")
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+
+    stagedApk.delete()
+  }
 }

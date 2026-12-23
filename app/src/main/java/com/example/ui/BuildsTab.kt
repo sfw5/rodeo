@@ -55,6 +55,7 @@ import com.example.ui.theme.LocalStatusColors
 import com.example.widget.InstallConfirmation
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetRepoStage
+import com.example.widget.WidgetSyncEngine
 import java.io.File
 
 @Composable
@@ -110,6 +111,8 @@ fun BuildsTab(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
+            val isAutoWatching = state.isMonitorRunning || state.widgetConfig.autoWatchEnabled
+            val hasRepos = state.widgetConfig.trackedRepos.isNotEmpty()
             Box(
               modifier =
                 Modifier.size(8.dp)
@@ -117,15 +120,18 @@ fun BuildsTab(
                   .background(
                     when {
                       state.widgetSnapshot.isSyncing -> statusColors.active
-                      state.isMonitorRunning -> statusColors.success
+                      isAutoWatching || hasRepos -> statusColors.success
                       else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                   ),
             )
             Text(
               text =
-                if (state.isMonitorRunning) "REPOS.CONF · WATCHING"
-                else "REPOS.CONF · ${state.widgetConfig.trackedRepos.size} REPOS",
+                when {
+                  isAutoWatching -> "REPOS.CONF · WATCHING"
+                  hasRepos -> "REPOS.CONF · LIVE SYNC (${state.widgetConfig.trackedRepos.size})"
+                  else -> "REPOS.CONF · 0 REPOS"
+                },
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.primary,
             )
@@ -502,6 +508,50 @@ private fun RepoBuildCard(
         }
       }
 
+      val comparison = remember(item) { WidgetSyncEngine.formatRunComparison(item) }
+      if (comparison != null) {
+        val cmpColor =
+          when {
+            comparison.isUpToDate -> statusColors.success
+            item.stage == WidgetRepoStage.FAILED -> statusColors.error
+            showProgress -> statusColors.active
+            else -> statusColors.warning
+          }
+        val cmpBg =
+          when {
+            comparison.isUpToDate -> statusColors.successContainer
+            item.stage == WidgetRepoStage.FAILED -> statusColors.errorContainer
+            showProgress -> MaterialTheme.colorScheme.surfaceVariant
+            else -> statusColors.warningContainer
+          }
+        Surface(
+          modifier = Modifier.fillMaxWidth().testTag("run_compare_${item.repoSlug}"),
+          shape = MaterialTheme.shapes.small,
+          color = cmpBg,
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = comparison.label,
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            Text(
+              text = comparison.deltaText,
+              style = MaterialTheme.typography.labelSmall,
+              color = cmpColor,
+              maxLines = 1,
+            )
+          }
+        }
+      }
+
       if (showProgress) {
         LinearProgressIndicator(
           progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
@@ -560,7 +610,7 @@ private fun RepoBuildCard(
               ) {
                 Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Install", maxLines = 1)
+                Text(if (item.isInstalledOnDevice) "Update" else "Install", maxLines = 1)
               }
             }
 

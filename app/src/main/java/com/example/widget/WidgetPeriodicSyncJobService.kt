@@ -22,6 +22,10 @@ class WidgetPeriodicSyncJobService : JobService() {
   private var activeJob: Job? = null
 
   override fun onStartJob(params: JobParameters?): Boolean {
+    if (!WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
+      jobFinished(params, false)
+      return false
+    }
     activeJob?.cancel()
     activeJob =
       scope.launch {
@@ -52,7 +56,7 @@ class WidgetPeriodicSyncJobService : JobService() {
       val appCtx = context.applicationContext
       val cfg = WidgetSyncEngine.loadConfig(appCtx)
       val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-      if (cfg.trackedRepos.isEmpty()) {
+      if (!cfg.autoWatchEnabled || cfg.trackedRepos.isEmpty()) {
         scheduler.cancel(JOB_ID)
         return
       }

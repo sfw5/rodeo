@@ -394,6 +394,7 @@ fun SettingsTab(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
       ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          val isAutoWatchActive = state.isMonitorRunning || state.widgetConfig.autoWatchEnabled
           Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -406,12 +407,14 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
-                text = if (state.isMonitorRunning) "Background monitor active" else "Monitor paused",
+                text =
+                  if (isAutoWatchActive) "Background auto-watch active"
+                  else "Auto-watch off — syncs on open or tap",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
-            if (state.isMonitorRunning) {
+            if (isAutoWatchActive) {
               OutlinedButton(
                 onClick = onToggleMonitor,
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
@@ -574,7 +577,7 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
-                text = "Includes one-tap Install Now actions when downloads finish.",
+                text = "Only sent while the app is closed (muted while open).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )

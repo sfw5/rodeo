@@ -103,18 +103,19 @@ function Load-BuildsState {
             if ($stageDir -and -not (Test-Path $stageDir)) { $stageDir = "" }
             $kind = if ($b.kind) { [string]$b.kind } else { "apk" }
             $items.Add(@{
-              repo       = $repo
-              kind       = $kind
-              run        = [string]$b.run
-              status     = if ($b.status) { [string]$b.status } else { "IDLE" }
-              detail     = [string]$b.detail
-              pkg        = [string]$b.pkg
-              sha        = [string]$b.sha
-              artId      = [string]$b.artId
-              apkPath    = $apkPath
-              stageDir   = $stageDir
-              installDir = [string]$b.installDir
-              exeCount   = if ($b.exeCount) { [int]$b.exeCount } else { 0 }
+              repo         = $repo
+              kind         = $kind
+              run          = [string]$b.run
+              installedRun = [string]$b.installedRun
+              status       = if ($b.status) { [string]$b.status } else { "IDLE" }
+              detail       = [string]$b.detail
+              pkg          = [string]$b.pkg
+              sha          = [string]$b.sha
+              artId        = [string]$b.artId
+              apkPath      = $apkPath
+              stageDir     = $stageDir
+              installDir   = [string]$b.installDir
+              exeCount     = if ($b.exeCount) { [int]$b.exeCount } else { 0 }
             })
           }
         }
@@ -129,18 +130,19 @@ function Save-BuildsState($Builds) {
   if ($null -ne $Builds) {
     $arr = @($Builds | ForEach-Object {
       @{
-        repo       = [string]$_.repo
-        kind       = if ($_.kind) { [string]$_.kind } else { "apk" }
-        run        = [string]$_.run
-        status     = [string]$_.status
-        detail     = [string]$_.detail
-        pkg        = [string]$_.pkg
-        sha        = [string]$_.sha
-        artId      = [string]$_.artId
-        apkPath    = [string]$_.apkPath
-        stageDir   = [string]$_.stageDir
-        installDir = [string]$_.installDir
-        exeCount   = if ($_.exeCount) { [int]$_.exeCount } else { 0 }
+        repo         = [string]$_.repo
+        kind         = if ($_.kind) { [string]$_.kind } else { "apk" }
+        run          = [string]$_.run
+        installedRun = [string]$_.installedRun
+        status       = [string]$_.status
+        detail       = [string]$_.detail
+        pkg          = [string]$_.pkg
+        sha          = [string]$_.sha
+        artId        = [string]$_.artId
+        apkPath      = [string]$_.apkPath
+        stageDir     = [string]$_.stageDir
+        installDir   = [string]$_.installDir
+        exeCount     = if ($_.exeCount) { [int]$_.exeCount } else { 0 }
       }
     })
   }
@@ -541,57 +543,160 @@ function Read-ApkPackageName([string]$ApkPath) {
   return ""
 }
 
-function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
-  if (-not $Adb -or -not $Serial -or -not $Pkg) { return "" }
-  if ($Pkg -notmatch '^[A-Za-z0-9_.]+$') { return "" }
-  $cmd = "pm path $Pkg 2>/dev/null | sed -n 's/^package://p' | head -n 1 | xargs sha256sum 2>/dev/null"
+function Get-DevicePackageInfo([string]$Adb, [string]$Serial, [string]$Pkg) {
+  $res = @{ installed = $false; sha = ""; versionCode = 0 }
+  if (-not $Adb -or -not $Serial -or -not $Pkg) { return $res }
+  if ($Pkg -notmatch '^[A-Za-z0-9_.]+$') { return $res }
+  $cmd = 'p=$(pm path ' + $Pkg + ' 2>/dev/null | sed -n ''s/^package://p'' | head -n 1); if [ -n "$p" ]; then echo INSTALLED=1; sha256sum "$p" 2>/dev/null; dumpsys package ' + $Pkg + ' 2>/dev/null | grep -m 1 ''versionCode=''; fi'
   $out = (Invoke-Native $Adb @("-s", $Serial, "shell", $cmd)).text
-  if ($out -match '([0-9a-fA-F]{64})\b') { return $matches[1].ToLowerInvariant() }
+  if ($out -match 'INSTALLED=1') { $res.installed = $true }
+  if ($out -match '([0-9a-fA-F]{64})\b') {
+    $res.sha = $matches[1].ToLowerInvariant()
+    $res.installed = $true
+  }
+  if ($out -match 'versionCode=(\d+)') {
+    try { $res.versionCode = [int]$matches[1] } catch {}
+  }
+  return $res
+}
+
+function Get-DeviceApkSha256([string]$Adb, [string]$Serial, [string]$Pkg) {
+  return (Get-DevicePackageInfo -Adb $Adb -Serial $Serial -Pkg $Pkg).sha
+}
+
+function Get-KnownApkPackageForRepo([string]$Repo, [hashtable]$InstDb, [hashtable]$ArtCache) {
+  if ($InstDb) {
+    if ($InstDb.ContainsKey($Repo) -and $InstDb[$Repo].pkg) { return [string]$InstDb[$Repo].pkg }
+    $suffix = "|$Repo"
+    foreach ($k in $InstDb.Keys) {
+      if ($k.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase) -and $InstDb[$k].pkg) {
+        return [string]$InstDb[$k].pkg
+      }
+    }
+  }
+  if ($ArtCache) {
+    $prefix = "$Repo|"
+    foreach ($k in $ArtCache.Keys) {
+      if ($k.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -and -not $k.StartsWith("$Repo|win|", [System.StringComparison]::OrdinalIgnoreCase) -and $ArtCache[$k].pkg) {
+        return [string]$ArtCache[$k].pkg
+      }
+    }
+  }
   return ""
 }
 
-function Compare-Build($Repo, $Pkg, $ApkSha, $Adb, $Targets, $InstDb) {
+function Resolve-InstalledApkRun([string]$Repo, [string]$Pkg, [string]$LatestSha, [string]$LatestRun, [string]$Adb, $Targets, [hashtable]$InstDb) {
+  if ($null -eq $Targets -or $Targets.Count -eq 0) {
+    $rec = if ($InstDb -and $InstDb.ContainsKey($Repo)) { $InstDb[$Repo] } else { $null }
+    if ($rec -and $rec.run) { return [string]$rec.run }
+    return "None"
+  }
+  $labels = New-Object System.Collections.Generic.List[string]
+  foreach ($d in $Targets) {
+    $dk = "$($d.serial)|$Repo"
+    $rec = if ($InstDb -and $InstDb.ContainsKey($dk)) { $InstDb[$dk] } elseif ($InstDb -and $InstDb.ContainsKey($Repo)) { $InstDb[$Repo] } else { $null }
+    $info = Get-DevicePackageInfo -Adb $Adb -Serial $d.serial -Pkg $Pkg
+    $lbl = "None"
+    if ($info.installed) {
+      if ($LatestSha -and $info.sha -and $info.sha -eq $LatestSha -and $LatestRun) {
+        $lbl = $LatestRun
+      } elseif ($rec -and $rec.sha -and $info.sha -and $rec.sha -eq $info.sha -and $rec.run) {
+        $lbl = [string]$rec.run
+      } elseif ($info.versionCode -gt 1) {
+        $lbl = "#$($info.versionCode)"
+      } elseif ($rec -and $rec.run -and (-not $info.sha -or -not $rec.sha)) {
+        $lbl = [string]$rec.run
+      } else {
+        $lbl = "Installed"
+      }
+    } elseif (-not $Pkg -and $rec -and $rec.run) {
+      $lbl = [string]$rec.run
+    }
+    if (-not $labels.Contains($lbl)) { $labels.Add($lbl) }
+  }
+  if ($labels.Count -eq 0) { return "None" }
+  if ($labels.Count -eq 1) { return $labels[0] }
+  return (($labels | Select-Object -First 2) -join ", ")
+}
+
+function Resolve-InstalledWinRun([string]$Repo, [string]$LatestExeSha, [string]$LatestRun, [hashtable]$InstDb) {
+  $installDir = Get-WinRepoInstallDir $Repo
+  $installed = Get-FolderExeDigest $installDir
+  if ($installed.files.Count -eq 0) { return "None" }
+  if ($LatestExeSha -and $installed.sha -eq $LatestExeSha -and $LatestRun) { return $LatestRun }
+  $wk = "${WinDeviceSerial}|${Repo}"
+  $rec = if ($InstDb -and $InstDb.ContainsKey($wk)) { $InstDb[$wk] } else { $null }
+  if ($rec -and $rec.sha -and $rec.sha -eq $installed.sha -and $rec.run) { return [string]$rec.run }
+  return "Installed"
+}
+
+function Compare-Build($Repo, $Pkg, $ApkSha, $LatestRun, $Adb, $Targets, $InstDb) {
   if ($Targets.Count -eq 0) {
     $rec = if ($InstDb.ContainsKey($Repo)) { $InstDb[$Repo] } else { $null }
+    $instRun = if ($rec -and $rec.run) { [string]$rec.run } else { "None" }
     if ($rec -and $rec.sha -eq $ApkSha) {
-      return @{ status = "SAME"; detail = "Matches cached SHA ($($ApkSha.Substring(0,8)))" }
+      $matchedRun = if ($LatestRun) { $LatestRun } else { $instRun }
+      return @{ status = "SAME"; detail = "Matches cached SHA ($($ApkSha.Substring(0,8)))"; installedRun = $matchedRun }
     }
-    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) | select device" }
+    return @{ status = "NEW"; detail = "Ready ($($ApkSha.Substring(0,8))) | select device"; installedRun = $instRun }
   }
   $needed = 0; $same = 0
+  $labels = New-Object System.Collections.Generic.List[string]
   foreach ($d in $Targets) {
-    $devSha = Get-DeviceApkSha256 -Adb $Adb -Serial $d.serial -Pkg $Pkg
+    $info = Get-DevicePackageInfo -Adb $Adb -Serial $d.serial -Pkg $Pkg
+    $devSha = $info.sha
     $dk = "$($d.serial)|$Repo"
     $rec = if ($InstDb.ContainsKey($dk)) { $InstDb[$dk] } elseif ($InstDb.ContainsKey($Repo)) { $InstDb[$Repo] } else { $null }
+    $devLbl = "None"
     if ($devSha) {
-      if ($devSha -eq $ApkSha) { $same++ } else { $needed++ }
-    } elseif ($rec -and $rec.sha -eq $ApkSha) {
+      if ($devSha -eq $ApkSha) {
+        $same++
+        $devLbl = if ($LatestRun) { $LatestRun } elseif ($rec -and $rec.run) { [string]$rec.run } else { "Installed" }
+      } else {
+        $needed++
+        if ($rec -and $rec.sha -and $rec.sha -eq $devSha -and $rec.run) { $devLbl = [string]$rec.run }
+        elseif ($info.versionCode -gt 1) { $devLbl = "#$($info.versionCode)" }
+        else { $devLbl = "Installed" }
+      }
+    } elseif ($info.installed) {
+      $needed++
+      if ($info.versionCode -gt 1) { $devLbl = "#$($info.versionCode)" }
+      elseif ($rec -and $rec.run) { $devLbl = [string]$rec.run }
+      else { $devLbl = "Installed" }
+    } elseif ($rec -and $rec.sha -eq $ApkSha -and -not $Pkg) {
       $same++
+      $devLbl = if ($LatestRun) { $LatestRun } elseif ($rec.run) { [string]$rec.run } else { "Installed" }
     } else {
       $needed++
+      $devLbl = "None"
     }
+    if (-not $labels.Contains($devLbl)) { $labels.Add($devLbl) }
   }
-  if ($needed -eq 0) { return @{ status = "SAME"; detail = "Matches all $same selected device(s)" } }
+  $instSummary = if ($labels.Count -eq 0) { "None" } elseif ($labels.Count -eq 1) { $labels[0] } else { (($labels | Select-Object -First 2) -join ", ") }
+  if ($needed -eq 0) { return @{ status = "SAME"; detail = "Matches all $same selected device(s)"; installedRun = $(if ($LatestRun) { $LatestRun } else { $instSummary }) } }
+  $anyInstalled = ($same -gt 0) -or (@($labels | Where-Object { $_ -ne "None" }).Count -gt 0)
   return @{
-    status = $(if ($same -gt 0) { "DIFF" } else { "NEW" })
-    detail = "$needed/$($Targets.Count) device(s) need update ($($ApkSha.Substring(0,8)))"
+    status       = $(if ($anyInstalled) { "DIFF" } else { "NEW" })
+    detail       = "$needed/$($Targets.Count) device(s) need update ($($ApkSha.Substring(0,8)))"
+    installedRun = $instSummary
   }
 }
 
-function Compare-WinBuild([string]$Repo, [string]$ExeSha, [int]$ExeCount, [bool]$WinSelected) {
+function Compare-WinBuild([string]$Repo, [string]$ExeSha, [int]$ExeCount, [bool]$WinSelected, [string]$LatestRun = "", [hashtable]$InstDb = $null) {
   $installDir = Get-WinRepoInstallDir $Repo
   $installed = Get-FolderExeDigest $installDir
   $shortSha = if ($ExeSha.Length -ge 8) { $ExeSha.Substring(0, 8) } else { $ExeSha }
   $cntNote = if ($ExeCount -gt 1) { "$ExeCount exes" } else { "1 exe" }
+  $instRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha $ExeSha -LatestRun $LatestRun -InstDb $InstDb
   if ($installed.files.Count -gt 0 -and $installed.sha -eq $ExeSha) {
-    return @{ status = "SAME"; detail = "Installed on This PC ($cntNote, $shortSha)"; installDir = $installDir }
+    return @{ status = "SAME"; detail = "Installed on This PC ($cntNote, $shortSha)"; installDir = $installDir; installedRun = $(if ($LatestRun) { $LatestRun } else { $instRun }) }
   }
   if ($installed.files.Count -gt 0) {
     $note = if ($WinSelected) { "Update ready for This PC" } else { "Update ready | check This PC" }
-    return @{ status = "DIFF"; detail = "$note ($cntNote, $shortSha)"; installDir = $installDir }
+    return @{ status = "DIFF"; detail = "$note ($cntNote, $shortSha)"; installDir = $installDir; installedRun = $instRun }
   }
   $note = if ($WinSelected) { "Ready for This PC" } else { "Ready | check This PC" }
-  return @{ status = "NEW"; detail = "$note ($cntNote, $shortSha)"; installDir = $installDir }
+  return @{ status = "NEW"; detail = "$note ($cntNote, $shortSha)"; installDir = $installDir; installedRun = "None" }
 }
 
 function Test-IsAndroidWorkflow($Run) {
@@ -638,23 +743,31 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
   if (-not $doApk -and -not $doWin) { return $out }
   $abi = if ($adbTargets.Count -gt 0 -and $adbTargets[0].abi) { $adbTargets[0].abi } else { "" }
 
-  $entry = @{ repo = $Repo; kind = "apk"; run = ""; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = ""; exeCount = 0 }
+  $knownPkg = Get-KnownApkPackageForRepo -Repo $Repo -InstDb $script:InstalledDb -ArtCache $script:ArtifactCache
+  $entry = @{ repo = $Repo; kind = "apk"; run = ""; installedRun = ""; status = "IDLE"; detail = ""; pkg = $knownPkg; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = ""; exeCount = 0 }
   $runs = $null
   try {
     $runs = Invoke-GitHubApi -PathOrUrl "/repos/$Repo/actions/runs?per_page=30" -Token $Tok
   } catch {
     if ($doApk) {
+      $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun "" -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
       $entry.status = "FAILED"; $entry.detail = "$($_.Exception.Message)"
       $out.Add($entry)
     } elseif ($doWin -and $WinListed) {
-      $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "FAILED"; detail = "$($_.Exception.Message)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 })
+      $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun "" -InstDb $script:InstalledDb
+      $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; installedRun = $winInstRun; status = "FAILED"; detail = "$($_.Exception.Message)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 })
     }
     return $out
   }
   $allRuns = @($runs.workflow_runs | Where-Object { $null -ne $_ })
   if ($allRuns.Count -eq 0) {
-    if ($doApk) { $entry.detail = "No workflow runs"; $out.Add($entry) }
-    elseif ($doWin -and $WinListed) { $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No workflow runs"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 }) }
+    if ($doApk) {
+      $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun "" -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
+      $entry.detail = "No workflow runs"; $out.Add($entry)
+    } elseif ($doWin -and $WinListed) {
+      $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun "" -InstDb $script:InstalledDb
+      $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; installedRun = $winInstRun; status = "IDLE"; detail = "No workflow runs"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 })
+    }
     return $out
   }
 
@@ -705,10 +818,12 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
       $apkLatest = if ($null -ne $activeAndroid) { $activeAndroid } else { $chosenGroup.runs[0] }
       $entry.run = "#$($apkLatest.run_number)"
       if ($apkLatest.status -ne "completed") {
+        $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun $entry.run -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
         $entry.status = "BUILDING"
         $entry.detail = "$($apkLatest.head_branch) | $($apkLatest.status) (downloads paused)"
         $out.Add($entry)
       } elseif ($apkLatest.conclusion -ne "success") {
+        $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun $entry.run -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
         $entry.status = "FAILED"
         $entry.detail = "$($apkLatest.head_branch) | $($apkLatest.conclusion)"
         $out.Add($entry)
@@ -720,6 +835,7 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
           if ($scoredApk.Count -gt 0) { $chosenApkRun = $cand; $chosenApkArt = $scoredApk[0].art; break }
         }
         if ($null -eq $chosenApkArt) {
+          $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun $entry.run -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
           $entry.detail = "No active APK artifact"
           $out.Add($entry)
         } else {
@@ -756,12 +872,16 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
             if ($apkPath -and (Test-Path $apkPath)) {
               if (-not $pkg) { $pkg = Read-ApkPackageName $apkPath }
               $entry.apkPath = $apkPath; $entry.sha = $apkSha; $entry.pkg = $pkg
-              $cmp = Compare-Build $Repo $pkg $apkSha $script:State.adbPath $adbTargets $script:InstalledDb
+              $cmp = Compare-Build $Repo $pkg $apkSha $entry.run $script:State.adbPath $adbTargets $script:InstalledDb
               $entry.status = $cmp.status
               $entry.detail = $cmp.detail
+              $entry.installedRun = $cmp.installedRun
             } else {
+              $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun $entry.run -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
               $entry.detail = "No .apk inside artifact"
             }
+          } else {
+            $entry.installedRun = Resolve-InstalledApkRun -Repo $Repo -Pkg $knownPkg -LatestSha "" -LatestRun $entry.run -Adb $script:State.adbPath -Targets $adbTargets -InstDb $script:InstalledDb
           }
           $out.Add($entry)
         }
@@ -803,14 +923,18 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
     }
     if ($null -eq $chosenWinGroup -and $null -eq $activeWin) {
       if ($WinListed) {
-        $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No active .exe workflow"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
+        $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun "" -InstDb $script:InstalledDb
+        $out.Add(@{ repo = $Repo; kind = "exe"; run = ""; installedRun = $winInstRun; status = "IDLE"; detail = "No active .exe workflow"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
       }
     } else {
       $winLatest = if ($null -ne $activeWin) { $activeWin } else { $chosenWinGroup.runs[0] }
+      $winLatestRun = "#$($winLatest.run_number)"
       if ($winLatest.status -ne "completed") {
-        $out.Add(@{ repo = $Repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "BUILDING"; detail = "$($winLatest.head_branch) | $($winLatest.status) (downloads paused)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
+        $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun $winLatestRun -InstDb $script:InstalledDb
+        $out.Add(@{ repo = $Repo; kind = "exe"; run = $winLatestRun; installedRun = $winInstRun; status = "BUILDING"; detail = "$($winLatest.head_branch) | $($winLatest.status) (downloads paused)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
       } elseif ($winLatest.conclusion -ne "success") {
-        $out.Add(@{ repo = $Repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "FAILED"; detail = "$($winLatest.head_branch) | $($winLatest.conclusion)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
+        $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun $winLatestRun -InstDb $script:InstalledDb
+        $out.Add(@{ repo = $Repo; kind = "exe"; run = $winLatestRun; installedRun = $winInstRun; status = "FAILED"; detail = "$($winLatest.head_branch) | $($winLatest.conclusion)"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
       } else {
         $chosenWinRun = $null; $chosenWinArt = $null
         foreach ($cand in @($chosenWinGroup.runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" })) {
@@ -820,10 +944,11 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
         }
         if ($null -eq $chosenWinArt) {
           if ($WinListed) {
-            $out.Add(@{ repo = $Repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "IDLE"; detail = "No active .exe artifact"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
+            $winInstRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun $winLatestRun -InstDb $script:InstalledDb
+            $out.Add(@{ repo = $Repo; kind = "exe"; run = $winLatestRun; installedRun = $winInstRun; status = "IDLE"; detail = "No active .exe artifact"; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 })
           }
         } else {
-          $we = @{ repo = $Repo; kind = "exe"; run = "#$($chosenWinRun.run_number)"; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = "$($chosenWinArt.id)"; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 }
+          $we = @{ repo = $Repo; kind = "exe"; run = "#$($chosenWinRun.run_number)"; installedRun = ""; status = "IDLE"; detail = ""; pkg = ""; sha = ""; artId = "$($chosenWinArt.id)"; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0 }
           $wck = "$Repo|win|$($chosenWinArt.id)"
           $stageDir = ""; $exeSha = ""; $exeCount = 0; $winFailed = $false
           if ($script:ArtifactCache.ContainsKey($wck)) {
@@ -860,15 +985,18 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
           if (-not $winFailed) {
             if ($stageDir -and $exeCount -gt 0) {
               $we.stageDir = $stageDir; $we.sha = $exeSha; $we.exeCount = $exeCount
-              $wcmp = Compare-WinBuild $Repo $exeSha $exeCount $winSelected
+              $wcmp = Compare-WinBuild $Repo $exeSha $exeCount $winSelected $we.run $script:InstalledDb
               $we.status = $wcmp.status
               $we.detail = $wcmp.detail
+              $we.installedRun = $wcmp.installedRun
               $out.Add($we)
             } elseif ($WinListed) {
+              $we.installedRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun $we.run -InstDb $script:InstalledDb
               $we.detail = "No .exe inside artifact"
               $out.Add($we)
             }
           } else {
+            $we.installedRun = Resolve-InstalledWinRun -Repo $Repo -LatestExeSha "" -LatestRun $we.run -InstDb $script:InstalledDb
             $out.Add($we)
           }
         }
@@ -1207,7 +1335,7 @@ try {
           if ($trackedSet.ContainsKey($rk)) {
             $ak = "${rk}|apk"
             if ($existingByKey.ContainsKey($ak)) { $initBuilds.Add($existingByKey[$ak]) }
-            else { $initBuilds.Add(@{ repo = $r; kind = "apk"; run = ""; status = "IDLE"; detail = "Queued..."; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = ""; exeCount = 0 }) }
+            else { $initBuilds.Add(@{ repo = $r; kind = "apk"; run = ""; installedRun = ""; status = "IDLE"; detail = "Queued..."; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = ""; exeCount = 0 }) }
           }
           if (($winSet.ContainsKey($rk) -or $script:WinConfig.autoDetect) -and $existingByKey.ContainsKey("${rk}|exe")) {
             $initBuilds.Add($existingByKey["${rk}|exe"])
@@ -1362,8 +1490,8 @@ try {
               $ok++
               $script:InstalledDb["${WinDeviceSerial}|$($item.repo)"] = @{ kind = "exe"; run = $item.run; artId = $item.artId; sha = $item.sha; installDir = $installDir; exeCount = $srcExes.Count }
               Save-JsonMap $InstalledDbFile $script:InstalledDb
-              $wcmp = Compare-WinBuild $item.repo $item.sha $srcExes.Count $true
-              $item.status = $wcmp.status; $item.detail = $wcmp.detail
+              $wcmp = Compare-WinBuild $item.repo $item.sha $srcExes.Count $true $item.run $script:InstalledDb
+              $item.status = $wcmp.status; $item.detail = $wcmp.detail; $item.installedRun = $wcmp.installedRun
             }
           }
         }
@@ -1414,8 +1542,8 @@ try {
             }
             if ($itemErr) { $item.status = "FAILED"; $item.detail = $itemErr }
             else {
-              $cmp = Compare-Build $item.repo $item.pkg $item.sha $script:State.adbPath $adbTargets $script:InstalledDb
-              $item.status = $cmp.status; $item.detail = $cmp.detail
+              $cmp = Compare-Build $item.repo $item.pkg $item.sha $item.run $script:State.adbPath $adbTargets $script:InstalledDb
+              $item.status = $cmp.status; $item.detail = $cmp.detail; $item.installedRun = $cmp.installedRun
             }
           }
         }

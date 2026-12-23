@@ -15,15 +15,36 @@ import com.example.InstallTrampolineActivity
 import com.example.MainActivity
 import com.example.R
 
+import java.util.concurrent.atomic.AtomicInteger
+
 object WidgetNotificationHelper {
   const val CHANNEL_SYNC = "widget_sync_channel"
   const val CHANNEL_BUILDS = "widget_builds_channel"
   const val SYNC_NOTIF_ID = 7001
   private const val BUILD_NOTIF_BASE = 7100
-  private const val READY_INSTALL_NOTIF_BASE = 7250
-  private const val INSTALLED_NOTIF_BASE = 7400
   const val EXTRA_STAGED_FOLDER_PATH = "extra_staged_folder_path"
   const val EXTRA_INSTALL_APK_PATH = "extra_install_apk_path"
+  const val EXTRA_REPO_SLUG = "extra_repo_slug"
+
+  private val startedActivityCount = AtomicInteger(0)
+
+  fun isAppInForeground(): Boolean = startedActivityCount.get() > 0
+
+  fun onActivityStarted(context: Context) {
+    startedActivityCount.incrementAndGet()
+    cancelBuildAlertNotifications(context)
+  }
+
+  fun onActivityStopped() {
+    startedActivityCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+  }
+
+  fun setAppInForegroundForTest(inForeground: Boolean) {
+    startedActivityCount.set(if (inForeground) 1 else 0)
+  }
+
+  private fun repoNotifId(repoSlug: String): Int =
+    BUILD_NOTIF_BASE + (repoSlug.lowercase().hashCode() and 0x7F)
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -51,6 +72,21 @@ object WidgetNotificationHelper {
   fun cancelAllNotifications(context: Context) {
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     mgr.cancelAll()
+  }
+
+  fun cancelBuildAlertNotifications(context: Context) {
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    runCatching {
+      mgr.activeNotifications
+        .filter { it.id != SYNC_NOTIF_ID }
+        .forEach { mgr.cancel(it.id) }
+    }
+  }
+
+  fun cancelRepoNotification(context: Context, repoSlug: String) {
+    if (repoSlug.isBlank()) return
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.cancel(repoNotifId(repoSlug))
   }
 
   fun hasPermission(context: Context): Boolean {
@@ -105,25 +141,31 @@ object WidgetNotificationHelper {
   }
 
   fun showBuildSuccessfulNotification(context: Context, item: RepoWidgetItem) {
-    if (!hasPermission(context)) return
+    if (isAppInForeground() || !hasPermission(context)) return
     ensureChannels(context)
+    val slugHash = item.repoSlug.lowercase().hashCode()
     val openAppIntent =
       PendingIntent.getActivity(
         context,
-        item.repoSlug.hashCode(),
+        slugHash,
         Intent(context, MainActivity::class.java),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
+    val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
+    val prevNote =
+      if (item.installedRunNumber > 0 && item.runNumber > item.installedRunNumber) {
+        " (Installed #${item.installedRunNumber})"
+      } else {
+        ""
+      }
     val builder =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Build Successful · ${item.repoSlug}")
-        .setContentText(
-          if (item.runNumber > 0) "Run #${item.runNumber} passed — tap to download APK"
-          else "Latest build passed — ready to download",
-        )
+        .setContentTitle("Build Complete · ${item.repoSlug}")
+        .setContentText("$runLabel passed$prevNote — Download or Install APK")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
         .setContentIntent(openAppIntent)
 
     if (item.downloadUrl.isNotBlank()) {
@@ -131,15 +173,36 @@ object WidgetNotificationHelper {
         Intent(context, WidgetSyncService::class.java).apply {
           action = WidgetSyncService.ACTION_DOWNLOAD_REPO
           putExtra(WidgetSyncService.EXTRA_REPO_SLUG, item.repoSlug)
+          putExtra(WidgetSyncService.EXTRA_FROM_NOTIFICATION, true)
         }
-      builder.addAction(0, "Download", servicePendingIntent(context, item.repoSlug.hashCode() + 1, dlIntent))
+      builder.addAction(0, "Download", servicePendingIntent(context, slugHash + 1, dlIntent))
     }
+
+    val installIntent =
+      Intent(context, InstallTrampolineActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        putExtra(EXTRA_REPO_SLUG, item.repoSlug)
+        if (item.stagedApkPath.isNotBlank()) {
+          putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
+        }
+        if (item.stagedFolderPath.isNotBlank()) {
+          putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
+        }
+      }
+    val installPi =
+      PendingIntent.getActivity(
+        context,
+        slugHash + 3,
+        installIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    builder.addAction(0, "Install", installPi)
 
     if (item.htmlUrl.isNotBlank()) {
       val viewPi =
         PendingIntent.getActivity(
           context,
-          item.repoSlug.hashCode() + 2,
+          slugHash + 2,
           Intent(Intent.ACTION_VIEW, Uri.parse(item.htmlUrl)),
           PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -147,43 +210,60 @@ object WidgetNotificationHelper {
     }
 
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(BUILD_NOTIF_BASE + (item.repoSlug.hashCode() and 0x7F), builder.build())
+    mgr.notify(repoNotifId(item.repoSlug), builder.build())
   }
 
   fun showReadyToInstallNotification(context: Context, item: RepoWidgetItem) {
-    if (!hasPermission(context) || item.stagedApkPath.isBlank()) return
+    if (isAppInForeground() || !hasPermission(context) || item.stagedApkPath.isBlank()) return
     ensureChannels(context)
+    val slugHash = item.repoSlug.lowercase().hashCode()
     val installIntent =
       Intent(context, InstallTrampolineActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        putExtra(EXTRA_REPO_SLUG, item.repoSlug)
         putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
         putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
       }
     val installPi =
       PendingIntent.getActivity(
         context,
-        item.repoSlug.hashCode() + 31,
+        slugHash + 31,
         installIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val runText = if (item.runNumber > 0) "#${item.runNumber} · " else ""
+    val dlIntent =
+      Intent(context, WidgetSyncService::class.java).apply {
+        action = WidgetSyncService.ACTION_DOWNLOAD_REPO
+        putExtra(WidgetSyncService.EXTRA_REPO_SLUG, item.repoSlug)
+        putExtra(WidgetSyncService.EXTRA_FROM_NOTIFICATION, true)
+      }
+    val dlPi = servicePendingIntent(context, slugHash + 1, dlIntent)
+    val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
+    val prevNote =
+      if (item.installedRunNumber > 0 && item.runNumber > item.installedRunNumber) {
+        " (was #${item.installedRunNumber})"
+      } else {
+        ""
+      }
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Ready to Install · ${item.repoSlug}")
-        .setContentText("${runText}New build downloaded — tap to install APK")
+        .setContentTitle("Build Complete · ${item.repoSlug}")
+        .setContentText("$runLabel ready$prevNote — Download or Install APK")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
         .setContentIntent(installPi)
-        .addAction(0, "Install Now", installPi)
+        .addAction(0, "Download", dlPi)
+        .addAction(0, "Install", installPi)
         .build()
 
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(READY_INSTALL_NOTIF_BASE + (item.repoSlug.hashCode() and 0x7F), notif)
+    mgr.notify(repoNotifId(item.repoSlug), notif)
   }
 
   fun showInstalledNotification(context: Context, packageName: String, repoSlug: String) {
-    if (!hasPermission(context)) return
+    if (isAppInForeground() || !hasPermission(context)) return
     ensureChannels(context)
     val openPi =
       PendingIntent.getActivity(
@@ -199,10 +279,11 @@ object WidgetNotificationHelper {
         .setContentText("$packageName finished installing on this device.")
         .setPriority(NotificationCompat.PRIORITY_DEFAULT)
         .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
         .setContentIntent(openPi)
         .build()
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(INSTALLED_NOTIF_BASE + (packageName.hashCode() and 0x7F), notif)
+    mgr.notify(repoNotifId(repoSlug.ifBlank { packageName }), notif)
   }
 
   fun showTestNotification(context: Context) {

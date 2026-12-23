@@ -20,6 +20,8 @@ import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
 import com.example.widget.WidgetSyncService
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -59,6 +61,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingSyncOnOpen = true
   private var lastAutoSyncStartedAtMs = 0L
   private var isAutoRefreshInFlight = false
+  private var isAppInForeground = false
+  private var foregroundLiveSyncJob: Job? = null
 
   init {
     refreshLocalStorage()
@@ -135,9 +139,44 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun onAppForegrounded() {
+    isAppInForeground = true
     if (!isInstallerSessionOpen) {
       pendingSyncOnOpen = true
     }
+    startForegroundLiveSyncLoop()
+  }
+
+  fun onAppBackgrounded() {
+    isAppInForeground = false
+    foregroundLiveSyncJob?.cancel()
+    foregroundLiveSyncJob = null
+  }
+
+  private fun startForegroundLiveSyncLoop() {
+    if (foregroundLiveSyncJob?.isActive == true) return
+    foregroundLiveSyncJob =
+      viewModelScope.launch {
+        while (isAppInForeground) {
+          val cfg = _uiState.value.widgetConfig
+          val snap = _uiState.value.widgetSnapshot
+          val waitMs =
+            if (snap.activeCount > 0) 6_000L
+            else cfg.pollIntervalSeconds.coerceIn(10, 300) * 1000L
+          delay(waitMs)
+          if (!isAppInForeground) break
+          val liveCfg = _uiState.value.widgetConfig
+          if (liveCfg.trackedRepos.isNotEmpty() && !isAutoRefreshInFlight && !isInstallerSessionOpen) {
+            isAutoRefreshInFlight = true
+            try {
+              val synced = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
+              _uiState.update { it.copy(widgetSnapshot = synced) }
+              refreshLocalStorage()
+            } finally {
+              isAutoRefreshInFlight = false
+            }
+          }
+        }
+      }
   }
 
   fun onAppResumed() {
@@ -292,16 +331,25 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun toggleMonitor() {
-    if (_uiState.value.isMonitorRunning) {
-      WidgetSyncService.start(appContext, WidgetSyncService.ACTION_STOP_MONITOR)
-      emitMessage("Background monitor stopped")
+    val isActive = _uiState.value.isMonitorRunning || _uiState.value.widgetConfig.autoWatchEnabled
+    if (isActive) {
+      WidgetSyncEngine.saveAutoWatchEnabled(appContext, false)
+      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+      if (_uiState.value.isMonitorRunning) {
+        WidgetSyncService.start(appContext, WidgetSyncService.ACTION_STOP_MONITOR)
+      }
+      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+      emitMessage("Auto-watch turned off")
     } else {
       if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
         emitMessage("Add a repo in Settings or import repos.conf first")
         return
       }
+      WidgetSyncEngine.saveAutoWatchEnabled(appContext, true)
+      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
       WidgetSyncService.start(appContext, WidgetSyncService.ACTION_START_MONITOR)
-      emitMessage("Monitoring builds every ${_uiState.value.widgetConfig.pollIntervalSeconds}s")
+      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+      emitMessage("Auto-watch started (every ${_uiState.value.widgetConfig.pollIntervalSeconds}s)")
     }
   }
 

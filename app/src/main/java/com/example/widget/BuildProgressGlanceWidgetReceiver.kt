@@ -23,8 +23,9 @@ class BuildProgressGlanceWidgetReceiver : GlanceAppWidgetReceiver() {
   ) {
     super.onUpdate(context, appWidgetManager, appWidgetIds)
     WidgetPeriodicSyncJobService.ensureScheduled(context)
-    val pendingResult = goAsync()
     val appCtx = context.applicationContext
+    if (!WidgetSyncEngine.loadConfig(appCtx).autoWatchEnabled) return
+    val pendingResult = goAsync()
     CoroutineScope(Dispatchers.IO).launch {
       try {
         WidgetSyncEngine.syncIfStale(appCtx, minIntervalMs = 60_000L)

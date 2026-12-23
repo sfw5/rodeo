@@ -59,12 +59,16 @@ class WidgetSyncService : Service() {
     val action = intent?.action ?: ACTION_REFRESH
     when (action) {
       ACTION_STOP_MONITOR -> {
+        WidgetSyncEngine.saveAutoWatchEnabled(applicationContext, false)
+        WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
         stopMonitorLoop()
         if (activeOneShotTasks == 0) stopSelf()
         return START_NOT_STICKY
       }
 
       ACTION_START_MONITOR -> {
+        WidgetSyncEngine.saveAutoWatchEnabled(applicationContext, true)
+        WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
         startForegroundCompat("Monitoring GitHub builds…", isMonitorMode = true)
         startMonitorLoop()
         return START_STICKY
@@ -93,11 +97,13 @@ class WidgetSyncService : Service() {
               ACTION_DOWNLOAD_REPO -> {
                 val slug = intent?.getStringExtra(EXTRA_REPO_SLUG).orEmpty()
                 val forceInstall = intent?.getBooleanExtra(EXTRA_FORCE_INSTALL, false) == true
+                val fromNotification = intent?.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false) == true
                 if (slug.isNotBlank()) {
                   WidgetSyncEngine.downloadAndExtractRepo(
                     context = applicationContext,
                     repoSlug = slug,
                     forceInstall = forceInstall,
+                    forceNotify = fromNotification,
                   )
                 }
               }
@@ -223,6 +229,7 @@ class WidgetSyncService : Service() {
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
     const val EXTRA_REPO_SLUG = "extra_repo_slug"
     const val EXTRA_FORCE_INSTALL = "extra_force_install"
+    const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
 
     private val _isMonitorRunning = MutableStateFlow(false)
     val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()

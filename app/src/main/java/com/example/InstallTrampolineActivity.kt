@@ -27,17 +27,15 @@ class InstallTrampolineActivity : Activity() {
       return
     }
 
+    val repoSlug = intent.getStringExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG).orEmpty()
     val apkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH).orEmpty()
-    if (apkPath.isBlank()) {
+    if (apkPath.isBlank() && repoSlug.isBlank()) {
       finishAndRemoveTaskCompat()
       return
     }
 
-    val apkFile = File(apkPath)
-    if (!apkFile.exists() || !apkFile.isFile) {
-      Toast.makeText(this, "APK file not found: ${apkFile.name}", Toast.LENGTH_SHORT).show()
-      finishAndRemoveTaskCompat()
-      return
+    if (repoSlug.isNotBlank()) {
+      WidgetNotificationHelper.cancelRepoNotification(this, repoSlug)
     }
 
     if (!ApkPackageInstaller.canInstallPackages(this)) {
@@ -48,10 +46,49 @@ class InstallTrampolineActivity : Activity() {
     }
 
     val appCtx = applicationContext
+    val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     CoroutineScope(Dispatchers.IO).launch {
-      WidgetSyncEngine.recordPendingInstall(appCtx, apkFile)
-      val result = ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile)
-      android.os.Handler(android.os.Looper.getMainLooper()).post {
+      var apkFile = apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+      var resolvedRepo = repoSlug
+
+      if (apkFile == null && repoSlug.isNotBlank()) {
+        val snap = WidgetSyncEngine.loadSnapshot(appCtx)
+        val existing = snap.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
+        apkFile =
+          existing?.stagedApkPath?.takeIf { it.isNotBlank() }?.let(::File)
+            ?.takeIf { it.exists() && it.isFile }
+        if (apkFile == null) {
+          mainHandler.post {
+            Toast.makeText(appCtx, "Downloading $repoSlug APK…", Toast.LENGTH_SHORT).show()
+          }
+          val downloaded =
+            WidgetSyncEngine.downloadAndExtractRepo(
+              context = appCtx,
+              repoSlug = repoSlug,
+              triggerAutoInstall = false,
+              forceInstall = true,
+            )
+          apkFile =
+            downloaded?.stagedApkPath?.takeIf { it.isNotBlank() }?.let(::File)
+              ?.takeIf { it.exists() && it.isFile }
+          if (downloaded != null) {
+            resolvedRepo = downloaded.repoSlug
+          }
+        }
+      }
+
+      val targetApk = apkFile
+      if (targetApk == null || !targetApk.exists() || !targetApk.isFile) {
+        mainHandler.post {
+          Toast.makeText(appCtx, "APK not ready yet for ${resolvedRepo.ifBlank { "repo" }}", Toast.LENGTH_SHORT).show()
+          finishAndRemoveTaskCompat()
+        }
+        return@launch
+      }
+
+      WidgetSyncEngine.recordPendingInstall(appCtx, targetApk)
+      val result = ApkPackageInstaller.launchPackageInstaller(appCtx, targetApk, repoLabel = resolvedRepo)
+      mainHandler.post {
         when (result) {
           InstallLaunchResult.Launched -> Unit
           InstallLaunchResult.PermissionRequired -> {

@@ -375,7 +375,7 @@
           <thead>
             <tr>
               <th>Repository</th>
-              <th>Run</th>
+              <th>Installed → Latest</th>
               <th>Status</th>
               <th>Device Check (SHA-256)</th>
             </tr>
@@ -640,7 +640,23 @@
 
         const tdRun = document.createElement("td");
         tdRun.className = "mono";
-        tdRun.textContent = b.run || "—";
+        const instRun = b.installedRun || "";
+        const latestRun = b.run || "";
+        if (instRun && latestRun) {
+          if (b.status === "SAME") {
+            tdRun.textContent = `${instRun} = ${latestRun}`;
+            tdRun.style.color = "var(--ok)";
+          } else {
+            const m1 = /^#(\d+)$/.exec(instRun);
+            const m2 = /^#(\d+)$/.exec(latestRun);
+            const delta = (m1 && m2 && Number(m2[1]) > Number(m1[1]))
+              ? ` (+${Number(m2[1]) - Number(m1[1])})`
+              : "";
+            tdRun.textContent = `${instRun} → ${latestRun}${delta}`;
+          }
+        } else {
+          tdRun.textContent = latestRun || "—";
+        }
 
         const tdStatus = document.createElement("td");
         const badge = document.createElement("span");
