@@ -859,6 +859,11 @@ object WidgetSyncEngine {
       val item =
         snap.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
           ?: return@withContext null
+      if (item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.QUEUED) {
+        val msg = "Newer build in progress for $repoSlug — download paused"
+        _events.tryEmit(AssistantEvent.DownloadFailed(repoSlug, msg))
+        return@withContext null
+      }
       if (item.downloadUrl.isBlank()) {
         val msg = "No downloadable artifact URL for $repoSlug"
         _events.tryEmit(AssistantEvent.DownloadFailed(repoSlug, msg))
@@ -1335,7 +1340,7 @@ object WidgetSyncEngine {
     val status = latest.optString("status")
     val conclusion = latest.optString("conclusion")
 
-    if (status == "in_progress" || status == "queued") {
+    if (status.isNotBlank() && status != "completed") {
       val runId = latest.optLong("id", 0L)
       val runNumber = latest.optInt("run_number", 0)
       val branch = latest.optString("head_branch")
@@ -1349,7 +1354,12 @@ object WidgetSyncEngine {
           val jobsJson = getJson("https://api.github.com/repos/$slug/actions/runs/$runId/jobs?per_page=20", token)
           computeProgressFromJobsJson(jobsJson, status)
         }.getOrElse { fallbackProgress(status) }
-      val stage = if (status == "queued") WidgetRepoStage.QUEUED else WidgetRepoStage.BUILDING
+      val stage =
+        if (status == "queued" || status == "waiting" || status == "pending" || status == "requested") {
+          WidgetRepoStage.QUEUED
+        } else {
+          WidgetRepoStage.BUILDING
+        }
       return RepoWidgetItem(
         repoSlug = slug,
         runId = runId,

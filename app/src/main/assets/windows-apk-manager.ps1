@@ -831,7 +831,17 @@ function Sync-BuildsData {
     $latestDetail = ""
     if ($latest.status -ne "completed") {
       $latestStatus = "BUILDING"
-      $latestDetail = "$($latest.head_branch) | $($latest.status)"
+      $latestDetail = "$($latest.head_branch) | $($latest.status) (downloads paused)"
+      $entry.status = $latestStatus
+      $entry.detail = $latestDetail
+      if ($wantApk) { $results.Add($entry) }
+      if ($wantWin -and $winListed) {
+        $results.Add(@{
+          repo = $repo; kind = "exe"; run = "#$($latest.run_number)"; status = $latestStatus; detail = $latestDetail;
+          pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
+        })
+      }
+      continue
     } elseif ($latest.conclusion -ne "success") {
       $latestStatus = "FAILED"
       $latestDetail = "$($latest.head_branch) | $($latest.conclusion)"

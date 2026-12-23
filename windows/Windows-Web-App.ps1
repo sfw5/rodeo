@@ -623,8 +623,16 @@ function Sync-SingleRepo([string]$Repo, [string]$Tok, $Targets, [bool]$WantApk, 
   }
   $entry.run = "#$($latest.run_number)"
   $latestStatus = "IDLE"; $latestDetail = ""
-  if ($latest.status -ne "completed") { $latestStatus = "BUILDING"; $latestDetail = "$($latest.head_branch) | $($latest.status)" }
-  elseif ($latest.conclusion -ne "success") { $latestStatus = "FAILED"; $latestDetail = "$($latest.head_branch) | $($latest.conclusion)" }
+  if ($latest.status -ne "completed") {
+    $latestStatus = "BUILDING"
+    $latestDetail = "$($latest.head_branch) | $($latest.status) (downloads paused)"
+    $entry.status = $latestStatus; $entry.detail = $latestDetail
+    if ($doApk) { $out.Add($entry) }
+    if ($doWin -and $WinListed) {
+      $out.Add(@{ repo = $Repo; kind = "exe"; run = "#$($latest.run_number)"; status = $latestStatus; detail = $latestDetail; pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $Repo); exeCount = 0 })
+    }
+    return $out
+  } elseif ($latest.conclusion -ne "success") { $latestStatus = "FAILED"; $latestDetail = "$($latest.head_branch) | $($latest.conclusion)" }
   $entry.status = $latestStatus; $entry.detail = $latestDetail
 
   $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
