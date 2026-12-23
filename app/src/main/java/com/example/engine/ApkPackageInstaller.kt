@@ -253,10 +253,44 @@ object ApkPackageInstaller {
   fun shortCertFingerprint(hexDigest: String?): String =
     hexDigest?.trim()?.take(8)?.uppercase(Locale.US).orEmpty()
 
-  fun buildUninstallIntent(packageName: String): Intent =
+  fun buildUninstallIntent(packageName: String, addNewTaskFlag: Boolean = true): Intent =
     Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      if (addNewTaskFlag) {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
     }
+
+  fun buildAppDetailsIntent(packageName: String, addNewTaskFlag: Boolean = true): Intent =
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")).apply {
+      if (addNewTaskFlag) {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    }
+
+  /**
+   * Launches the system uninstall prompt using the live foreground [android.app.Activity] when
+   * available. Returns `Result.success(true)` when ACTION_DELETE started, `Result.success(false)`
+   * when falling back to App Info Settings, or `Result.failure` if neither could launch.
+   */
+  fun launchUninstall(context: Context, packageName: String): Result<Boolean> {
+    if (packageName.isBlank()) {
+      return Result.failure(IllegalArgumentException("Missing package name to uninstall"))
+    }
+    val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: context
+    val needsNewTask = host !is android.app.Activity
+    val deleteIntent = buildUninstallIntent(packageName, addNewTaskFlag = needsNewTask)
+    val deleteResult = runCatching {
+      host.startActivity(deleteIntent)
+      true
+    }
+    if (deleteResult.isSuccess) return deleteResult
+
+    val detailsIntent = buildAppDetailsIntent(packageName, addNewTaskFlag = needsNewTask)
+    return runCatching {
+      host.startActivity(detailsIntent)
+      false
+    }
+  }
 
   private fun extractSigningCertDigests(info: PackageInfo?): Set<String> {
     if (info == null) return emptySet()

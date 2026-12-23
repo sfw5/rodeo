@@ -702,6 +702,14 @@ class ZipExtractionEngineTest {
     val uninstallIntent = ApkPackageInstaller.buildUninstallIntent("com.example.demo")
     assertEquals(android.content.Intent.ACTION_DELETE, uninstallIntent.action)
     assertEquals("package:com.example.demo", uninstallIntent.dataString)
+    assertTrue((uninstallIntent.flags and android.content.Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+
+    val activityUninstallIntent = ApkPackageInstaller.buildUninstallIntent("com.example.demo", addNewTaskFlag = false)
+    assertEquals(0, activityUninstallIntent.flags and android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    val detailsIntent = ApkPackageInstaller.buildAppDetailsIntent("com.example.demo", addNewTaskFlag = false)
+    assertEquals(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, detailsIntent.action)
+    assertEquals("package:com.example.demo", detailsIntent.dataString)
   }
 
   @Test

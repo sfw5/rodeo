@@ -147,9 +147,9 @@ fun MainScreen(viewModel: ZipAppViewModel) {
         }
       val selfWarning =
         if (isSelf) {
-          "\n\nNote: This is Archive Watcher itself. Android clears app data on uninstall, so copy your GitHub token before continuing."
+          "\n\nNote: This is Archive Watcher itself. Android stops this app and clears its data on uninstall, so copy your GitHub token first and reinstall the new APK manually."
         } else {
-          "\n\nAndroid requires uninstalling the old copy once to switch signing keys (its old app data will be cleared). Afterward, Archive Watcher will install the new APK automatically and future updates will overwrite in place."
+          "\n\nAndroid requires uninstalling the old copy once to switch signing keys (its old app data will be cleared). Afterward, Archive Watcher will install the new APK automatically. If the new APK key keeps changing on every build, pin a fixed keystore in that repo's CI workflow."
         }
       AlertDialog(
         onDismissRequest = viewModel::dismissSignatureMismatch,
@@ -172,7 +172,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onClick = viewModel::confirmUninstallAndReinstall,
             modifier = Modifier.testTag("signature_mismatch_uninstall_button"),
           ) {
-            Text("Uninstall & Reinstall")
+            Text(if (isSelf) "Uninstall" else "Uninstall & Reinstall")
           }
         },
       )

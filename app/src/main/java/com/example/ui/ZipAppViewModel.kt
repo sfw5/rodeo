@@ -75,6 +75,52 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var isAppInForeground = false
   private var foregroundLiveSyncJob: Job? = null
 
+  private fun savePendingReinstall(prompt: SignatureMismatchPrompt?) {
+    val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
+    if (prompt == null || prompt.packageName == appContext.packageName) {
+      prefs.edit().remove(KEY_PENDING_REINSTALL).apply()
+      return
+    }
+    val json =
+      org.json.JSONObject().apply {
+        put("repoSlug", prompt.repoSlug)
+        put("packageName", prompt.packageName)
+        put("apkPath", prompt.apkFile.absolutePath)
+        put("installedCertPrefix", prompt.installedCertPrefix)
+        put("apkCertPrefix", prompt.apkCertPrefix)
+        put("message", prompt.message)
+      }
+    prefs.edit().putString(KEY_PENDING_REINSTALL, json.toString()).apply()
+  }
+
+  private fun consumePendingReinstall(): SignatureMismatchPrompt? {
+    val mem = pendingReinstallAfterUninstall
+    pendingReinstallAfterUninstall = null
+    val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_PENDING_REINSTALL, null)
+    prefs.edit().remove(KEY_PENDING_REINSTALL).apply()
+    if (mem != null) return mem
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+      val o = org.json.JSONObject(raw)
+      val pkg = o.optString("packageName").takeIf { it.isNotBlank() } ?: return@runCatching null
+      val apkPath = o.optString("apkPath").takeIf { it.isNotBlank() } ?: return@runCatching null
+      SignatureMismatchPrompt(
+        repoSlug = o.optString("repoSlug"),
+        packageName = pkg,
+        apkFile = File(apkPath),
+        installedCertPrefix = o.optString("installedCertPrefix"),
+        apkCertPrefix = o.optString("apkCertPrefix"),
+        message = o.optString("message"),
+      )
+    }.getOrNull()
+  }
+
+  companion object {
+    private const val PENDING_REINSTALL_PREFS = "build_progress_widget_prefs"
+    private const val KEY_PENDING_REINSTALL = "pending_reinstall_json"
+  }
+
   init {
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
@@ -228,25 +274,32 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
 
     var launchedFreshInstall = false
-    val pendingUninstallReinstall = pendingReinstallAfterUninstall
+    val pendingUninstallReinstall = consumePendingReinstall()
     if (pendingUninstallReinstall != null) {
-      pendingReinstallAfterUninstall = null
       launchedFreshInstall = true
       viewModelScope.launch {
-        var stillInstalled =
-          ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
-        if (stillInstalled) {
-          delay(450L)
-          stillInstalled =
-            ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
-        }
-        if (!stillInstalled) {
+        val removed =
+          kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            var stillInstalled =
+              ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
+            var attempts = 0
+            while (stillInstalled && attempts < 10) {
+              delay(250L)
+              stillInstalled =
+                ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
+              attempts++
+            }
+            !stillInstalled
+          }
+        if (removed) {
           if (pendingUninstallReinstall.apkFile.exists()) {
             emitMessage("Old app removed — installing ${pendingUninstallReinstall.repoSlug}…")
             installApkFile(pendingUninstallReinstall.apkFile, forceViewIntent = true)
           } else {
             emitMessage("APK file missing — tap Sync to download again")
           }
+        } else {
+          emitMessage("Uninstall wasn't completed for ${pendingUninstallReinstall.repoSlug} — uninstall it first, then tap Install")
         }
       }
     }
@@ -419,13 +472,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun confirmUninstallAndReinstall() {
     val prompt = _uiState.value.pendingSignatureMismatch ?: return
     _uiState.update { it.copy(pendingSignatureMismatch = null) }
-    pendingReinstallAfterUninstall = prompt
-    runCatching {
-      appContext.startActivity(ApkPackageInstaller.buildUninstallIntent(prompt.packageName))
-    }.onFailure { err ->
+    val isSelf = prompt.packageName == appContext.packageName
+    isInstallerSessionOpen = true
+    if (!isSelf) {
+      pendingReinstallAfterUninstall = prompt
+      savePendingReinstall(prompt)
+    } else {
       pendingReinstallAfterUninstall = null
-      emitMessage(err.message ?: "Could not open Android uninstall prompt")
+      savePendingReinstall(null)
     }
+    ApkPackageInstaller.launchUninstall(appContext, prompt.packageName)
+      .onSuccess { openedDeleteDialog ->
+        if (!openedDeleteDialog) {
+          emitMessage("Tap Uninstall in App Info, then return here to install ${prompt.repoSlug}")
+        }
+      }
+      .onFailure { err ->
+        isInstallerSessionOpen = false
+        pendingReinstallAfterUninstall = null
+        savePendingReinstall(null)
+        emitMessage(err.message ?: "Could not open Android uninstall prompt")
+      }
   }
 
   fun installApkByPath(apkPath: String) {
