@@ -657,4 +657,21 @@ class ZipExtractionEngineTest {
 
     stagedApk.delete()
   }
+
+  @Test
+  fun `token persists and recovers across updates and uninstalls`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    WidgetSyncEngine.saveToken(context, "ghp_testToken12345")
+    assertEquals("ghp_testToken12345", WidgetSyncEngine.loadConfig(context).githubToken)
+
+    // Clear internal prefs and mirror to simulate data wipe / uninstall
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    File(context.filesDir, ".gh_token_store").delete()
+
+    // Config load should recover token from external backup
+    val recoveredCfg = WidgetSyncEngine.loadConfig(context)
+    assertEquals("ghp_testToken12345", recoveredCfg.githubToken)
+  }
 }

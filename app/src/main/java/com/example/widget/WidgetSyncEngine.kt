@@ -229,6 +229,7 @@ object WidgetSyncEngine {
 
   fun loadConfig(context: Context): WidgetConfig {
     val appCtx = context.applicationContext
+    restoreConfigAndTokenIfMissing(appCtx)
     val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val rawRepos = prefs.getString(KEY_REPOS, "") ?: ""
     var repos =
@@ -265,6 +266,92 @@ object WidgetSyncEngine {
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
     )
+  }
+
+  private const val EXTERNAL_TOKEN_BACKUP_NAME = "archive_watcher_token_backup.txt"
+  private const val EXTERNAL_CONFIG_BACKUP_NAME = "archive_watcher_config_backup.json"
+
+  private fun getBackupDir(appCtx: Context): File {
+    return runCatching { appCtx.getExternalFilesDir(null) }.getOrNull() ?: appCtx.filesDir
+  }
+
+  private fun readExternalTokenBackup(appCtx: Context): String {
+    return runCatching {
+      val dir = getBackupDir(appCtx)
+      val file = File(dir, EXTERNAL_TOKEN_BACKUP_NAME)
+      if (!file.exists() || !file.isFile) ""
+      else normalizeToken(file.readText(Charsets.UTF_8))
+    }.getOrDefault("")
+  }
+
+  private fun writeExternalTokenBackup(appCtx: Context, cleanToken: String) {
+    runCatching {
+      val dir = getBackupDir(appCtx)
+      val target = File(dir, EXTERNAL_TOKEN_BACKUP_NAME)
+      if (cleanToken.isBlank()) {
+        if (target.exists()) target.delete()
+      } else {
+        target.writeText(cleanToken, Charsets.UTF_8)
+      }
+    }
+  }
+
+  fun backupConfigAndToken(context: Context) {
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val token = prefs.getString(KEY_TOKEN, "").orEmpty()
+    writeExternalTokenBackup(appCtx, token)
+    runCatching {
+      val dir = getBackupDir(appCtx)
+      val configFile = File(dir, EXTERNAL_CONFIG_BACKUP_NAME)
+      val json =
+        JSONObject().apply {
+          put("token", token)
+          put("repos", prefs.getString(KEY_REPOS, ""))
+          put("notifs", prefs.getBoolean(KEY_NOTIFS, true))
+          put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, false))
+          put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, true))
+          put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, true))
+          put("pollInterval", prefs.getInt(KEY_POLL_INTERVAL, 30))
+        }
+      configFile.writeText(json.toString(), Charsets.UTF_8)
+    }
+  }
+
+  fun restoreConfigAndTokenIfMissing(context: Context) {
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    var token = normalizeToken(prefs.getString(KEY_TOKEN, "").orEmpty())
+    if (token.isBlank()) {
+      token = readTokenMirror(appCtx)
+    }
+    if (token.isBlank()) {
+      token = readExternalTokenBackup(appCtx)
+    }
+    if (token.isNotBlank()) {
+      prefs.edit().putString(KEY_TOKEN, normalizeToken(token)).commit()
+      writeTokenMirror(appCtx, normalizeToken(token))
+      writeExternalTokenBackup(appCtx, normalizeToken(token))
+    }
+
+    runCatching {
+      val dir = getBackupDir(appCtx)
+      val configFile = File(dir, EXTERNAL_CONFIG_BACKUP_NAME)
+      if (configFile.exists() && configFile.isFile) {
+        val json = JSONObject(configFile.readText(Charsets.UTF_8))
+        val savedToken = json.optString("token", "")
+        val savedRepos = json.optString("repos", "")
+        if (savedToken.isNotBlank() && prefs.getString(KEY_TOKEN, "").isNullOrBlank()) {
+          val cleanSaved = normalizeToken(savedToken)
+          prefs.edit().putString(KEY_TOKEN, cleanSaved).commit()
+          writeTokenMirror(appCtx, cleanSaved)
+          writeExternalTokenBackup(appCtx, cleanSaved)
+        }
+        if (savedRepos.isNotBlank() && prefs.getString(KEY_REPOS, "").isNullOrBlank()) {
+          prefs.edit().putString(KEY_REPOS, savedRepos).putBoolean(KEY_REPOS_SEEDED, true).commit()
+        }
+      }
+    }
   }
 
   private fun readTokenMirror(appCtx: Context): String {
@@ -457,6 +544,7 @@ object WidgetSyncEngine {
       .putString(KEY_REPOS, clean.joinToString("\n"))
       .putBoolean(KEY_REPOS_SEEDED, true)
       .commit()
+    backupConfigAndToken(context)
   }
 
   fun recordPendingInstall(context: Context, apkFile: File) {
@@ -614,41 +702,52 @@ object WidgetSyncEngine {
       .putString(KEY_TOKEN, clean)
       .commit()
     writeTokenMirror(appCtx, clean)
+    backupConfigAndToken(appCtx)
   }
 
   fun saveNotificationsEnabled(context: Context, enabled: Boolean) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_NOTIFS, enabled)
       .apply()
+    backupConfigAndToken(appCtx)
   }
 
   fun saveAutoWatchEnabled(context: Context, enabled: Boolean) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_AUTO_WATCH, enabled)
       .commit()
+    backupConfigAndToken(appCtx)
   }
 
   fun saveAutoDownloadEnabled(context: Context, enabled: Boolean) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_AUTO_DOWNLOAD, enabled)
       .apply()
+    backupConfigAndToken(appCtx)
   }
 
   fun saveAutoInstallEnabled(context: Context, enabled: Boolean) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_AUTO_INSTALL, enabled)
       .apply()
+    backupConfigAndToken(appCtx)
   }
 
   fun savePollIntervalSeconds(context: Context, seconds: Int) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putInt(KEY_POLL_INTERVAL, seconds.coerceIn(15, 300))
       .apply()
+    backupConfigAndToken(appCtx)
   }
 
   fun loadSnapshot(context: Context): WidgetSnapshot {

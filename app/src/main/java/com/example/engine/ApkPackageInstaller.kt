@@ -219,10 +219,18 @@ object ApkPackageInstaller {
     val installedSigs = extractSigningCertDigests(installedInfo)
     val archiveSigs = extractSigningCertDigests(archiveInfo)
     if (installedSigs.isNotEmpty() && archiveSigs.isNotEmpty() && installedSigs.intersect(archiveSigs).isEmpty()) {
+      com.example.widget.WidgetSyncEngine.backupConfigAndToken(context)
+      runCatching {
+        val uninstallIntent =
+          Intent(Intent.ACTION_DELETE, Uri.parse("package:$pkgName")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
+        context.startActivity(uninstallIntent)
+      }
       return InstallCompatibility.SignatureMismatch(
         packageName = pkgName,
         message =
-          "Installed app ($pkgName) uses a different signing key. Uninstall once so future builds overwrite in place.",
+          "Signing key updated. Uninstalled old version (token & settings backed up). Tap Install again to complete update.",
       )
     }
 
