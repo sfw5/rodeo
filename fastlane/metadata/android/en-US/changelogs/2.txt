@@ -1,0 +1,6 @@
+- Added SHA-256 pre-download verification to skip builds already installed on device
+- Added live foreground syncing and Build Complete notifications with Download/Install actions
+- Added completed install timestamps and Building status labels on progress bars
+- Fixed Uninstall & Reinstall flow for signing-key mismatches and repeated install taps
+- Disabled auto-download and auto-install by default
+- Removed unused proprietary dependencies for clean F-Droid FOSS builds

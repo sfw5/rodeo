@@ -1,0 +1,9 @@
+Archive Watcher monitors your GitHub Actions workflows for Android APK builds and makes testing and installing updates fast and reliable.
+
+Features:
+- Live build progress tracking while the app is open, plus an optional background monitor and home-screen widget
+- SHA-256 verification before downloading so already-installed builds are skipped automatically
+- Automatic ZIP artifact extraction, ABI selection, and signing-certificate mismatch detection with guided uninstall and reinstall
+- Background build completion notifications with direct Download and Install actions
+- Completed install timestamps and shared repos.conf import/export
+- Manual-first defaults: auto-download and auto-install are disabled by default and configurable in Settings

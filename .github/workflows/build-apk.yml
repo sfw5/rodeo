@@ -3,9 +3,13 @@ name: Build APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -95,3 +99,25 @@ jobs:
           name: release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release (on version tags)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK_FILE="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          RELEASE_APK="ArchiveWatcher-${GITHUB_REF_NAME}.apk"
+          cp "$APK_FILE" "$RELEASE_APK"
+          sha256sum "$RELEASE_APK" > "${RELEASE_APK}.sha256"
+          NOTES_FILE="$(ls -1 fastlane/metadata/android/en-US/changelogs/*.txt 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" \
+              --title "Archive Watcher ${GITHUB_REF_NAME}" \
+              --notes-file "$NOTES_FILE" || \
+            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" \
+              --title "Archive Watcher ${GITHUB_REF_NAME}" \
+              --generate-notes || \
+            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" --clobber
+          fi

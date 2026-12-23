@@ -1,0 +1,33 @@
+Categories:
+  - Development
+  - System
+License: Apache-2.0
+AuthorName: sfw5
+SourceCode: https://github.com/sfw5/rodeo
+IssueTracker: https://github.com/sfw5/rodeo/issues
+Changelog: https://github.com/sfw5/rodeo/releases
+
+AutoName: Archive Watcher
+
+RepoType: git
+Repo: https://github.com/sfw5/rodeo.git
+
+Builds:
+  - versionName: 1.1.0
+    versionCode: 2
+    commit: v1.1.0
+    subdir: app
+    gradle:
+      - yes
+    sudo:
+      - apt-get update
+      - apt-get install -y openjdk-21-jdk-headless
+    prebuild:
+      - rm -f ../debug.keystore ../debug.keystore.base64
+    scandelete:
+      - windows
+
+AutoUpdateMode: Version
+UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
+CurrentVersion: 1.1.0
+CurrentVersionCode: 2

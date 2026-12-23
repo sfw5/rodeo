@@ -1,0 +1,1 @@
+Watch GitHub Actions APK builds, verify SHA-256 hashes, and install updates
