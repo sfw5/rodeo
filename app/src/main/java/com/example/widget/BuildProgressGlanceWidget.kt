@@ -343,12 +343,32 @@ private fun BuildProgressWidgetContent(
 
               Spacer(modifier = GlanceModifier.height(5.dp))
 
-              LinearProgressIndicator(
-                progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
-                modifier = GlanceModifier.fillMaxWidth().height(5.dp).cornerRadius(4.dp),
-                color = accent,
-                backgroundColor = trackColor,
-              )
+              if (item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.QUEUED) {
+                Row(
+                  modifier = GlanceModifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "Building",
+                    style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                    maxLines = 1,
+                  )
+                  Spacer(modifier = GlanceModifier.width(6.dp))
+                  LinearProgressIndicator(
+                    progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
+                    modifier = GlanceModifier.defaultWeight().height(5.dp).cornerRadius(4.dp),
+                    color = accent,
+                    backgroundColor = trackColor,
+                  )
+                }
+              } else {
+                LinearProgressIndicator(
+                  progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
+                  modifier = GlanceModifier.fillMaxWidth().height(5.dp).cornerRadius(4.dp),
+                  color = accent,
+                  backgroundColor = trackColor,
+                )
+              }
 
               Spacer(modifier = GlanceModifier.height(4.dp))
 

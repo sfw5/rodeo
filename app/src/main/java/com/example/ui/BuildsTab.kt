@@ -563,12 +563,27 @@ private fun RepoBuildCard(
       }
 
       if (showProgress) {
-        LinearProgressIndicator(
-          progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
-          color = accent,
-          trackColor = MaterialTheme.colorScheme.surfaceVariant,
-          modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
-        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          if (item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.QUEUED) {
+            Text(
+              text = "Building",
+              style = MaterialTheme.typography.labelSmall,
+              color = accent,
+              maxLines = 1,
+              modifier = Modifier.testTag("building_label_${item.repoSlug}"),
+            )
+          }
+          LinearProgressIndicator(
+            progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
+            color = accent,
+            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.weight(1f).height(6.dp).clip(CircleShape),
+          )
+        }
       }
 
       Row(
