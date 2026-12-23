@@ -208,11 +208,12 @@ private fun BuildProgressWidgetContent(
               WidgetRepoStage.IDLE -> textMuted
             }
 
+          val isEffectivelyInstalled = item.isEffectivelyInstalled
           val cardClickAction =
             when {
-              item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
+              !isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
                 actionStartActivity(installApkIntent(context, item.stagedApkPath, item.stagedFolderPath))
-              item.stage == WidgetRepoStage.INSTALLED && item.apkPackageName.isNotBlank() -> {
+              isEffectivelyInstalled && item.apkPackageName.isNotBlank() -> {
                 val launchIntent = context.packageManager.getLaunchIntentForPackage(item.apkPackageName)
                 if (launchIntent != null) {
                   actionStartActivity(launchIntent.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
@@ -220,7 +221,7 @@ private fun BuildProgressWidgetContent(
                   actionStartActivity(openAppIntent(context))
                 }
               }
-              item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() ->
+              !isEffectivelyInstalled && item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank() ->
                 actionStartService(
                   intent =
                     serviceIntent(
@@ -257,7 +258,7 @@ private fun BuildProgressWidgetContent(
                   modifier = GlanceModifier.defaultWeight(),
                 )
                 Spacer(modifier = GlanceModifier.width(6.dp))
-                if (item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
+                if (!isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
                   Box(
                     modifier =
                       GlanceModifier.cornerRadius(8.dp)
@@ -288,7 +289,7 @@ private fun BuildProgressWidgetContent(
                       maxLines = 1,
                     )
                   }
-                } else if (item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()) {
+                } else if (!isEffectivelyInstalled && item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()) {
                   Box(
                     modifier =
                       GlanceModifier.cornerRadius(8.dp)
@@ -333,7 +334,7 @@ private fun BuildProgressWidgetContent(
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                   ) {
                     Text(
-                      text = item.badgeText,
+                      text = if (isEffectivelyInstalled) "INSTALLED" else item.badgeText,
                       style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                       maxLines = 1,
                     )
@@ -373,7 +374,12 @@ private fun BuildProgressWidgetContent(
               Spacer(modifier = GlanceModifier.height(4.dp))
 
               Text(
-                text = item.detailText,
+                text =
+                  if (isEffectivelyInstalled) {
+                    WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
+                  } else {
+                    item.detailText
+                  },
                 style = TextStyle(color = textMuted, fontSize = 10.sp),
                 maxLines = 1,
               )

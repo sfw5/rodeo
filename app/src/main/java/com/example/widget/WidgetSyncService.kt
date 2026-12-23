@@ -113,7 +113,7 @@ class WidgetSyncService : Service() {
                 val readyRepos =
                   WidgetSyncEngine.loadSnapshot(applicationContext)
                     .repos
-                    .filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
+                    .filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
                     .map { it.repoSlug }
                 for (slug in readyRepos) {
                   WidgetSyncEngine.downloadAndExtractRepo(

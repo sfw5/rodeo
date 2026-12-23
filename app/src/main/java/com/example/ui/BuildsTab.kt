@@ -89,8 +89,9 @@ fun BuildsTab(
   val readyCount =
     remember(repoItems) {
       repoItems.count {
-        (it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()) ||
-          (it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank())
+        !it.isEffectivelyInstalled &&
+          ((it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()) ||
+            (it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank()))
       }
     }
 
@@ -436,14 +437,15 @@ private fun RepoBuildCard(
   onOpenLogs: () -> Unit,
 ) {
   val statusColors = LocalStatusColors.current
-  val isStagedApk = item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()
-  val isReadyDownload = item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()
+  val isEffectivelyInstalled = item.isEffectivelyInstalled
+  val isStagedApk = !isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()
+  val isReadyDownload = !isEffectivelyInstalled && item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()
   val isFailedDownload = isReadyDownload && item.badgeText.equals("RETRY", ignoreCase = true)
 
   val accent =
     when {
       isFailedDownload -> statusColors.error
-      item.stage == WidgetRepoStage.INSTALLED -> statusColors.success
+      isEffectivelyInstalled -> statusColors.success
       isStagedApk || isReadyDownload -> statusColors.warning
       item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.DOWNLOADING -> statusColors.active
       item.stage == WidgetRepoStage.QUEUED -> statusColors.warning
@@ -454,7 +456,7 @@ private fun RepoBuildCard(
   val badgeBg =
     when {
       isFailedDownload -> statusColors.errorContainer
-      item.stage == WidgetRepoStage.INSTALLED -> statusColors.successContainer
+      isEffectivelyInstalled -> statusColors.successContainer
       isStagedApk || isReadyDownload -> statusColors.warningContainer
       item.stage == WidgetRepoStage.FAILED -> statusColors.errorContainer
       else -> MaterialTheme.colorScheme.surfaceVariant
@@ -510,7 +512,7 @@ private fun RepoBuildCard(
 
         Surface(shape = MaterialTheme.shapes.small, color = badgeBg) {
           Text(
-            text = item.badgeText,
+            text = if (isEffectivelyInstalled) "INSTALLED" else item.badgeText,
             style = MaterialTheme.typography.labelSmall,
             color = accent,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -596,7 +598,7 @@ private fun RepoBuildCard(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          if (item.stage == WidgetRepoStage.INSTALLED) {
+          if (isEffectivelyInstalled) {
             Icon(
               imageVector = Icons.Outlined.CheckCircle,
               contentDescription = null,
@@ -605,7 +607,7 @@ private fun RepoBuildCard(
             )
           }
           val footerText =
-            if (item.stage == WidgetRepoStage.INSTALLED && item.installedAtMs > 0L) {
+            if (isEffectivelyInstalled) {
               WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
             } else {
               item.detailText.ifBlank { "Tap Sync to check latest build" }
@@ -617,7 +619,7 @@ private fun RepoBuildCard(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier =
-              if (item.stage == WidgetRepoStage.INSTALLED && item.installedAtMs > 0L) {
+              if (isEffectivelyInstalled && item.installedAtMs > 0L) {
                 Modifier.testTag("installed_timestamp_${item.repoSlug}")
               } else {
                 Modifier

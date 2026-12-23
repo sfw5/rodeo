@@ -891,4 +891,153 @@ class ZipExtractionEngineTest {
 
     installedApk.delete()
   }
+
+  @Test
+  fun selfRepoResolutionAndLiveBuildVariantDetection() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = context.getSharedPreferences("archive_watcher_widget", Context.MODE_PRIVATE)
+    prefs.edit().clear().commit()
+
+    // sfw5/rodeo resolves to this app's package name even with cleared preferences
+    assertEquals(
+      context.packageName,
+      WidgetSyncEngine.resolvePackageHintForRepo(context, "sfw5/rodeo"),
+    )
+
+    // Live FLAG_DEBUGGABLE flag drives variant detection over stale/empty preferences
+    val debugPkg = "com.example.variant.debug"
+    val releasePkg = "com.example.variant.release"
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+
+    shadowPm.installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = debugPkg
+        versionName = "1.0-debug"
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = debugPkg
+            flags = android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
+          }
+      },
+    )
+    shadowPm.installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = releasePkg
+        versionName = "1.0"
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = releasePkg
+            flags = 0
+          }
+      },
+    )
+
+    assertEquals("debug", ApkPackageInstaller.getInstalledBuildVariant(context, debugPkg))
+    assertEquals("release", ApkPackageInstaller.getInstalledBuildVariant(context, releasePkg))
+    assertEquals("", ApkPackageInstaller.getInstalledBuildVariant(context, "com.example.not.installed"))
+
+    // Even if an old release asset name was passed, live FLAG_DEBUGGABLE wins
+    assertEquals(
+      "debug",
+      WidgetSyncEngine.resolvePreferredVariant(
+        context = context,
+        repoSlug = "owner/debug-app",
+        existingAssetName = "app-release.apk",
+        packageHint = debugPkg,
+      ),
+    )
+    assertEquals(
+      "release",
+      WidgetSyncEngine.resolvePreferredVariant(
+        context = context,
+        repoSlug = "owner/release-app",
+        existingAssetName = "app-debug.apk",
+        packageHint = releasePkg,
+      ),
+    )
+
+    // Recording a custom self-repo slug persists it so future lookups resolve back to this app's package
+    WidgetSyncEngine.recordInstalledRun(
+      context = context,
+      repoSlug = "fork-owner/custom-rodeo",
+      runNumber = 42,
+      packageName = context.packageName,
+      assetName = "release-apk",
+    )
+    // Clear installed_runs while retaining self_repo_slug to verify fallback lookup
+    prefs.edit().remove("installed_runs_v1").commit()
+    assertEquals(
+      context.packageName,
+      WidgetSyncEngine.resolvePackageHintForRepo(context, "fork-owner/custom-rodeo"),
+    )
+  }
+
+  @Test
+  fun sameRunNumberAsInstalledHidesNewAndInstall() {
+    val stagedSameRun =
+      RepoWidgetItem(
+        repoSlug = "owner/demo",
+        runNumber = 56,
+        stage = WidgetRepoStage.STAGED,
+        badgeText = "NEW",
+        stagedApkPath = "/tmp/demo_r56.apk",
+        installedRunNumber = 56,
+        isInstalledOnDevice = true,
+      )
+    val readySameRun =
+      RepoWidgetItem(
+        repoSlug = "owner/other",
+        runNumber = 18,
+        stage = WidgetRepoStage.READY,
+        badgeText = "NEW",
+        downloadUrl = "https://example.com/18.zip",
+        installedRunNumber = 18,
+        isInstalledOnDevice = true,
+      )
+    val newerStaged =
+      RepoWidgetItem(
+        repoSlug = "owner/newer",
+        runNumber = 57,
+        stage = WidgetRepoStage.STAGED,
+        badgeText = "NEW",
+        stagedApkPath = "/tmp/newer_r57.apk",
+        installedRunNumber = 56,
+        isInstalledOnDevice = true,
+      )
+    val buildingSameRun =
+      RepoWidgetItem(
+        repoSlug = "owner/building",
+        runNumber = 56,
+        stage = WidgetRepoStage.BUILDING,
+        installedRunNumber = 56,
+        isInstalledOnDevice = true,
+      )
+
+    assertTrue(stagedSameRun.isSameRunAsInstalled)
+    assertTrue(stagedSameRun.isEffectivelyInstalled)
+    assertTrue(readySameRun.isSameRunAsInstalled)
+    assertTrue(readySameRun.isEffectivelyInstalled)
+    assertFalse(newerStaged.isSameRunAsInstalled)
+    assertFalse(newerStaged.isEffectivelyInstalled)
+    assertTrue(buildingSameRun.isSameRunAsInstalled)
+    assertFalse(buildingSameRun.isEffectivelyInstalled)
+
+    val snap =
+      com.example.widget.WidgetSnapshot(
+        repos = listOf(stagedSameRun, readySameRun, newerStaged, buildingSameRun),
+      )
+    assertEquals(1, snap.readyToInstallCount)
+    assertEquals(0, snap.readyToDownloadCount)
+    assertEquals(2, snap.installedCount)
+
+    val cmpSame = requireNotNull(WidgetSyncEngine.formatRunComparison(stagedSameRun))
+    assertEquals("Installed #56 = Latest #56", cmpSame.label)
+    assertEquals("Up to date", cmpSame.deltaText)
+    assertTrue(cmpSame.isUpToDate)
+    assertFalse(cmpSame.isBehind)
+
+    val cmpBuilding = requireNotNull(WidgetSyncEngine.formatRunComparison(buildingSameRun))
+    assertEquals("Building", cmpBuilding.deltaText)
+    assertFalse(cmpBuilding.isUpToDate)
+  }
 }

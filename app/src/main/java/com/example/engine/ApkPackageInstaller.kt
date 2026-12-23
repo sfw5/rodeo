@@ -490,6 +490,26 @@ object ApkPackageInstaller {
     }.getOrNull()
   }
 
+  /**
+   * Returns `"debug"` if the installed package has [android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE],
+   * `"release"` if it is installed without that flag, or `""` if not installed.
+   */
+  fun getInstalledBuildVariant(context: Context, packageName: String?): String {
+    if (packageName.isNullOrBlank()) return ""
+    return runCatching {
+      val pm = context.packageManager
+      val info: PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.getPackageInfo(packageName, 0)
+        }
+      val appInfo = info.applicationInfo ?: return@runCatching ""
+      if ((appInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) "debug" else "release"
+    }.getOrDefault("")
+  }
+
   fun isStagedApkCurrentlyInstalled(
     context: Context,
     packageName: String?,

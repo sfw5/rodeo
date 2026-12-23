@@ -78,7 +78,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private fun savePendingReinstall(prompt: SignatureMismatchPrompt?) {
     val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
     if (prompt == null || prompt.packageName == appContext.packageName) {
-      prefs.edit().remove(KEY_PENDING_REINSTALL).apply()
+      prefs.edit().remove(KEY_PENDING_REINSTALL).commit()
       return
     }
     val json =
@@ -90,7 +90,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         put("apkCertPrefix", prompt.apkCertPrefix)
         put("message", prompt.message)
       }
-    prefs.edit().putString(KEY_PENDING_REINSTALL, json.toString()).apply()
+    prefs.edit().putString(KEY_PENDING_REINSTALL, json.toString()).commit()
   }
 
   private fun consumePendingReinstall(): SignatureMismatchPrompt? {
@@ -98,7 +98,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     pendingReinstallAfterUninstall = null
     val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
     val raw = prefs.getString(KEY_PENDING_REINSTALL, null)
-    prefs.edit().remove(KEY_PENDING_REINSTALL).apply()
+    prefs.edit().remove(KEY_PENDING_REINSTALL).commit()
     if (mem != null) return mem
     if (raw.isNullOrBlank()) return null
     return runCatching {
@@ -660,11 +660,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val repos = _uiState.value.widgetSnapshot.repos
     val stagedFiles =
       repos
-        .filter { it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
+        .filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
         .map { File(it.stagedApkPath) }
         .filter { it.exists() }
     val toDownload =
-      repos.filter { it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
+      repos.filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
 
     if (stagedFiles.isEmpty() && toDownload.isEmpty()) {
       emitMessage("No builds ready to install")
