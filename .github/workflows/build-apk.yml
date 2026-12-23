@@ -43,15 +43,20 @@ jobs:
           mkdir -p ~/.android
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > debug.keystore
+            echo "Debug keystore source: DEBUG_KEYSTORE_BASE64 secret"
           elif [ -f debug.keystore.base64 ]; then
             tr -d '[:space:]' < debug.keystore.base64 | base64 --decode > debug.keystore
+            echo "Debug keystore source: committed debug.keystore.base64"
           elif [ ! -f debug.keystore ]; then
+            echo "::warning::Generating an ephemeral debug.keystore! Every CI run will have a different signing key and force uninstall. Commit debug.keystore.base64 or set DEBUG_KEYSTORE_BASE64 in GitHub Secrets."
             keytool -genkeypair -noprompt -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
           cp debug.keystore ~/.android/debug.keystore
+          DEBUG_SHA=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | awk '/SHA256:/ {gsub(":","",$2); print substr($2,1,8); exit}')
+          echo "Debug APK signing key prefix: ${DEBUG_SHA:-unknown}"
 
       - name: Restore google-services.json (if secret is set)
         env:
@@ -85,6 +90,8 @@ jobs:
             echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/my-upload-key.jks" >> "$GITHUB_ENV"
             echo "STORE_PASSWORD=${SECRET_STORE_PASSWORD}" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=${SECRET_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            REL_SHA=$(keytool -list -v -keystore my-upload-key.jks -storepass "$SECRET_STORE_PASSWORD" -alias upload 2>/dev/null | awk '/SHA256:/ {gsub(":","",$2); print substr($2,1,8); exit}')
+            echo "Release keystore source: UPLOAD_KEYSTORE_BASE64 secret (key prefix: ${REL_SHA:-unknown})"
           else
             rm -f my-upload-key.jks
             echo "No UPLOAD_KEYSTORE_BASE64 secret set; falling back to debug.keystore for consistent in-place updates."
