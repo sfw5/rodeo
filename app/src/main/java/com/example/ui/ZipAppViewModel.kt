@@ -56,7 +56,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingInstallAfterPermission: File? = null
   private val pendingInstallQueue = ArrayDeque<File>()
   private var isInstallerSessionOpen = false
-  private var hasRefreshedOnOpen = false
+  private var pendingSyncOnOpen = true
+  private var lastAutoSyncStartedAtMs = 0L
   private var isAutoRefreshInFlight = false
 
   init {
@@ -129,8 +130,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update { it.copy(lastInstallConfirmation = null) }
   }
 
+  fun onAppForegrounded() {
+    if (!isInstallerSessionOpen) {
+      pendingSyncOnOpen = true
+    }
+  }
+
   fun onAppResumed() {
     val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
+    val returningFromInstaller = isInstallerSessionOpen
     isInstallerSessionOpen = false
     _uiState.update {
       it.copy(
@@ -149,13 +157,19 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       enqueueOrLaunchInstall(pending)
     }
 
-    val shouldForceRefreshOnOpen = !hasRefreshedOnOpen
-    hasRefreshedOnOpen = true
+    val now = System.currentTimeMillis()
+    val shouldForceSyncOnOpen =
+      pendingSyncOnOpen &&
+        !returningFromInstaller &&
+        (now - lastAutoSyncStartedAtMs) >= 3_000L
+    pendingSyncOnOpen = false
+
     val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
     val shouldStartSync = hasRepos && !isAutoRefreshInFlight
     if (shouldStartSync) {
       isAutoRefreshInFlight = true
-      if (shouldForceRefreshOnOpen) {
+      if (shouldForceSyncOnOpen) {
+        lastAutoSyncStartedAtMs = now
         _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
       }
     }
@@ -169,13 +183,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         launchNextQueuedInstall(reconciled)
         if (shouldStartSync) {
           val synced =
-            if (shouldForceRefreshOnOpen) {
+            if (shouldForceSyncOnOpen) {
               WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
             } else {
               WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
             }
           _uiState.update { it.copy(widgetSnapshot = synced) }
-          if (shouldForceRefreshOnOpen) {
+          if (shouldForceSyncOnOpen) {
             synced.lastError?.let { emitMessage(it) }
           }
         }

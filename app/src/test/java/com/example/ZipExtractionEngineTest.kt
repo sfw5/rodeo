@@ -365,4 +365,85 @@ class ZipExtractionEngineTest {
     assertEquals("config/repos.conf", com.example.widget.SharedRepoSync.sanitizePath("/../config\\repos.conf"))
     assertEquals("repos.conf", com.example.widget.SharedRepoSync.sanitizePath("   "))
   }
+
+  @Test
+  fun `workflow classification separates Android workflows from Windows and Pages workflows`() {
+    assertTrue(WidgetSyncEngine.isAndroidWorkflow("Build Android APK", ".github/workflows/build-apk.yml"))
+    assertFalse(WidgetSyncEngine.isNonAndroidWorkflow("Build Android APK", ".github/workflows/build-apk.yml"))
+
+    assertTrue(WidgetSyncEngine.isNonAndroidWorkflow("Build Windows Executables", ".github/workflows/build-windows-exe.yml"))
+    assertFalse(WidgetSyncEngine.isAndroidWorkflow("Build Windows Executables", ".github/workflows/build-windows-exe.yml"))
+
+    assertTrue(WidgetSyncEngine.isNonAndroidWorkflow("pages-build-deployment", "dynamic/pages/pages-build-deployment"))
+    assertFalse(WidgetSyncEngine.isNonAndroidWorkflow("CI", ".github/workflows/ci.yml"))
+    assertFalse(WidgetSyncEngine.isAndroidWorkflow("CI", ".github/workflows/ci.yml"))
+  }
+
+  @Test
+  fun `reconcileWithDevicePackages preserves BUILDING and FAILED stages even when old package is installed`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.example.preserve.stage"
+    val installedApk = File(context.cacheDir, "installed_preserve.apk").apply { writeText("installed-bytes") }
+    val installedSha = ApkPackageInstaller.computeFileSha256(installedApk).orEmpty()
+
+    val appInfo =
+      android.content.pm.ApplicationInfo().apply {
+        packageName = testPkg
+        sourceDir = installedApk.absolutePath
+      }
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0"
+        @Suppress("DEPRECATION")
+        versionCode = 1
+        longVersionCode = 1L
+        applicationInfo = appInfo
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/building-app", "owner/failed-app"))
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "owner/building-app",
+              runId = 5001L,
+              runNumber = 42,
+              stage = WidgetRepoStage.BUILDING,
+              progressPercent = 40,
+              badgeText = "40%",
+              detailText = "main · Building APK",
+              stagedApkPath = installedApk.absolutePath,
+              apkPackageName = testPkg,
+              apkSha256 = installedSha,
+            ),
+            RepoWidgetItem(
+              repoSlug = "owner/failed-app",
+              runId = 5002L,
+              runNumber = 43,
+              stage = WidgetRepoStage.FAILED,
+              progressPercent = 100,
+              badgeText = "FAIL",
+              detailText = "main · failure",
+              stagedApkPath = installedApk.absolutePath,
+              apkPackageName = testPkg,
+              apkSha256 = installedSha,
+            ),
+          ),
+      ),
+    )
+
+    val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
+    val buildingItem = reconciled.repos.first { it.repoSlug == "owner/building-app" }
+    val failedItem = reconciled.repos.first { it.repoSlug == "owner/failed-app" }
+
+    assertEquals(WidgetRepoStage.BUILDING, buildingItem.stage)
+    assertEquals("40%", buildingItem.badgeText)
+    assertEquals(WidgetRepoStage.FAILED, failedItem.stage)
+    assertEquals("FAIL", failedItem.badgeText)
+    installedApk.delete()
+  }
 }

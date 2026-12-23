@@ -888,7 +888,7 @@ object WidgetSyncEngine {
 
       val engine = ZipExtractionEngine(appCtx)
       val repoShort = item.repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
-      val runPrefix = if (item.runNumber > 0) "${repoShort}_r${item.runNumber}" else repoShort
+      val runPrefix = buildRunPrefix(repoShort, item.runNumber, item.artifactId)
       val urlPath = item.downloadUrl.substringBefore('?')
       val isGitHubArtifactZip =
         item.downloadUrl.contains("/actions/artifacts/", ignoreCase = true) ||
@@ -1018,7 +1018,7 @@ object WidgetSyncEngine {
 
         // Remove superseded older run APKs and zips for this repo so storage stays clean
         if (bestApk != null && item.runNumber > 0) {
-          val currentRunToken = "${repoShort}_r${item.runNumber}"
+          val currentRunToken = runPrefix
           val legacyPrefix = "${repoShort}_r"
           engine.getCentralOutputDir().listFiles()?.forEach { f ->
             if (f.isFile && f.name.startsWith(legacyPrefix) && !f.name.startsWith("${currentRunToken}_") && f.absolutePath != bestApk.absolutePath) {
@@ -1149,6 +1149,10 @@ object WidgetSyncEngine {
     var changed = false
     val updatedRepos =
       snap.repos.map { item ->
+        // Never let an older installed package overwrite an active, failed, or not-yet-downloaded newer build
+        if (item.stage != WidgetRepoStage.STAGED && item.stage != WidgetRepoStage.INSTALLED) {
+          return@map item
+        }
         val stagedFile = item.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
         val hasStagedFile = stagedFile != null && stagedFile.exists()
         val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
@@ -1284,7 +1288,10 @@ object WidgetSyncEngine {
         token.length >= 3 && normPkg.contains(token)
       } ?: return
 
-    // Only auto-mark INSTALLED if no staged NEW APK contradicts the newly installed package
+    // Only auto-mark INSTALLED for STAGED/INSTALLED entries whose APK matches the installed package
+    if (matched.stage != WidgetRepoStage.STAGED && matched.stage != WidgetRepoStage.INSTALLED) {
+      return
+    }
     val stagedFile = matched.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
     if (stagedFile != null && stagedFile.exists()) {
       val matchesStaged =
@@ -1324,19 +1331,155 @@ object WidgetSyncEngine {
     saveAndBroadcast(context, snap.copy(repos = sortReposForProductivity(merged)))
   }
 
+  private val NON_ANDROID_WORKFLOW_REGEX =
+    Regex("""(?:^|[^a-z0-9])(?:windows|win32|win64|winx64|winx86|winarm|exes?|executables?|desktop|macos|darwin|osx|linux|ubuntu|ios|pages[-_ ]?build[-_ ]?deployment|codeql|dependabot)(?:$|[^a-z0-9])""")
+
+  private val ANDROID_WORKFLOW_REGEX =
+    Regex("""(?:^|[^a-z0-9])(?:android|apk)(?:$|[^a-z0-9])""")
+
+  internal fun isNonAndroidWorkflow(workflowName: String, workflowPath: String): Boolean {
+    val desc = "$workflowName $workflowPath".lowercase()
+    if (ANDROID_WORKFLOW_REGEX.containsMatchIn(desc)) return false
+    return NON_ANDROID_WORKFLOW_REGEX.containsMatchIn(desc)
+  }
+
+  internal fun isAndroidWorkflow(workflowName: String, workflowPath: String): Boolean {
+    val desc = "$workflowName $workflowPath".lowercase()
+    return ANDROID_WORKFLOW_REGEX.containsMatchIn(desc)
+  }
+
+  private fun buildRunPrefix(repoShort: String, runNumber: Int, artifactId: Long): String {
+    return when {
+      runNumber > 0 && artifactId > 0L -> "${repoShort}_r${runNumber}_a${artifactId}"
+      runNumber > 0 -> "${repoShort}_r${runNumber}"
+      artifactId > 0L -> "${repoShort}_a${artifactId}"
+      else -> repoShort
+    }
+  }
+
+  private data class ArtifactCandidate(
+    val id: Long,
+    val name: String,
+    val downloadUrl: String,
+    val sizeBytes: Long,
+  )
+
+  private fun findBestApkArtifactInRun(
+    slug: String,
+    runId: Long,
+    token: String,
+    artifactsCache: MutableMap<Long, JSONArray>,
+  ): ArtifactCandidate? {
+    if (runId <= 0L) return null
+    val artifacts =
+      artifactsCache.getOrPut(runId) {
+        val artifactsJson =
+          runCatching {
+            getJson("https://api.github.com/repos/$slug/actions/runs/$runId/artifacts?per_page=30", token)
+          }.getOrNull() ?: return@getOrPut JSONArray()
+        JSONObject(artifactsJson).optJSONArray("artifacts") ?: JSONArray()
+      }
+    var highestScore = 0
+    var best: ArtifactCandidate? = null
+    for (i in 0 until artifacts.length()) {
+      val art = artifacts.optJSONObject(i) ?: continue
+      if (art.optBoolean("expired", false)) continue
+      val name = art.optString("name")
+      val url = art.optString("archive_download_url")
+      if (url.isBlank()) continue
+      val score = scoreArtifact(name, slug)
+      if (score > highestScore) {
+        highestScore = score
+        best =
+          ArtifactCandidate(
+            id = art.optLong("id", 0L),
+            name = name,
+            downloadUrl = url,
+            sizeBytes = art.optLong("size_in_bytes", 0L),
+          )
+      }
+    }
+    return best
+  }
+
   private fun fetchRepoItem(
     context: Context,
     slug: String,
     token: String,
     existing: RepoWidgetItem?,
   ): RepoWidgetItem {
-    val runsJson = getJson("https://api.github.com/repos/$slug/actions/runs?per_page=15", token)
+    val runsJson = getJson("https://api.github.com/repos/$slug/actions/runs?per_page=30", token)
     val runs = JSONObject(runsJson).optJSONArray("workflow_runs") ?: JSONArray()
     if (runs.length() == 0) {
       return RepoWidgetItem(repoSlug = slug, detailText = "No GitHub Actions runs found")
     }
 
-    val latest = runs.getJSONObject(0)
+    // Group runs by workflow_id (preserving newest-first order within each workflow)
+    val workflowGroups = LinkedHashMap<Long, MutableList<JSONObject>>()
+    for (i in 0 until runs.length()) {
+      val run = runs.optJSONObject(i) ?: continue
+      val wfId = run.optLong("workflow_id", -1L)
+      val key = if (wfId > 0L) wfId else -(i.toLong() + 1L)
+      workflowGroups.getOrPut(key) { mutableListOf() }.add(run)
+    }
+
+    val eligibleGroups =
+      workflowGroups.values.filter { group ->
+        val head = group.first()
+        !isNonAndroidWorkflow(head.optString("name"), head.optString("path"))
+      }
+
+    if (eligibleGroups.isEmpty()) {
+      return RepoWidgetItem(
+        repoSlug = slug,
+        stage = WidgetRepoStage.IDLE,
+        badgeText = "NONE",
+        detailText = "No Android APK workflow found",
+      )
+    }
+
+    // Prefer explicitly Android-named workflows first, preserving newest-run order within ties
+    val prioritizedGroups =
+      eligibleGroups.sortedByDescending { group ->
+        val head = group.first()
+        if (isAndroidWorkflow(head.optString("name"), head.optString("path"))) 1 else 0
+      }
+
+    val artifactsCache = HashMap<Long, JSONArray>()
+    var chosenGroup: List<JSONObject>? = null
+
+    // 1) If an explicitly Android-named workflow exists, pick the newest one that produces APKs (or its newest run)
+    // 2) Otherwise pick the first eligible workflow whose recent passing run produces an APK artifact
+    for (group in prioritizedGroups) {
+      val passingRuns =
+        group.filter {
+          it.optString("status") == "completed" && it.optString("conclusion") == "success"
+        }.take(2)
+      val hasApk =
+        passingRuns.any { cand ->
+          findBestApkArtifactInRun(slug, cand.optLong("id", 0L), token, artifactsCache) != null
+        }
+      if (hasApk) {
+        chosenGroup = group
+        break
+      }
+    }
+
+    if (chosenGroup == null) {
+      chosenGroup = prioritizedGroups.first()
+    }
+
+    // Also check if another explicitly Android-named workflow is currently running a newer build
+    val activeAndroidRun =
+      prioritizedGroups
+        .filter { g -> isAndroidWorkflow(g.first().optString("name"), g.first().optString("path")) }
+        .map { it.first() }
+        .firstOrNull {
+          val st = it.optString("status")
+          st.isNotBlank() && st != "completed"
+        }
+
+    val latest = activeAndroidRun ?: chosenGroup.first()
     val status = latest.optString("status")
     val conclusion = latest.optString("conclusion")
 
@@ -1344,7 +1487,7 @@ object WidgetSyncEngine {
       val runId = latest.optLong("id", 0L)
       val runNumber = latest.optInt("run_number", 0)
       val branch = latest.optString("head_branch")
-      val displayTitle = latest.optString("display_title")
+      val displayTitle = latest.optString("display_title").ifBlank { latest.optString("name") }
       val htmlUrl = latest.optString("html_url")
       val runTag = if (runNumber > 0) "#$runNumber " else ""
       val branchTag = if (branch.isNotBlank()) "$branch · " else ""
@@ -1371,20 +1514,14 @@ object WidgetSyncEngine {
         badgeText = "$pct%",
         detailText = "$runTag$branchTag$stepLabel",
         htmlUrl = htmlUrl,
-        stagedFolderPath = existing?.stagedFolderPath.orEmpty(),
-        stagedApkPath = existing?.stagedApkPath.orEmpty(),
-        stagedApkCount = existing?.stagedApkCount ?: 0,
-        apkPackageName = existing?.apkPackageName.orEmpty(),
-        apkSha256 = existing?.apkSha256.orEmpty(),
-        installedAtMs = existing?.installedAtMs ?: 0L,
       )
     }
 
-    if (conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out") {
+    if (conclusion == "failure" || conclusion == "cancelled" || conclusion == "timed_out" || conclusion == "action_required" || conclusion == "startup_failure") {
       val runId = latest.optLong("id", 0L)
       val runNumber = latest.optInt("run_number", 0)
       val branch = latest.optString("head_branch")
-      val displayTitle = latest.optString("display_title")
+      val displayTitle = latest.optString("display_title").ifBlank { latest.optString("name") }
       val htmlUrl = latest.optString("html_url")
       val runTag = if (runNumber > 0) "#$runNumber " else ""
       return RepoWidgetItem(
@@ -1398,62 +1535,20 @@ object WidgetSyncEngine {
         badgeText = "FAIL",
         detailText = "${runTag}Build $conclusion · Tap for logs",
         htmlUrl = htmlUrl,
-        stagedFolderPath = existing?.stagedFolderPath.orEmpty(),
-        stagedApkPath = existing?.stagedApkPath.orEmpty(),
-        stagedApkCount = existing?.stagedApkCount ?: 0,
-        apkPackageName = existing?.apkPackageName.orEmpty(),
-        apkSha256 = existing?.apkSha256.orEmpty(),
-        installedAtMs = existing?.installedAtMs ?: 0L,
       )
     }
 
-    // Find the latest successful run with a valid artifact
+    // Latest run of the Android workflow succeeded: prefer its own APK artifact,
+    // falling back only within the SAME workflow if the latest run skipped artifact upload.
     var targetRun: JSONObject = latest
-    var bestArtifactId = 0L
-    var bestAssetName = ""
-    var bestUrl = ""
-    var bestSize = 0L
+    var bestArtifact: ArtifactCandidate? = null
 
-    for (rIdx in 0 until runs.length()) {
-      val candRun = runs.optJSONObject(rIdx) ?: continue
-      val cConclusion = candRun.optString("conclusion")
-      if (cConclusion != "success") continue
-      val cRunId = candRun.optLong("id", 0L)
-      if (cRunId <= 0L) continue
-
-      val artifactsJson =
-        runCatching {
-          getJson("https://api.github.com/repos/$slug/actions/runs/$cRunId/artifacts?per_page=30", token)
-        }.getOrNull() ?: continue
-      val artifacts = JSONObject(artifactsJson).optJSONArray("artifacts") ?: JSONArray()
-      var highestScore = 0
-      var foundArtifactId = 0L
-      var foundName = ""
-      var foundUrl = ""
-      var foundSize = 0L
-
-      for (i in 0 until artifacts.length()) {
-        val art = artifacts.optJSONObject(i) ?: continue
-        if (art.optBoolean("expired", false)) continue
-        val name = art.optString("name")
-        val url = art.optString("archive_download_url")
-        if (url.isBlank()) continue
-        val score = scoreArtifact(name, slug)
-        if (score > highestScore) {
-          highestScore = score
-          foundArtifactId = art.optLong("id", 0L)
-          foundName = name
-          foundUrl = url
-          foundSize = art.optLong("size_in_bytes", 0L)
-        }
-      }
-
-      if (foundUrl.isNotBlank()) {
+    for (candRun in chosenGroup) {
+      if (candRun.optString("status") != "completed" || candRun.optString("conclusion") != "success") continue
+      val found = findBestApkArtifactInRun(slug, candRun.optLong("id", 0L), token, artifactsCache)
+      if (found != null) {
         targetRun = candRun
-        bestArtifactId = foundArtifactId
-        bestAssetName = foundName
-        bestUrl = foundUrl
-        bestSize = foundSize
+        bestArtifact = found
         break
       }
     }
@@ -1461,16 +1556,21 @@ object WidgetSyncEngine {
     val runId = targetRun.optLong("id", 0L)
     val runNumber = targetRun.optInt("run_number", 0)
     val branch = targetRun.optString("head_branch")
-    val displayTitle = targetRun.optString("display_title")
+    val displayTitle = targetRun.optString("display_title").ifBlank { targetRun.optString("name") }
     val htmlUrl = targetRun.optString("html_url")
     val runTag = if (runNumber > 0) "#$runNumber " else ""
     val branchTag = if (branch.isNotBlank()) "$branch · " else ""
+    val bestArtifactId = bestArtifact?.id ?: 0L
+    val bestAssetName = bestArtifact?.name.orEmpty()
+    val bestUrl = bestArtifact?.downloadUrl.orEmpty()
+    val bestSize = bestArtifact?.sizeBytes ?: 0L
 
-    // Preserve STAGED or INSTALLED state only when runId and artifactId match AND device check agrees
+    // Preserve STAGED or INSTALLED state only when BOTH runId and artifactId match AND device check agrees
     val sameRunAndArtifact =
       existing != null &&
         existing.runId == runId &&
-        (bestArtifactId == 0L || existing.artifactId == 0L || existing.artifactId == bestArtifactId)
+        ((bestArtifactId > 0L && existing.artifactId == bestArtifactId) ||
+          (bestArtifactId == 0L && existing.artifactId == 0L))
     if (sameRunAndArtifact) {
       val stagedFile = existing.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
       val hasStagedFile = stagedFile != null && stagedFile.exists()
@@ -1491,7 +1591,12 @@ object WidgetSyncEngine {
             stage = WidgetRepoStage.INSTALLED,
             badgeText = "INSTALLED",
             detailText = "${stagedRunTag}Installed on device",
+            branch = branch.ifBlank { existing.branch },
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
+            htmlUrl = htmlUrl.ifBlank { existing.htmlUrl },
+            downloadUrl = bestUrl.ifBlank { existing.downloadUrl },
+            assetName = bestAssetName.ifBlank { existing.assetName },
+            sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
             installedAtMs = existing.installedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
           )
@@ -1500,7 +1605,12 @@ object WidgetSyncEngine {
             stage = WidgetRepoStage.STAGED,
             badgeText = "NEW",
             detailText = "NEW · ${stagedRunTag}Ready · Tap to install",
+            branch = branch.ifBlank { existing.branch },
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
+            htmlUrl = htmlUrl.ifBlank { existing.htmlUrl },
+            downloadUrl = bestUrl.ifBlank { existing.downloadUrl },
+            assetName = bestAssetName.ifBlank { existing.assetName },
+            sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
             installedAtMs = 0L,
           )
@@ -1516,17 +1626,22 @@ object WidgetSyncEngine {
             (existing.apkSha256.isBlank() || installedInfo.apkSha256.isNullOrBlank())
         if (shaMatches || presentFallback) {
           return existing.copy(
+            branch = branch.ifBlank { existing.branch },
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
+            htmlUrl = htmlUrl.ifBlank { existing.htmlUrl },
+            downloadUrl = bestUrl.ifBlank { existing.downloadUrl },
+            assetName = bestAssetName.ifBlank { existing.assetName },
+            sizeBytes = bestSize.takeIf { it > 0L } ?: existing.sizeBytes,
             artifactId = bestArtifactId.takeIf { it > 0L } ?: existing.artifactId,
           )
         }
       }
     }
 
-    // Check if an APK for this exact repo & run already exists in apks/ (e.g. extracted earlier)
-    if (runNumber > 0) {
+    // Check if an APK for this exact repo, run, and artifact already exists in apks/
+    if (runNumber > 0 && bestArtifactId > 0L) {
       val repoShort = slug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
-      val runPrefix = "${repoShort}_r${runNumber}_"
+      val runPrefix = "${buildRunPrefix(repoShort, runNumber, bestArtifactId)}_"
       val apksDir = ZipExtractionEngine(context).getCentralOutputDir()
       val existingApks =
         apksDir.listFiles()
@@ -1615,9 +1730,12 @@ object WidgetSyncEngine {
   private fun openGitHubGet(url: String, token: String): HttpURLConnection {
     return (URL(url).openConnection() as HttpURLConnection).apply {
       requestMethod = "GET"
+      useCaches = false
       connectTimeout = 15_000
       readTimeout = 20_000
       setRequestProperty("Accept", "application/vnd.github+json")
+      setRequestProperty("Cache-Control", "no-cache")
+      setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
       setRequestProperty("User-Agent", USER_AGENT)
       if (token.isNotBlank()) {
         setRequestProperty("Authorization", "Bearer $token")

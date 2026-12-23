@@ -470,7 +470,8 @@
       devices: [],
       builds: [],
       selectedSerials: new Set(),
-      initializedSelection: false,
+      knownSerials: new Set(),
+      lastHiddenAt: 0,
       hasToken: false,
       tokenSource: "",
       hiddenCount: 0,
@@ -505,14 +506,15 @@
       state.builds = Array.isArray(data.builds) ? data.builds : [];
       state.busy = Boolean(data.busy);
 
-      if (!state.initializedSelection && state.devices.length > 0) {
-        state.devices.forEach((d) => state.selectedSerials.add(d.serial));
-        state.initializedSelection = true;
-      } else {
-        const alive = new Set(state.devices.map((d) => d.serial));
-        for (const s of [...state.selectedSerials]) {
-          if (!alive.has(s)) state.selectedSerials.delete(s);
+      const alive = new Set(state.devices.map((d) => d.serial));
+      for (const d of state.devices) {
+        if (!state.knownSerials.has(d.serial)) {
+          state.knownSerials.add(d.serial);
+          state.selectedSerials.add(d.serial);
         }
+      }
+      for (const s of [...state.selectedSerials]) {
+        if (!alive.has(s)) state.selectedSerials.delete(s);
       }
 
       $("statusText").textContent = data.status || "Ready.";
@@ -953,6 +955,9 @@
         const updated = await api("/api/settings", "POST", payload);
         applyState(updated);
         $("settingsModal").classList.remove("open");
+        if (state.hasToken && !state.busy) {
+          syncBuilds({ silentMissingToken: true });
+        }
       } catch (err) {
         errEl.textContent = err.message || "Could not save settings.";
         errEl.style.display = "block";
@@ -963,7 +968,7 @@
       }
     });
 
-    (async () => {
+    async function autoSyncOnOpen() {
       await refreshState();
       if (state.adbFound) {
         try {
@@ -973,7 +978,18 @@
       if (state.hasToken && !state.busy) {
         await syncBuilds({ silentMissingToken: true });
       }
-    })();
+    }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        state.lastHiddenAt = Date.now();
+      } else if (state.lastHiddenAt > 0 && Date.now() - state.lastHiddenAt >= 15000 && state.hasToken && !state.busy) {
+        state.lastHiddenAt = 0;
+        autoSyncOnOpen();
+      }
+    });
+
+    autoSyncOnOpen();
   </script>
 </body>
 </html>

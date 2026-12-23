@@ -218,9 +218,11 @@ function Save-TokenValue([string]$Raw) {
 function Invoke-GitHubApi([string]$PathOrUrl, [string]$Token, [string]$Method = "GET", $Body = $null) {
   $url = if ($PathOrUrl.StartsWith("http")) { $PathOrUrl } else { "https://api.github.com$PathOrUrl" }
   $headers = @{
-    "Accept"        = "application/vnd.github+json"
-    "Authorization" = "Bearer $Token"
-    "User-Agent"    = "ArchiveWatcher-Windows/1.0"
+    "Accept"               = "application/vnd.github+json"
+    "Authorization"        = "Bearer $Token"
+    "Cache-Control"        = "no-cache"
+    "X-GitHub-Api-Version" = "2022-11-28"
+    "User-Agent"           = "ArchiveWatcher-Windows/1.2"
   }
   $params = @{
     Uri        = $url
@@ -798,7 +800,7 @@ function Sync-BuildsData {
     }
     $runs = $null
     try {
-      $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=3" -Token $Token
+      $runs = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs?per_page=30" -Token $Token
     } catch {
       if ($wantApk) {
         $entry.status = "FAILED"
@@ -812,8 +814,8 @@ function Sync-BuildsData {
       }
       continue
     }
-    $latest = $runs.workflow_runs | Select-Object -First 1
-    if ($null -eq $latest) {
+    $allRuns = @($runs.workflow_runs | Where-Object { $null -ne $_ })
+    if ($allRuns.Count -eq 0) {
       if ($wantApk) {
         $entry.status = "IDLE"
         $entry.detail = "No workflow runs"
@@ -826,249 +828,328 @@ function Sync-BuildsData {
       }
       continue
     }
-    $entry.run = "#$($latest.run_number)"
-    $latestStatus = "IDLE"
-    $latestDetail = ""
-    if ($latest.status -ne "completed") {
-      $latestStatus = "BUILDING"
-      $latestDetail = "$($latest.head_branch) | $($latest.status) (downloads paused)"
-      $entry.status = $latestStatus
-      $entry.detail = $latestDetail
-      if ($wantApk) { $results.Add($entry) }
-      if ($wantWin -and $winListed) {
-        $results.Add(@{
-          repo = $repo; kind = "exe"; run = "#$($latest.run_number)"; status = $latestStatus; detail = $latestDetail;
-          pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = (Get-WinRepoInstallDir $repo); exeCount = 0; targets = @()
-        })
-      }
-      continue
-    } elseif ($latest.conclusion -ne "success") {
-      $latestStatus = "FAILED"
-      $latestDetail = "$($latest.head_branch) | $($latest.conclusion)"
-    }
-    $entry.status = $latestStatus
-    $entry.detail = $latestDetail
 
-    $passing = @($runs.workflow_runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
+    $wfOrder = New-Object System.Collections.Generic.List[string]
+    $wfGroups = @{}
+    for ($ri = 0; $ri -lt $allRuns.Count; $ri++) {
+      $rObj = $allRuns[$ri]
+      $wfKey = if ($rObj.workflow_id) { "$($rObj.workflow_id)" } else { "anon_$ri" }
+      if (-not $wfGroups.ContainsKey($wfKey)) {
+        $wfGroups[$wfKey] = New-Object System.Collections.Generic.List[object]
+        $wfOrder.Add($wfKey)
+      }
+      $wfGroups[$wfKey].Add($rObj)
+    }
     $artsByRunId = @{}
-    $chosenApkRun = $null; $chosenApkArt = $null
-    $chosenWinRun = $null; $chosenWinArt = $null
-
-    foreach ($cand in $passing) {
-      $artsResp = $null
-      if ($artsByRunId.ContainsKey("$($cand.id)")) {
-        $artsResp = $artsByRunId["$($cand.id)"]
-      } else {
-        try {
-          $artsResp = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$($cand.id)/artifacts?per_page=20" -Token $Token
-          $artsByRunId["$($cand.id)"] = $artsResp
-        } catch {
-          $artsByRunId["$($cand.id)"] = $null
-        }
-      }
-      if ($null -eq $artsResp -or $null -eq $artsResp.artifacts) { continue }
-      $liveArts = @($artsResp.artifacts | Where-Object { -not $_.expired })
-
-      if ($wantApk -and $null -eq $chosenApkArt) {
-        $scoredApk = @(
-          $liveArts |
-            ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } |
-            Where-Object { $_.score -gt 0 } |
-            Sort-Object -Property score -Descending
-        )
-        if ($scoredApk.Count -gt 0) {
-          $chosenApkRun = $cand
-          $chosenApkArt = $scoredApk[0].art
-        }
-      }
-      if ($wantWin -and $null -eq $chosenWinArt) {
-        $scoredWin = @(
-          $liveArts |
-            ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-WinArtifact $_.name $repo) } } |
-            Where-Object { $_.score -gt 0 } |
-            Sort-Object -Property score -Descending
-        )
-        if ($scoredWin.Count -gt 0) {
-          $chosenWinRun = $cand
-          $chosenWinArt = $scoredWin[0].art
-        }
-      }
-      if (($null -ne $chosenApkArt -or -not $wantApk) -and ($null -ne $chosenWinArt -or -not $wantWin)) {
-        break
-      }
-    }
 
     # --- Android APK entry ---
     if ($wantApk) {
-      if ($null -eq $chosenApkArt) {
-        if ($entry.status -eq "IDLE") { $entry.detail = "No active APK artifact" }
+      $orderedApk = New-Object System.Collections.Generic.List[object]
+      $apkFallback = New-Object System.Collections.Generic.List[object]
+      foreach ($k in $wfOrder) {
+        $runsArr = @($wfGroups[$k].ToArray())
+        if ($runsArr.Count -eq 0) { continue }
+        $desc = "$($runsArr[0].name) $($runsArr[0].path)".ToLowerInvariant()
+        $isAndWf = ($desc -match '(?:^|[^a-z0-9])(android|apk)(?:$|[^a-z0-9])')
+        $isNonAndWf = (-not $isAndWf) -and ($desc -match '(?:^|[^a-z0-9])(windows|win32|win64|winx64|winx86|winarm|exe|exes|executable|executables|desktop|macos|darwin|osx|linux|ubuntu|ios|pages[-_ ]?build[-_ ]?deployment|codeql|dependabot)(?:$|[^a-z0-9])')
+        if (-not $isNonAndWf) {
+          $wrap = @{ runs = $runsArr; isAndroid = $isAndWf }
+          if ($isAndWf) { $orderedApk.Add($wrap) } else { $apkFallback.Add($wrap) }
+        }
+      }
+      foreach ($fb in $apkFallback) { $orderedApk.Add($fb) }
+      if ($orderedApk.Count -eq 0) {
+        $entry.detail = "No Android APK workflow"
         $results.Add($entry)
       } else {
-        $entry.run = "#$($chosenApkRun.run_number)"
-        $entry.artId = "$($chosenApkArt.id)"
-        $cacheKey = "$repo|$($chosenApkArt.id)"
-        $apkPath = ""
-        $apkSha = ""
-        $pkgName = ""
-        if ($ArtifactCache.ContainsKey($cacheKey)) {
-          $c = $ArtifactCache[$cacheKey]
-          if ($c.apkPath -and (Test-Path $c.apkPath)) {
-            $apkPath = $c.apkPath
-            $apkSha = $c.sha
-            $pkgName = $c.pkg
-          }
-        }
-        $apkFailed = $false
-        if (-not $apkPath) {
-          if ($OnProgress) { & $OnProgress "Downloading $($chosenApkArt.name) ($repo)..." ($i) ($allRepos.Count) }
-          $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
-          $zipPath = Join-Path $tmpDir "artifact.zip"
-          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-          try {
-            Invoke-WebRequest -Uri $chosenApkArt.archive_download_url -TimeoutSec 90 -Headers @{
-              "Accept"        = "application/vnd.github+json"
-              "Authorization" = "Bearer $Token"
-              "User-Agent"    = "ArchiveWatcher-Windows/1.2"
-            } -OutFile $zipPath -UseBasicParsing
-            $extractDir = Join-Path $tmpDir "out"
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-            $bestApk = Pick-BestApk -Folder $extractDir -Abi $preferredAbi
-            if ($bestApk) {
-              $safeRepo = $repo -replace '[/\\:]', '_'
-              $apkName = "${safeRepo}_run$($chosenApkRun.run_number)_$([IO.Path]::GetFileName($bestApk))"
-              $apkPath = Join-Path $OutDir $apkName
-              Copy-Item -Path $bestApk -Destination $apkPath -Force
-              $apkSha = Get-FileSha256Lower $apkPath
-              $pkgName = Read-ApkPackageName $apkPath
-              $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
-              Save-JsonMap $ArtifactCacheFile $ArtifactCache
+        $chosenGroup = $null
+        foreach ($grp in $orderedApk) {
+          $passRuns = @($grp.runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
+          foreach ($pr in $passRuns) {
+            $rid = "$($pr.id)"
+            if (-not $artsByRunId.ContainsKey($rid)) {
+              try { $artsByRunId[$rid] = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$rid/artifacts?per_page=30" -Token $Token }
+              catch { $artsByRunId[$rid] = $null }
             }
-          } catch {
-            $entry.status = "FAILED"
-            $entry.detail = "APK download failed"
-            $apkFailed = $true
-          } finally {
-            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            $ar = $artsByRunId[$rid]
+            if ($null -ne $ar -and $null -ne $ar.artifacts) {
+              $sc = @($ar.artifacts | Where-Object { -not $_.expired } | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } | Where-Object { $_.score -gt 0 })
+              if ($sc.Count -gt 0) { $chosenGroup = $grp; break }
+            }
+          }
+          if ($null -ne $chosenGroup) { break }
+        }
+        if ($null -eq $chosenGroup) { $chosenGroup = $orderedApk[0] }
+        $activeAndroid = $null
+        foreach ($grp in $orderedApk) {
+          if ($grp.isAndroid -and $grp.runs[0].status -ne "completed") {
+            $activeAndroid = $grp.runs[0]; break
           }
         }
-        if (-not $apkFailed) {
-          if (-not $apkPath -or -not (Test-Path $apkPath)) {
-            if ($entry.status -eq "IDLE") { $entry.detail = "No .apk inside artifact" }
+        $apkLatest = if ($null -ne $activeAndroid) { $activeAndroid } else { $chosenGroup.runs[0] }
+        $entry.run = "#$($apkLatest.run_number)"
+        if ($apkLatest.status -ne "completed") {
+          $entry.status = "BUILDING"
+          $entry.detail = "$($apkLatest.head_branch) | $($apkLatest.status) (downloads paused)"
+          $results.Add($entry)
+        } elseif ($apkLatest.conclusion -ne "success") {
+          $entry.status = "FAILED"
+          $entry.detail = "$($apkLatest.head_branch) | $($apkLatest.conclusion)"
+          $results.Add($entry)
+        } else {
+          $chosenApkRun = $null; $chosenApkArt = $null
+          foreach ($cand in @($chosenGroup.runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" })) {
+            $rid = "$($cand.id)"
+            if (-not $artsByRunId.ContainsKey($rid)) {
+              try { $artsByRunId[$rid] = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$rid/artifacts?per_page=30" -Token $Token }
+              catch { $artsByRunId[$rid] = $null }
+            }
+            $ar = $artsByRunId[$rid]
+            if ($null -eq $ar -or $null -eq $ar.artifacts) { continue }
+            $scoredApk = @(
+              $ar.artifacts | Where-Object { -not $_.expired } |
+                ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-Artifact $_.name $repo) } } |
+                Where-Object { $_.score -gt 0 } |
+                Sort-Object -Property score -Descending
+            )
+            if ($scoredApk.Count -gt 0) { $chosenApkRun = $cand; $chosenApkArt = $scoredApk[0].art; break }
+          }
+          if ($null -eq $chosenApkArt) {
+            $entry.detail = "No active APK artifact"
+            $results.Add($entry)
           } else {
-            if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
-            $entry.apkPath = $apkPath
-            $entry.sha = $apkSha
-            $entry.pkg = $pkgName
-            $cmp = Compare-BuildWithDevices -Repo $repo -Pkg $pkgName -ApkSha $apkSha -Adb $Adb -TargetDevices $adbTargets -InstalledDb $InstalledDb
-            if ($entry.status -ne "BUILDING") {
-              $entry.status = $cmp.status
+            $entry.run = "#$($chosenApkRun.run_number)"
+            $entry.artId = "$($chosenApkArt.id)"
+            $cacheKey = "$repo|$($chosenApkArt.id)"
+            $apkPath = ""; $apkSha = ""; $pkgName = ""
+            if ($ArtifactCache.ContainsKey($cacheKey)) {
+              $c = $ArtifactCache[$cacheKey]
+              if ($c.apkPath -and (Test-Path $c.apkPath)) {
+                $apkPath = $c.apkPath; $apkSha = $c.sha; $pkgName = $c.pkg
+              }
             }
-            $entry.detail = $cmp.detail
-            $entry.targets = $cmp.targets
+            $apkFailed = $false
+            if (-not $apkPath) {
+              if ($OnProgress) { & $OnProgress "Downloading $($chosenApkArt.name) ($repo)..." ($i) ($allRepos.Count) }
+              $tmpDir = Join-Path $CacheDir ("tmp_" + [Guid]::NewGuid().ToString("N"))
+              $zipPath = Join-Path $tmpDir "artifact.zip"
+              New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+              try {
+                Invoke-WebRequest -Uri $chosenApkArt.archive_download_url -TimeoutSec 90 -Headers @{
+                  "Accept"        = "application/vnd.github+json"
+                  "Authorization" = "Bearer $Token"
+                  "User-Agent"    = "ArchiveWatcher-Windows/1.2"
+                } -OutFile $zipPath -UseBasicParsing
+                $extractDir = Join-Path $tmpDir "out"
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+                $bestApk = Pick-BestApk -Folder $extractDir -Abi $preferredAbi
+                if ($bestApk) {
+                  $safeRepo = $repo -replace '[/\\:]', '_'
+                  $apkName = "${safeRepo}_r$($chosenApkRun.run_number)_a$($chosenApkArt.id)_$([IO.Path]::GetFileName($bestApk))"
+                  $apkPath = Join-Path $OutDir $apkName
+                  Copy-Item -Path $bestApk -Destination $apkPath -Force
+                  $apkSha = Get-FileSha256Lower $apkPath
+                  $pkgName = Read-ApkPackageName $apkPath
+                  $ArtifactCache[$cacheKey] = @{ apkPath = $apkPath; sha = $apkSha; pkg = $pkgName }
+                  Save-JsonMap $ArtifactCacheFile $ArtifactCache
+                }
+              } catch {
+                $entry.status = "FAILED"
+                $entry.detail = "APK download failed"
+                $apkFailed = $true
+              } finally {
+                Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            if (-not $apkFailed) {
+              if (-not $apkPath -or -not (Test-Path $apkPath)) {
+                $entry.detail = "No .apk inside artifact"
+              } else {
+                if (-not $pkgName) { $pkgName = Read-ApkPackageName $apkPath }
+                $entry.apkPath = $apkPath
+                $entry.sha = $apkSha
+                $entry.pkg = $pkgName
+                $cmp = Compare-BuildWithDevices -Repo $repo -Pkg $pkgName -ApkSha $apkSha -Adb $Adb -TargetDevices $adbTargets -InstalledDb $InstalledDb
+                $entry.status = $cmp.status
+                $entry.detail = $cmp.detail
+                $entry.targets = $cmp.targets
+              }
+            }
+            $results.Add($entry)
           }
         }
-        $results.Add($entry)
       }
     }
 
     # --- Windows EXE entry ---
     if ($wantWin) {
       $installDir = Get-WinRepoInstallDir $repo
-      if ($null -eq $chosenWinArt) {
+      $orderedWin = New-Object System.Collections.Generic.List[object]
+      $winFallback = New-Object System.Collections.Generic.List[object]
+      foreach ($k in $wfOrder) {
+        $runsArr = @($wfGroups[$k].ToArray())
+        if ($runsArr.Count -eq 0) { continue }
+        $desc = "$($runsArr[0].name) $($runsArr[0].path)".ToLowerInvariant()
+        $isWinWf = ($desc -notmatch '(?:^|[^a-z0-9])(android|apk|aab|macos|darwin|osx|linux|ubuntu|ios)(?:$|[^a-z0-9])') -and ($desc -match '(?:^|[^a-z0-9])(windows|win32|win64|winx64|winx86|winarm|exe|exes|executable|executables|desktop)(?:$|[^a-z0-9])')
+        $isNonWinWf = (-not $isWinWf) -and ($desc -match '(?:^|[^a-z0-9])(android|apk|aab|macos|darwin|osx|linux|ubuntu|ios|pages[-_ ]?build[-_ ]?deployment|codeql|dependabot)(?:$|[^a-z0-9])')
+        if (-not $isNonWinWf) {
+          $wrap = @{ runs = $runsArr; isWindows = $isWinWf }
+          if ($isWinWf) { $orderedWin.Add($wrap) } else { $winFallback.Add($wrap) }
+        }
+      }
+      foreach ($fb in $winFallback) { $orderedWin.Add($fb) }
+      $chosenWinGroup = $null
+      foreach ($grp in $orderedWin) {
+        $passRuns = @($grp.runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" } | Select-Object -First 2)
+        foreach ($pr in $passRuns) {
+          $rid = "$($pr.id)"
+          if (-not $artsByRunId.ContainsKey($rid)) {
+            try { $artsByRunId[$rid] = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$rid/artifacts?per_page=30" -Token $Token }
+            catch { $artsByRunId[$rid] = $null }
+          }
+          $ar = $artsByRunId[$rid]
+          if ($null -ne $ar -and $null -ne $ar.artifacts) {
+            $sc = @($ar.artifacts | Where-Object { -not $_.expired } | ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-WinArtifact $_.name $repo) } } | Where-Object { $_.score -gt 0 })
+            if ($sc.Count -gt 0) { $chosenWinGroup = $grp; break }
+          }
+        }
+        if ($null -ne $chosenWinGroup) { break }
+      }
+      if ($null -eq $chosenWinGroup) {
+        foreach ($grp in $orderedWin) {
+          if ($grp.isWindows) { $chosenWinGroup = $grp; break }
+        }
+      }
+      $activeWin = $null
+      foreach ($grp in $orderedWin) {
+        if ($grp.isWindows -and $grp.runs[0].status -ne "completed") { $activeWin = $grp.runs[0]; break }
+      }
+      if ($null -eq $chosenWinGroup -and $null -eq $activeWin) {
         if ($winListed) {
           $results.Add(@{
-            repo = $repo; kind = "exe"; run = "#$($latest.run_number)"; status = $latestStatus;
-            detail = if ($latestStatus -eq "IDLE") { "No active .exe artifact" } else { $latestDetail };
+            repo = $repo; kind = "exe"; run = ""; status = "IDLE"; detail = "No active .exe workflow";
             pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0; targets = @()
           })
         }
       } else {
-        $winEntry = @{
-          repo       = $repo
-          kind       = "exe"
-          run        = "#$($chosenWinRun.run_number)"
-          status     = $latestStatus
-          detail     = $latestDetail
-          pkg        = ""
-          sha        = ""
-          artId      = "$($chosenWinArt.id)"
-          apkPath    = ""
-          stageDir   = ""
-          installDir = $installDir
-          exeCount   = 0
-          targets    = @()
-        }
-        $winCacheKey = "$repo|win|$($chosenWinArt.id)"
-        $stageDir = ""
-        $exeSha = ""
-        $exeCount = 0
-        if ($ArtifactCache.ContainsKey($winCacheKey)) {
-          $wc = $ArtifactCache[$winCacheKey]
-          if ($wc.stageDir -and (Test-Path $wc.stageDir)) {
-            $checkDigest = Get-FolderExeDigest -Folder $wc.stageDir
-            if ($checkDigest.files.Count -gt 0) {
-              $stageDir = $wc.stageDir
-              $exeSha = $checkDigest.sha
-              $exeCount = $checkDigest.files.Count
+        $winLatest = if ($null -ne $activeWin) { $activeWin } else { $chosenWinGroup.runs[0] }
+        if ($winLatest.status -ne "completed") {
+          $results.Add(@{
+            repo = $repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "BUILDING"; detail = "$($winLatest.head_branch) | $($winLatest.status) (downloads paused)";
+            pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0; targets = @()
+          })
+        } elseif ($winLatest.conclusion -ne "success") {
+          $results.Add(@{
+            repo = $repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "FAILED"; detail = "$($winLatest.head_branch) | $($winLatest.conclusion)";
+            pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0; targets = @()
+          })
+        } else {
+          $chosenWinRun = $null; $chosenWinArt = $null
+          foreach ($cand in @($chosenWinGroup.runs | Where-Object { $_.status -eq "completed" -and $_.conclusion -eq "success" })) {
+            $rid = "$($cand.id)"
+            if (-not $artsByRunId.ContainsKey($rid)) {
+              try { $artsByRunId[$rid] = Invoke-GitHubApi -PathOrUrl "/repos/$repo/actions/runs/$rid/artifacts?per_page=30" -Token $Token }
+              catch { $artsByRunId[$rid] = $null }
             }
+            $ar = $artsByRunId[$rid]
+            if ($null -eq $ar -or $null -eq $ar.artifacts) { continue }
+            $scoredWin = @(
+              $ar.artifacts | Where-Object { -not $_.expired } |
+                ForEach-Object { [pscustomobject]@{ art = $_; score = (Score-WinArtifact $_.name $repo) } } |
+                Where-Object { $_.score -gt 0 } |
+                Sort-Object -Property score -Descending
+            )
+            if ($scoredWin.Count -gt 0) { $chosenWinRun = $cand; $chosenWinArt = $scoredWin[0].art; break }
           }
-        }
-        $winFailed = $false
-        if (-not $stageDir) {
-          if ($OnProgress) { & $OnProgress "Downloading EXE $($chosenWinArt.name) ($repo)..." ($i) ($allRepos.Count) }
-          $tmpDir = Join-Path $CacheDir ("tmpw_" + [Guid]::NewGuid().ToString("N"))
-          $zipPath = Join-Path $tmpDir "win_artifact.zip"
-          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
-          try {
-            Invoke-WebRequest -Uri $chosenWinArt.archive_download_url -TimeoutSec 90 -Headers @{
-              "Accept"        = "application/vnd.github+json"
-              "Authorization" = "Bearer $Token"
-              "User-Agent"    = "ArchiveWatcher-Windows/1.2"
-            } -OutFile $zipPath -UseBasicParsing
-            $extractDir = Join-Path $tmpDir "out"
-            [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
-            $foundExes = @(Get-ChildItem -Path $extractDir -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue)
-            if ($foundExes.Count -gt 0) {
-              $safeRepo = $repo -replace '[/\\:]', '_'
-              $stageDir = Join-Path $OutDir "win_${safeRepo}_run$($chosenWinRun.run_number)"
-              if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
-              New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-              foreach ($ef in $foundExes) {
-                Copy-Item -Path $ef.FullName -Destination (Join-Path $stageDir $ef.Name) -Force
-              }
-              $digest = Get-FolderExeDigest -Folder $stageDir
-              $exeSha = $digest.sha
-              $exeCount = $digest.files.Count
-              $ArtifactCache[$winCacheKey] = @{ stageDir = $stageDir; sha = $exeSha; exeCount = $exeCount }
-              Save-JsonMap $ArtifactCacheFile $ArtifactCache
-            }
-          } catch {
-            $winEntry.status = "FAILED"
-            $winEntry.detail = "EXE download failed"
-            $winFailed = $true
-          } finally {
-            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
-          }
-        }
-        if (-not $winFailed) {
-          if (-not $stageDir -or $exeCount -eq 0) {
+          if ($null -eq $chosenWinArt) {
             if ($winListed) {
-              $winEntry.detail = "No .exe inside artifact"
-              $results.Add($winEntry)
+              $results.Add(@{
+                repo = $repo; kind = "exe"; run = "#$($winLatest.run_number)"; status = "IDLE"; detail = "No active .exe artifact";
+                pkg = ""; sha = ""; artId = ""; apkPath = ""; stageDir = ""; installDir = $installDir; exeCount = 0; targets = @()
+              })
             }
           } else {
-            $winEntry.stageDir = $stageDir
-            $winEntry.sha = $exeSha
-            $winEntry.exeCount = $exeCount
-            $wcmp = Compare-WinBuildWithDevice -Repo $repo -ExeSha $exeSha -ExeCount $exeCount -WinSelected $winSelected
-            if ($winEntry.status -ne "BUILDING") {
-              $winEntry.status = $wcmp.status
+            $winEntry = @{
+              repo       = $repo
+              kind       = "exe"
+              run        = "#$($chosenWinRun.run_number)"
+              status     = "IDLE"
+              detail     = ""
+              pkg        = ""
+              sha        = ""
+              artId      = "$($chosenWinArt.id)"
+              apkPath    = ""
+              stageDir   = ""
+              installDir = $installDir
+              exeCount   = 0
+              targets    = @()
             }
-            $winEntry.detail = $wcmp.detail
-            $results.Add($winEntry)
+            $winCacheKey = "$repo|win|$($chosenWinArt.id)"
+            $stageDir = ""; $exeSha = ""; $exeCount = 0
+            if ($ArtifactCache.ContainsKey($winCacheKey)) {
+              $wc = $ArtifactCache[$winCacheKey]
+              if ($wc.stageDir -and (Test-Path $wc.stageDir)) {
+                $checkDigest = Get-FolderExeDigest -Folder $wc.stageDir
+                if ($checkDigest.files.Count -gt 0) {
+                  $stageDir = $wc.stageDir; $exeSha = $checkDigest.sha; $exeCount = $checkDigest.files.Count
+                }
+              }
+            }
+            $winFailed = $false
+            if (-not $stageDir) {
+              if ($OnProgress) { & $OnProgress "Downloading EXE $($chosenWinArt.name) ($repo)..." ($i) ($allRepos.Count) }
+              $tmpDir = Join-Path $CacheDir ("tmpw_" + [Guid]::NewGuid().ToString("N"))
+              $zipPath = Join-Path $tmpDir "win_artifact.zip"
+              New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+              try {
+                Invoke-WebRequest -Uri $chosenWinArt.archive_download_url -TimeoutSec 90 -Headers @{
+                  "Accept"        = "application/vnd.github+json"
+                  "Authorization" = "Bearer $Token"
+                  "User-Agent"    = "ArchiveWatcher-Windows/1.2"
+                } -OutFile $zipPath -UseBasicParsing
+                $extractDir = Join-Path $tmpDir "out"
+                [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+                $foundExes = @(Get-ChildItem -Path $extractDir -Recurse -File -Filter "*.exe" -ErrorAction SilentlyContinue)
+                if ($foundExes.Count -gt 0) {
+                  $safeRepo = $repo -replace '[/\\:]', '_'
+                  $stageDir = Join-Path $OutDir "win_${safeRepo}_r$($chosenWinRun.run_number)_a$($chosenWinArt.id)"
+                  if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
+                  New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+                  foreach ($ef in $foundExes) {
+                    Copy-Item -Path $ef.FullName -Destination (Join-Path $stageDir $ef.Name) -Force
+                  }
+                  $digest = Get-FolderExeDigest -Folder $stageDir
+                  $exeSha = $digest.sha; $exeCount = $digest.files.Count
+                  $ArtifactCache[$winCacheKey] = @{ stageDir = $stageDir; sha = $exeSha; exeCount = $exeCount }
+                  Save-JsonMap $ArtifactCacheFile $ArtifactCache
+                }
+              } catch {
+                $winEntry.status = "FAILED"
+                $winEntry.detail = "EXE download failed"
+                $winFailed = $true
+              } finally {
+                Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+              }
+            }
+            if (-not $winFailed) {
+              if (-not $stageDir -or $exeCount -eq 0) {
+                if ($winListed) {
+                  $winEntry.detail = "No .exe inside artifact"
+                  $results.Add($winEntry)
+                }
+              } else {
+                $winEntry.stageDir = $stageDir
+                $winEntry.sha = $exeSha
+                $winEntry.exeCount = $exeCount
+                $wcmp = Compare-WinBuildWithDevice -Repo $repo -ExeSha $exeSha -ExeCount $exeCount -WinSelected $winSelected
+                $winEntry.status = $wcmp.status
+                $winEntry.detail = $wcmp.detail
+                $results.Add($winEntry)
+              }
+            } else {
+              $results.Add($winEntry)
+            }
           }
-        } else {
-          $results.Add($winEntry)
         }
       }
     }
@@ -1521,6 +1602,7 @@ function Render-Builds {
 }
 
 function Refresh-DeviceList {
+  if ($null -eq $script:KnownDeviceSerials) { $script:KnownDeviceSerials = @{} }
   $prevChecked = @{}
   foreach ($d in @(Get-CheckedDevices)) {
     if ($null -ne $d -and $d.serial) { $prevChecked[$d.serial] = $true }
@@ -1537,7 +1619,9 @@ function Refresh-DeviceList {
     $DevEmptyLabel.Visible = $false
     for ($i = 0; $i -lt $script:Devices.Count; $i++) {
       $d = $script:Devices[$i]
-      $isChecked = if ($firstLoad) { $true } else { $prevChecked.ContainsKey($d.serial) }
+      $isNewDevice = -not $script:KnownDeviceSerials.ContainsKey($d.serial)
+      $script:KnownDeviceSerials[$d.serial] = $true
+      $isChecked = if ($firstLoad -or $isNewDevice) { $true } else { $prevChecked.ContainsKey($d.serial) }
       if ($Device -and $d.serial -eq $Device) { $isChecked = $true }
       $itemLabel = if (-not [string]::IsNullOrWhiteSpace([string]$d.label)) { [string]$d.label } else { [string]$d.serial }
       [void]$DevList.Items.Add($itemLabel, $isChecked)
@@ -1857,7 +1941,12 @@ function Show-SettingsDialog {
   $dlg.AcceptButton = $btnSave
   $dlg.CancelButton = $btnCancel
   $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblHint, $lblErr, $btnSave, $btnCancel))
-  [void]$dlg.ShowDialog($Form)
+  $res = $dlg.ShowDialog($Form)
+  if ($res -eq [System.Windows.Forms.DialogResult]::OK -and -not [string]::IsNullOrWhiteSpace($script:Token)) {
+    $Form.BeginInvoke([Action]{
+      try { Run-Sync } catch { Set-Status "Sync failed: $($_.Exception.Message)" }
+    }) | Out-Null
+  }
 }
 
 function Run-Sync {
@@ -1996,23 +2085,25 @@ $BtnInstallAll.Add_Click({
 })
 
 $Form.Add_Shown({
-  Refresh-DeviceList
-  if ($script:Builds.Count -gt 0) {
-    Render-Builds
-    $savedNote = if ($script:SavedBuildsAt) { " from $($script:SavedBuildsAt)" } else { "" }
-    Set-Status "Restored $($script:Builds.Count) saved build(s)$savedNote."
-  }
-  if ($script:Token) {
-    Set-Status "Auto-syncing GitHub Actions builds..."
-    [System.Windows.Forms.Application]::DoEvents()
-    try {
-      Run-Sync
-    } catch {
-      Set-Status "Sync failed: $($_.Exception.Message)"
+  $Form.BeginInvoke([Action]{
+    Refresh-DeviceList
+    if ($script:Builds.Count -gt 0) {
+      Render-Builds
+      $savedNote = if ($script:SavedBuildsAt) { " from $($script:SavedBuildsAt)" } else { "" }
+      Set-Status "Restored $($script:Builds.Count) saved build(s)$savedNote."
     }
-  } elseif ($script:Builds.Count -eq 0) {
-    Set-Status "Click Settings to save your GitHub token, then Sync Builds."
-  }
+    if ($script:Token) {
+      Set-Status "Auto-syncing GitHub Actions builds..."
+      [System.Windows.Forms.Application]::DoEvents()
+      try {
+        Run-Sync
+      } catch {
+        Set-Status "Sync failed: $($_.Exception.Message)"
+      }
+    } elseif ($script:Builds.Count -eq 0) {
+      Set-Status "Click Settings to save your GitHub token, then Sync Builds."
+    }
+  }) | Out-Null
 })
 
 [void]$Form.ShowDialog()
