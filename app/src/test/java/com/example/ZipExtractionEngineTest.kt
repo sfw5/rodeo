@@ -673,6 +673,8 @@ class ZipExtractionEngineTest {
     // Config load should recover token from external backup
     val recoveredCfg = WidgetSyncEngine.loadConfig(context)
     assertEquals("ghp_testToken12345", recoveredCfg.githubToken)
+    assertFalse(recoveredCfg.autoDownloadEnabled)
+    assertFalse(recoveredCfg.autoInstallEnabled)
   }
 
   @Test

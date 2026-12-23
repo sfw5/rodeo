@@ -136,8 +136,8 @@ data class WidgetConfig(
   val githubToken: String = "",
   val notificationsEnabled: Boolean = true,
   val autoWatchEnabled: Boolean = false,
-  val autoDownloadEnabled: Boolean = true,
-  val autoInstallEnabled: Boolean = true,
+  val autoDownloadEnabled: Boolean = false,
+  val autoInstallEnabled: Boolean = false,
   val pollIntervalSeconds: Int = 30,
 )
 
@@ -273,8 +273,8 @@ object WidgetSyncEngine {
       githubToken = storedToken,
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFS, true),
       autoWatchEnabled = prefs.getBoolean(KEY_AUTO_WATCH, false),
-      autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
-      autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
+      autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, false),
+      autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, false),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
     )
   }
@@ -321,8 +321,8 @@ object WidgetSyncEngine {
           put("repos", prefs.getString(KEY_REPOS, ""))
           put("notifs", prefs.getBoolean(KEY_NOTIFS, true))
           put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, false))
-          put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, true))
-          put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, true))
+          put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, false))
+          put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, false))
           put("pollInterval", prefs.getInt(KEY_POLL_INTERVAL, 30))
         }
       configFile.writeText(json.toString(), Charsets.UTF_8)
