@@ -79,17 +79,18 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
 
       else -> {
         WidgetSyncEngine.clearPendingInstall(appCtx)
-        val compat =
-          apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }?.let {
-            ApkPackageInstaller.checkInstallCompatibility(appCtx, it)
-          }
+        val apkFile = apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
+        val compat = apkFile?.let { ApkPackageInstaller.checkInstallCompatibility(appCtx, it) }
+        val isSigConflict =
+          compat is InstallCompatibility.SignatureMismatch ||
+            status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+            statusMsg.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+            statusMsg.contains("SIGNATURES", ignoreCase = true)
         val friendly =
           when {
             compat is InstallCompatibility.SignatureMismatch -> compat.message
             compat is InstallCompatibility.VersionDowngrade -> compat.message
-            status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
-              statusMsg.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
-              statusMsg.contains("SIGNATURES", ignoreCase = true) ->
+            isSigConflict ->
               "Cannot overwrite $repoLabel because the installed app uses a different signing key. Uninstall once to switch keys so future updates overwrite in place."
             statusMsg.contains("VERSION_DOWNGRADE", ignoreCase = true) ->
               "Cannot overwrite $repoLabel with an older versionCode ($statusMsg)."
@@ -100,7 +101,21 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             else ->
               "Update failed for $repoLabel (code $status)."
           }
-        WidgetSyncEngine.notifyInstallFailure(repoLabel, friendly)
+        val resolvedPkg =
+          (compat as? InstallCompatibility.SignatureMismatch)?.packageName
+            ?: pkgName.ifBlank { apkFile?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }.orEmpty() }
+        if (isSigConflict && apkFile != null && resolvedPkg.isNotBlank()) {
+          WidgetSyncEngine.notifySignatureMismatch(
+            repoSlug = repoLabel,
+            packageName = resolvedPkg,
+            apkPath = apkFile.absolutePath,
+            installedCertPrefix = (compat as? InstallCompatibility.SignatureMismatch)?.installedCertPrefix.orEmpty(),
+            apkCertPrefix = (compat as? InstallCompatibility.SignatureMismatch)?.apkCertPrefix.orEmpty(),
+            message = friendly,
+          )
+        } else {
+          WidgetSyncEngine.notifyInstallFailure(repoLabel, friendly)
+        }
         Handler(Looper.getMainLooper()).post {
           Toast.makeText(appCtx, friendly, Toast.LENGTH_LONG).show()
         }

@@ -31,6 +31,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class SignatureMismatchPrompt(
+  val repoSlug: String,
+  val packageName: String,
+  val apkFile: File,
+  val installedCertPrefix: String,
+  val apkCertPrefix: String,
+  val message: String,
+)
+
 data class ZipUiState(
   val usedZips: List<UsedZipEntry> = emptyList(),
   val isLoadingFiles: Boolean = false,
@@ -43,6 +52,7 @@ data class ZipUiState(
   val tokenStatusValid: Boolean? = null,
   val isInstallingAll: Boolean = false,
   val lastInstallConfirmation: InstallConfirmation? = null,
+  val pendingSignatureMismatch: SignatureMismatchPrompt? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -56,6 +66,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
   private var pendingInstallAfterPermission: File? = null
+  private var pendingReinstallAfterUninstall: SignatureMismatchPrompt? = null
   private val pendingInstallQueue = ArrayDeque<File>()
   private var isInstallerSessionOpen = false
   private var pendingSyncOnOpen = true
@@ -119,6 +130,28 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             isInstallerSessionOpen = false
             emitMessage(event.message)
             launchNextQueuedInstall(_uiState.value.widgetSnapshot)
+          }
+
+          is AssistantEvent.InstallSignatureMismatch -> {
+            isInstallerSessionOpen = false
+            val file = File(event.apkPath)
+            if (file.exists()) {
+              _uiState.update {
+                it.copy(
+                  pendingSignatureMismatch =
+                    SignatureMismatchPrompt(
+                      repoSlug = event.repoSlug,
+                      packageName = event.packageName,
+                      apkFile = file,
+                      installedCertPrefix = event.installedCertPrefix,
+                      apkCertPrefix = event.apkCertPrefix,
+                      message = event.message,
+                    ),
+                )
+              }
+            } else {
+              emitMessage(event.message)
+            }
           }
         }
       }
@@ -193,6 +226,24 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+
+    val pendingUninstallReinstall = pendingReinstallAfterUninstall
+    if (pendingUninstallReinstall != null) {
+      val stillInstalled =
+        ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
+      if (!stillInstalled) {
+        pendingReinstallAfterUninstall = null
+        if (pendingUninstallReinstall.apkFile.exists()) {
+          emitMessage("Old app removed — installing ${pendingUninstallReinstall.repoSlug}…")
+          enqueueOrLaunchInstall(pendingUninstallReinstall.apkFile)
+        } else {
+          emitMessage("APK file missing — tap Sync to download again")
+        }
+      } else {
+        // User cancelled uninstall dialog; clear so we don't loop unexpectedly
+        pendingReinstallAfterUninstall = null
+      }
+    }
 
     val pending = pendingInstallAfterPermission
     if (canInstallNow && pending != null) {
@@ -312,12 +363,46 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           ApkPackageInstaller.openUnknownSourcesSettings(appContext)
         }
 
+        is InstallLaunchResult.SignatureMismatch -> {
+          WidgetSyncEngine.clearPendingInstall(appContext)
+          isInstallerSessionOpen = false
+          _uiState.update {
+            it.copy(
+              pendingSignatureMismatch =
+                SignatureMismatchPrompt(
+                  repoSlug = result.repoLabel,
+                  packageName = result.packageName,
+                  apkFile = result.apkFile,
+                  installedCertPrefix = result.installedCertPrefix,
+                  apkCertPrefix = result.apkCertPrefix,
+                  message = result.message,
+                ),
+            )
+          }
+        }
+
         is InstallLaunchResult.Error -> {
           WidgetSyncEngine.clearPendingInstall(appContext)
           isInstallerSessionOpen = false
           emitMessage(result.message)
         }
       }
+    }
+  }
+
+  fun dismissSignatureMismatch() {
+    _uiState.update { it.copy(pendingSignatureMismatch = null) }
+  }
+
+  fun confirmUninstallAndReinstall() {
+    val prompt = _uiState.value.pendingSignatureMismatch ?: return
+    _uiState.update { it.copy(pendingSignatureMismatch = null) }
+    pendingReinstallAfterUninstall = prompt
+    runCatching {
+      appContext.startActivity(ApkPackageInstaller.buildUninstallIntent(prompt.packageName))
+    }.onFailure { err ->
+      pendingReinstallAfterUninstall = null
+      emitMessage(err.message ?: "Could not open Android uninstall prompt")
     }
   }
 

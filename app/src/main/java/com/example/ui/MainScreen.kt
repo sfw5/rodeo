@@ -12,8 +12,10 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -21,6 +23,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -132,6 +135,47 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onMessage = viewModel::emitMessage,
           )
       }
+    }
+
+    state.pendingSignatureMismatch?.let { mismatch ->
+      val isSelf = mismatch.packageName == context.packageName
+      val keySummary =
+        if (mismatch.installedCertPrefix.isNotBlank() && mismatch.apkCertPrefix.isNotBlank()) {
+          "\n\nInstalled key: ${mismatch.installedCertPrefix}\nNew APK key: ${mismatch.apkCertPrefix}"
+        } else {
+          ""
+        }
+      val selfWarning =
+        if (isSelf) {
+          "\n\nNote: This is Archive Watcher itself. Android clears app data on uninstall, so copy your GitHub token before continuing."
+        } else {
+          "\n\nAndroid requires uninstalling the old copy once to switch signing keys (its old app data will be cleared). Afterward, Archive Watcher will install the new APK automatically and future updates will overwrite in place."
+        }
+      AlertDialog(
+        onDismissRequest = viewModel::dismissSignatureMismatch,
+        title = { Text("Different Signing Key") },
+        text = {
+          Text(
+            "${mismatch.repoSlug} (${mismatch.packageName}) is currently installed with a different signing certificate.$keySummary$selfWarning",
+          )
+        },
+        dismissButton = {
+          TextButton(
+            onClick = viewModel::dismissSignatureMismatch,
+            modifier = Modifier.testTag("signature_mismatch_cancel_button"),
+          ) {
+            Text("Cancel")
+          }
+        },
+        confirmButton = {
+          Button(
+            onClick = viewModel::confirmUninstallAndReinstall,
+            modifier = Modifier.testTag("signature_mismatch_uninstall_button"),
+          ) {
+            Text("Uninstall & Reinstall")
+          }
+        },
+      )
     }
   }
 }

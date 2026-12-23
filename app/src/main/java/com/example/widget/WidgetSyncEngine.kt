@@ -192,6 +192,15 @@ sealed interface AssistantEvent {
     val repoSlug: String,
     val message: String,
   ) : AssistantEvent
+
+  data class InstallSignatureMismatch(
+    val repoSlug: String,
+    val packageName: String,
+    val apkPath: String,
+    val installedCertPrefix: String,
+    val apkCertPrefix: String,
+    val message: String,
+  ) : AssistantEvent
 }
 
 object WidgetSyncEngine {
@@ -321,34 +330,38 @@ object WidgetSyncEngine {
   fun restoreConfigAndTokenIfMissing(context: Context) {
     val appCtx = context.applicationContext
     val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    var token = normalizeToken(prefs.getString(KEY_TOKEN, "").orEmpty())
-    if (token.isBlank()) {
-      token = readTokenMirror(appCtx)
-    }
-    if (token.isBlank()) {
-      token = readExternalTokenBackup(appCtx)
-    }
-    if (token.isNotBlank()) {
-      prefs.edit().putString(KEY_TOKEN, normalizeToken(token)).commit()
-      writeTokenMirror(appCtx, normalizeToken(token))
-      writeExternalTokenBackup(appCtx, normalizeToken(token))
+    val currentToken = normalizeToken(prefs.getString(KEY_TOKEN, "").orEmpty())
+    val currentRepos = prefs.getString(KEY_REPOS, "").orEmpty()
+
+    if (currentToken.isBlank()) {
+      var restored = readTokenMirror(appCtx)
+      if (restored.isBlank()) {
+        restored = readExternalTokenBackup(appCtx)
+      }
+      if (restored.isBlank()) {
+        val configFile = File(getBackupDir(appCtx), EXTERNAL_CONFIG_BACKUP_NAME)
+        if (configFile.exists() && configFile.isFile) {
+          restored =
+            runCatching {
+              normalizeToken(JSONObject(configFile.readText(Charsets.UTF_8)).optString("token", ""))
+            }.getOrDefault("")
+        }
+      }
+      if (restored.isNotBlank()) {
+        prefs.edit().putString(KEY_TOKEN, restored).commit()
+        writeTokenMirror(appCtx, restored)
+        writeExternalTokenBackup(appCtx, restored)
+      }
     }
 
-    runCatching {
-      val dir = getBackupDir(appCtx)
-      val configFile = File(dir, EXTERNAL_CONFIG_BACKUP_NAME)
-      if (configFile.exists() && configFile.isFile) {
-        val json = JSONObject(configFile.readText(Charsets.UTF_8))
-        val savedToken = json.optString("token", "")
-        val savedRepos = json.optString("repos", "")
-        if (savedToken.isNotBlank() && prefs.getString(KEY_TOKEN, "").isNullOrBlank()) {
-          val cleanSaved = normalizeToken(savedToken)
-          prefs.edit().putString(KEY_TOKEN, cleanSaved).commit()
-          writeTokenMirror(appCtx, cleanSaved)
-          writeExternalTokenBackup(appCtx, cleanSaved)
-        }
-        if (savedRepos.isNotBlank() && prefs.getString(KEY_REPOS, "").isNullOrBlank()) {
-          prefs.edit().putString(KEY_REPOS, savedRepos).putBoolean(KEY_REPOS_SEEDED, true).commit()
+    if (currentRepos.isBlank()) {
+      runCatching {
+        val configFile = File(getBackupDir(appCtx), EXTERNAL_CONFIG_BACKUP_NAME)
+        if (configFile.exists() && configFile.isFile) {
+          val savedRepos = JSONObject(configFile.readText(Charsets.UTF_8)).optString("repos", "")
+          if (savedRepos.isNotBlank()) {
+            prefs.edit().putString(KEY_REPOS, savedRepos).putBoolean(KEY_REPOS_SEEDED, true).commit()
+          }
         }
       }
     }
@@ -384,12 +397,22 @@ object WidgetSyncEngine {
     return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 } ?: 0
   }
 
+  fun extractArtifactVariant(assetName: String): String {
+    val lower = assetName.trim().lowercase()
+    return when {
+      lower.contains("debug") && !lower.contains("release") -> "debug"
+      lower.contains("release") && !lower.contains("debug") -> "release"
+      else -> ""
+    }
+  }
+
   fun recordInstalledRun(
     context: Context,
     repoSlug: String,
     runNumber: Int,
     packageName: String,
     sha256: String = "",
+    assetName: String = "",
   ) {
     if (repoSlug.isBlank()) return
     val appCtx = context.applicationContext
@@ -397,15 +420,29 @@ object WidgetSyncEngine {
     val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
     val key = repoSlug.lowercase()
     val prev = root.optJSONObject(key)
+    val variant = extractArtifactVariant(assetName).ifBlank { prev?.optString("variant").orEmpty() }
     val obj =
       JSONObject().apply {
         put("runNumber", if (runNumber > 0) runNumber else (prev?.optInt("runNumber", 0) ?: 0))
         put("packageName", packageName.ifBlank { prev?.optString("packageName").orEmpty() })
         put("sha256", sha256.ifBlank { prev?.optString("sha256").orEmpty() })
+        if (variant.isNotBlank()) put("variant", variant)
         put("updatedAtMs", System.currentTimeMillis())
       }
     root.put(key, obj)
     prefs.edit().putString(KEY_INSTALLED_RUNS, root.toString()).commit()
+  }
+
+  private fun resolvePreferredVariant(
+    context: Context,
+    repoSlug: String,
+    existingAssetName: String = "",
+  ): String {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    val saved = root.optJSONObject(repoSlug.lowercase())?.optString("variant").orEmpty()
+    if (saved == "debug" || saved == "release") return saved
+    return extractArtifactVariant(existingAssetName)
   }
 
   fun resolveDeviceInstalledRun(
@@ -646,6 +683,7 @@ object WidgetSyncEngine {
               runNumber = installedRun,
               packageName = resolvedPkg,
               sha256 = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 },
+              assetName = item.assetName,
             )
             item.copy(
               stage = WidgetRepoStage.INSTALLED,
@@ -692,6 +730,26 @@ object WidgetSyncEngine {
 
   fun notifyInstallFailure(repoSlug: String, message: String) {
     _events.tryEmit(AssistantEvent.InstallNotCompleted(repoSlug, message))
+  }
+
+  fun notifySignatureMismatch(
+    repoSlug: String,
+    packageName: String,
+    apkPath: String,
+    installedCertPrefix: String,
+    apkCertPrefix: String,
+    message: String,
+  ) {
+    _events.tryEmit(
+      AssistantEvent.InstallSignatureMismatch(
+        repoSlug = repoSlug,
+        packageName = packageName,
+        apkPath = apkPath,
+        installedCertPrefix = installedCertPrefix,
+        apkCertPrefix = apkCertPrefix,
+        message = message,
+      ),
+    )
   }
 
   fun saveToken(context: Context, rawToken: String) {
@@ -875,7 +933,7 @@ object WidgetSyncEngine {
   private val NON_ANDROID_ARTIFACT_REGEX =
     Regex("""(\.(?:exe|msi|msix|bat|cmd|ps1|dmg|pkg|ipa|deb|rpm|appimage|nupkg)$|(?:^|[^a-z0-9])(?:exes?|executables?|windows|win(?:32|64|[-_ ]?(?:x64|x86|arm))?|desktop|macos|darwin|osx|linux|ubuntu|ios)(?:$|[^a-z0-9]))""")
 
-  fun scoreArtifact(name: String, repoSlug: String = ""): Int {
+  fun scoreArtifact(name: String, repoSlug: String = "", preferredVariant: String = ""): Int {
     val lower = name.trim().lowercase()
     val excluded = listOf(
       "log", "report", "result", "coverage", "metadata", "surefire",
@@ -894,8 +952,20 @@ object WidgetSyncEngine {
     if (lower.endsWith(".apk")) score += 100
     else if (lower.contains("apk")) score += 80
 
-    if (lower.contains("release")) score += 30
-    if (lower.contains("debug")) score += 20
+    when (preferredVariant.lowercase()) {
+      "debug" -> {
+        if (lower.contains("debug")) score += 45
+        if (lower.contains("release")) score += 15
+      }
+      "release" -> {
+        if (lower.contains("release")) score += 45
+        if (lower.contains("debug")) score += 15
+      }
+      else -> {
+        if (lower.contains("release")) score += 30
+        if (lower.contains("debug")) score += 20
+      }
+    }
     if (lower.contains("app")) score += 25
     if (lower.contains("launcher")) score += 35
 
@@ -1414,7 +1484,7 @@ object WidgetSyncEngine {
         val resolvedPkg = pkgInfo?.packageName.orEmpty()
         if (resolvedPkg.isNotBlank()) {
           if (isInstalled) {
-            recordInstalledRun(appCtx, item.repoSlug, item.runNumber, resolvedPkg, apkSha)
+            recordInstalledRun(appCtx, item.repoSlug, item.runNumber, resolvedPkg, apkSha, item.assetName)
           } else {
             recordInstalledRun(appCtx, item.repoSlug, 0, resolvedPkg, "")
           }
@@ -1539,7 +1609,7 @@ object WidgetSyncEngine {
                 recordedInstalledAtMs = item.installedAtMs,
               )
             if (installedMatch) {
-              recordInstalledRun(appCtx, item.repoSlug, item.runNumber, item.apkPackageName, item.apkSha256)
+              recordInstalledRun(appCtx, item.repoSlug, item.runNumber, item.apkPackageName, item.apkSha256, item.assetName)
               val nextItem =
                 item.copy(
                   stage = WidgetRepoStage.INSTALLED,
@@ -1699,7 +1769,7 @@ object WidgetSyncEngine {
 
     val runTag = if (matched.runNumber > 0) "#${matched.runNumber} · " else ""
     val resolvedPkg = matched.apkPackageName.ifBlank { packageName }
-    recordInstalledRun(appCtx, matched.repoSlug, matched.runNumber, resolvedPkg, matched.apkSha256)
+    recordInstalledRun(appCtx, matched.repoSlug, matched.runNumber, resolvedPkg, matched.apkSha256, matched.assetName)
     val updated =
       matched.copy(
         stage = WidgetRepoStage.INSTALLED,
@@ -1767,6 +1837,7 @@ object WidgetSyncEngine {
     runId: Long,
     token: String,
     artifactsCache: MutableMap<Long, JSONArray>,
+    preferredVariant: String = "",
   ): ArtifactCandidate? {
     if (runId <= 0L) return null
     val artifacts =
@@ -1785,7 +1856,7 @@ object WidgetSyncEngine {
       val name = art.optString("name")
       val url = art.optString("archive_download_url")
       if (url.isBlank()) continue
-      val score = scoreArtifact(name, slug)
+      val score = scoreArtifact(name, slug, preferredVariant)
       if (score > highestScore) {
         highestScore = score
         best =
@@ -1843,6 +1914,7 @@ object WidgetSyncEngine {
         if (isAndroidWorkflow(head.optString("name"), head.optString("path"))) 1 else 0
       }
 
+    val preferredVariant = resolvePreferredVariant(context, slug, existing?.assetName.orEmpty())
     val artifactsCache = HashMap<Long, JSONArray>()
     var chosenGroup: List<JSONObject>? = null
 
@@ -1855,7 +1927,7 @@ object WidgetSyncEngine {
         }.take(2)
       val hasApk =
         passingRuns.any { cand ->
-          findBestApkArtifactInRun(slug, cand.optLong("id", 0L), token, artifactsCache) != null
+          findBestApkArtifactInRun(slug, cand.optLong("id", 0L), token, artifactsCache, preferredVariant) != null
         }
       if (hasApk) {
         chosenGroup = group
@@ -1951,7 +2023,7 @@ object WidgetSyncEngine {
 
     for (candRun in chosenGroup) {
       if (candRun.optString("status") != "completed" || candRun.optString("conclusion") != "success") continue
-      val found = findBestApkArtifactInRun(slug, candRun.optLong("id", 0L), token, artifactsCache)
+      val found = findBestApkArtifactInRun(slug, candRun.optLong("id", 0L), token, artifactsCache, preferredVariant)
       if (found != null) {
         targetRun = candRun
         bestArtifact = found
@@ -2079,7 +2151,7 @@ object WidgetSyncEngine {
               stagedApkFile = matchedDiskApk,
             )
           if (isInstalled) {
-            recordInstalledRun(context, slug, runNumber, pkgInfo.packageName, apkSha)
+            recordInstalledRun(context, slug, runNumber, pkgInfo.packageName, apkSha, bestAssetName)
           } else {
             recordInstalledRun(context, slug, 0, pkgInfo.packageName, "")
           }

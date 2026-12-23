@@ -96,6 +96,18 @@ class InstallTrampolineActivity : Activity() {
             Toast.makeText(appCtx, "Enable 'Install unknown apps' permission to install", Toast.LENGTH_LONG).show()
             ApkPackageInstaller.openUnknownSourcesSettings(appCtx)
           }
+          is InstallLaunchResult.SignatureMismatch -> {
+            WidgetSyncEngine.clearPendingInstall(appCtx)
+            Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
+            runCatching {
+              startActivity(
+                Intent(appCtx, MainActivity::class.java).apply {
+                  addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                  putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, targetApk.absolutePath)
+                },
+              )
+            }
+          }
           is InstallLaunchResult.Error -> {
             WidgetSyncEngine.clearPendingInstall(appCtx)
             Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()

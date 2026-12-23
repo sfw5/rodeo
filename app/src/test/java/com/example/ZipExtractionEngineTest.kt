@@ -674,4 +674,33 @@ class ZipExtractionEngineTest {
     val recoveredCfg = WidgetSyncEngine.loadConfig(context)
     assertEquals("ghp_testToken12345", recoveredCfg.githubToken)
   }
+
+  @Test
+  fun `artifact scoring preserves installed debug or release variant and formats cert fingerprints`() {
+    // Default prefers release over debug
+    assertTrue(
+      WidgetSyncEngine.scoreArtifact("release-apk", "owner/demo") >
+        WidgetSyncEngine.scoreArtifact("debug-apk", "owner/demo"),
+    )
+    // When user already installed debug-apk, keep picking debug-apk to avoid signing key mismatch
+    assertTrue(
+      WidgetSyncEngine.scoreArtifact("debug-apk", "owner/demo", preferredVariant = "debug") >
+        WidgetSyncEngine.scoreArtifact("release-apk", "owner/demo", preferredVariant = "debug"),
+    )
+    // When user already installed release-apk, keep picking release-apk
+    assertTrue(
+      WidgetSyncEngine.scoreArtifact("release-apk", "owner/demo", preferredVariant = "release") >
+        WidgetSyncEngine.scoreArtifact("debug-apk", "owner/demo", preferredVariant = "release"),
+    )
+    assertEquals("debug", WidgetSyncEngine.extractArtifactVariant("app-debug-apk"))
+    assertEquals("release", WidgetSyncEngine.extractArtifactVariant("app-release-apk"))
+    assertEquals("", WidgetSyncEngine.extractArtifactVariant("app-universal-apk"))
+
+    assertEquals("86D2E72E", ApkPackageInstaller.shortCertFingerprint("86d2e72e50c0999b"))
+    assertEquals("", ApkPackageInstaller.shortCertFingerprint(null))
+
+    val uninstallIntent = ApkPackageInstaller.buildUninstallIntent("com.example.demo")
+    assertEquals(android.content.Intent.ACTION_DELETE, uninstallIntent.action)
+    assertEquals("package:com.example.demo", uninstallIntent.dataString)
+  }
 }
