@@ -118,6 +118,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun reloadState() {
     viewModelScope.launch(Dispatchers.IO) {
+      ZipExtractionEngine(appCtx).cleanExpiredCaches()
       val config = WidgetSyncEngine.loadConfig(appCtx)
       val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
       val exportCfg = ExportFolderWatcher.loadConfig(appCtx)

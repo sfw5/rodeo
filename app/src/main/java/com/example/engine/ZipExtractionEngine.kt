@@ -465,6 +465,34 @@ class ZipExtractionEngine(private val context: Context) {
     removed
   }
 
+  suspend fun cleanExpiredCaches(maxAgeMs: Long = 7L * 24L * 60L * 60L * 1000L): Int = withContext(Dispatchers.IO) {
+    val now = System.currentTimeMillis()
+    var removed = 0
+    val usedDir = getUsedZipsDir()
+    usedDir.listFiles()?.forEach { file ->
+      if (file.isFile && (now - file.lastModified() > maxAgeMs)) {
+        if (file.deleteRecursively()) removed++
+      }
+    }
+    val projectsDir = getTermuxProjectsDir()
+    projectsDir.listFiles()?.forEach { dir ->
+      if (dir.isDirectory && (now - dir.lastModified() > maxAgeMs)) {
+        if (dir.deleteRecursively()) removed++
+      }
+    }
+    val apksDir = getCentralOutputDir()
+    apksDir.listFiles()?.forEach { file ->
+      if (file.isFile && (now - file.lastModified() > maxAgeMs)) {
+        val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, file)
+        val isInstalled = pkgInfo?.packageName?.let { ApkPackageInstaller.getInstalledAppInfo(context, it) } != null
+        if (!isInstalled) {
+          if (file.delete()) removed++
+        }
+      }
+    }
+    removed
+  }
+
   suspend fun mirrorSingleFileToSafFolder(treeUri: Uri, file: File): Boolean =
     withContext(Dispatchers.IO) {
       if (!file.exists()) return@withContext false
