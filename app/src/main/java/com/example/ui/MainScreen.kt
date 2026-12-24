@@ -144,6 +144,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onDismissInstallConfirmation = viewModel::dismissInstallConfirmation,
             onScanExportFolderNow = { viewModel.scanExportFolderNow(forceRescan = true) },
             onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
+            onInstallPickedApk = viewModel::installPickedApkUri,
+            onSyncDownloadsViaTermux = { viewModel.syncDownloadsViaTermux(continuousWatch = false) },
             onOpenTermux = viewModel::openTermuxApp,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
@@ -171,6 +173,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetTermuxBuildVariant = viewModel::setTermuxBuildVariant,
             onOpenTermux = viewModel::openTermuxApp,
             onShareTermuxScript = viewModel::shareTermuxBuildScript,
+            onSyncDownloadsViaTermux = { watch -> viewModel.syncDownloadsViaTermux(continuousWatch = watch) },
+            onShareDownloadsWatcher = viewModel::shareDownloadsWatcherScript,
             onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,
@@ -191,6 +195,12 @@ fun MainScreen(viewModel: ZipAppViewModel) {
       val keySummary =
         if (mismatch.installedCertPrefix.isNotBlank() && mismatch.apkCertPrefix.isNotBlank()) {
           "\n\nInstalled key: ${mismatch.installedCertPrefix}\nNew APK key: ${mismatch.apkCertPrefix}"
+        } else {
+          ""
+        }
+      val rotatingKeyWarning =
+        if (mismatch.previousSeenApkCertPrefix.isNotBlank()) {
+          "\n\nConfirmed: CI builds for ${mismatch.repoSlug} are getting a different signing key each run (previous build: ${mismatch.previousSeenApkCertPrefix} → latest: ${mismatch.apkCertPrefix}). Commit debug.keystore.base64 or add a DEBUG_KEYSTORE_BASE64 secret in that repo."
         } else {
           ""
         }
@@ -215,10 +225,10 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
             Text(
-              "${mismatch.repoSlug} (${mismatch.packageName}) is currently installed with a different signing certificate.$keySummary$retryNote$selfWarning",
+              "${mismatch.repoSlug} (${mismatch.packageName}) is currently installed with a different signing certificate.$keySummary$rotatingKeyWarning$retryNote$selfWarning",
               style = MaterialTheme.typography.bodyMedium,
             )
-            if (!isSelf && (switchTargetLabel != null || mismatch.previousAttemptFailed)) {
+            if (!isSelf) {
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -237,6 +247,17 @@ fun MainScreen(viewModel: ZipAppViewModel) {
                 ) {
                   Text("App Info", maxLines = 1)
                 }
+              }
+              OutlinedButton(
+                onClick = {
+                  val snippet = TermuxApkBuilder.buildCiKeystoreFixSnippet(mismatch.repoSlug)
+                  val mgr = context.getSystemService(ClipboardManager::class.java)
+                  mgr?.setPrimaryClip(ClipData.newPlainText("CI keystore fix", snippet))
+                  viewModel.emitMessage("Copied keystore setup & CI workflow fix for ${mismatch.repoSlug}")
+                },
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("signature_mismatch_copy_key_fix_button"),
+              ) {
+                Text("Copy CI Keystore Fix", maxLines = 1)
               }
             }
           }

@@ -74,6 +74,8 @@ fun BuildsTab(
   onDismissInstallConfirmation: () -> Unit,
   onScanExportFolderNow: () -> Unit,
   onExtractAndBuildZip: (Uri) -> Unit,
+  onInstallPickedApk: (Uri) -> Unit,
+  onSyncDownloadsViaTermux: () -> Unit,
   onOpenTermux: () -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
@@ -85,6 +87,13 @@ fun BuildsTab(
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
         onExtractAndBuildZip(uri)
+      }
+    }
+
+  val pickApkLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        onInstallPickedApk(uri)
       }
     }
 
@@ -317,11 +326,81 @@ fun BuildsTab(
       }
     }
 
-    // AI Studio Export Folder Quick Bar (when configured)
+    // AI Studio Export Folder & Downloads Sync Quick Bar
     if (state.exportFolderConfig.treeUri.isNotBlank()) {
       item {
         Surface(
           modifier = Modifier.fillMaxWidth().testTag("builds_export_folder_card"),
+          shape = MaterialTheme.shapes.large,
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.FolderZip,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(20.dp),
+              )
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = "AI Studio Export · ${state.exportFolderConfig.folderLabel}",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text =
+                    state.lastExportScanStatus
+                      ?: if (state.exportFolderConfig.autoInstallEnabled) {
+                        "Auto-installing new .zip builds"
+                      } else {
+                        "Auto-install paused · tap Scan to check .zip files"
+                      },
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              OutlinedButton(
+                onClick = onSyncDownloadsViaTermux,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("builds_sync_downloads_button"),
+              ) {
+                Text("Move DL .zips", maxLines = 1)
+              }
+              FilledTonalButton(
+                onClick = onScanExportFolderNow,
+                enabled = !state.isScanningExportFolder,
+                modifier = Modifier.weight(1f).height(48.dp).testTag("builds_scan_export_folder_button"),
+              ) {
+                if (state.isScanningExportFolder) {
+                  CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                  Text("Scan .zip", maxLines = 1)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (state.termuxConfig.isTermuxInstalled) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth().testTag("builds_sync_downloads_card"),
           shape = MaterialTheme.shapes.large,
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -339,20 +418,14 @@ fun BuildsTab(
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
               Text(
-                text = "AI Studio Export · ${state.exportFolderConfig.folderLabel}",
+                text = "AI Studio Downloads Bridge",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
               Text(
-                text =
-                  state.lastExportScanStatus
-                    ?: if (state.exportFolderConfig.autoInstallEnabled) {
-                      "Auto-installing new .zip builds"
-                    } else {
-                      "Auto-install paused · tap Scan to check .zip files"
-                    },
+                text = "Move Download/*.zip into Download/ai-studio via Termux",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -360,15 +433,10 @@ fun BuildsTab(
               )
             }
             FilledTonalButton(
-              onClick = onScanExportFolderNow,
-              enabled = !state.isScanningExportFolder,
-              modifier = Modifier.height(48.dp).testTag("builds_scan_export_folder_button"),
+              onClick = onSyncDownloadsViaTermux,
+              modifier = Modifier.height(48.dp).testTag("builds_sync_downloads_button"),
             ) {
-              if (state.isScanningExportFolder) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-              } else {
-                Text("Scan .zip", maxLines = 1)
-              }
+              Text("Sync DL", maxLines = 1)
             }
           }
         }
@@ -384,41 +452,67 @@ fun BuildsTab(
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            Icon(
-              imageVector = Icons.Outlined.Terminal,
-              contentDescription = null,
-              tint = statusColors.active,
-              modifier = Modifier.size(20.dp),
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text(
-                text = "Termux · ${latestJob.projectName} (${latestJob.variant})",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              val whenText =
-                if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
-                else ""
-              Text(
-                text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            OutlinedButton(
-              onClick = onOpenTermux,
-              modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              Text("Termux", maxLines = 1)
+              Icon(
+                imageVector = Icons.Outlined.Terminal,
+                contentDescription = null,
+                tint = statusColors.active,
+                modifier = Modifier.size(20.dp),
+              )
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                  text = "Termux · ${latestJob.projectName} (${latestJob.variant})",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                val whenText =
+                  if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
+                  else ""
+                Text(
+                  text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              FilledTonalButton(
+                onClick = {
+                  if (state.exportFolderConfig.treeUri.isNotBlank()) {
+                    onScanExportFolderNow()
+                  } else {
+                    pickApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                  }
+                },
+                modifier = Modifier.weight(1f).height(48.dp).testTag("builds_install_termux_apk_button"),
+              ) {
+                Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                  text = if (state.exportFolderConfig.treeUri.isNotBlank()) "Scan & Install" else "Install Built APK",
+                  maxLines = 1,
+                )
+              }
+              OutlinedButton(
+                onClick = onOpenTermux,
+                modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+              ) {
+                Text("Termux", maxLines = 1)
+              }
             }
           }
         }

@@ -59,8 +59,12 @@ class MainActivity : ComponentActivity() {
     if (intent == null) return
     val installApkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH)
     val stagedFolder = intent.getStringExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH)
+    val triggerExportScan = intent.getBooleanExtra("trigger_export_scan", false)
     if (!stagedFolder.isNullOrBlank()) {
       viewModel.refreshLocalStorage()
+    }
+    if (triggerExportScan) {
+      viewModel.onTriggeredExportScanFromTermux()
     }
     if (!installApkPath.isNullOrBlank()) {
       viewModel.installApkByPath(installApkPath)

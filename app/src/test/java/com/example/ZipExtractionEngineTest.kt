@@ -1341,6 +1341,61 @@ class ZipExtractionEngineTest {
     assertEquals(3, extractedSource.extractedFileCount)
     assertTrue(File(extractedSource.extractedProjectDir, "app/build.gradle.kts").exists())
 
+    // raw: Downloads URI resolution and Download initial tree URI
+    assertEquals(
+      "/storage/emulated/0/Download/custom-launcher.zip",
+      com.example.engine.TermuxApkBuilder.resolveSharedStoragePathFromDocId(
+        "raw:/storage/emulated/0/Download/custom-launcher.zip",
+      ),
+    )
+    assertTrue(
+      com.example.engine.TermuxApkBuilder.buildDownloadsInitialTreeUri().toString().contains("primary%3ADownload"),
+    )
+
+    // Rotating CI cert prefix detection & snippet generation
+    assertEquals(
+      "",
+      ApkPackageInstaller.recordAndDetectChangingApkCert(context, "com.example.rotating", "11223344"),
+    )
+    assertEquals(
+      "11223344",
+      ApkPackageInstaller.recordAndDetectChangingApkCert(context, "com.example.rotating", "AABBCCDD"),
+    )
+    val fixSnippet = com.example.engine.TermuxApkBuilder.buildCiKeystoreFixSnippet("sfw5/custom-launcher")
+    assertTrue(fixSnippet.contains("sfw5/custom-launcher"))
+    assertTrue(fixSnippet.contains("DEBUG_KEYSTORE_BASE64"))
+
+    // Downloads -> subfolder Termux bridge resolves safe target & generates move/watch commands
+    assertEquals(
+      com.example.engine.TermuxApkBuilder.DEFAULT_AI_STUDIO_FOLDER,
+      com.example.engine.TermuxApkBuilder.resolveExportTargetDir(
+        "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+      ),
+    )
+    assertEquals(
+      "/storage/emulated/0/Download/ai-studio",
+      com.example.engine.TermuxApkBuilder.resolveExportTargetDir(
+        "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio",
+      ),
+    )
+    val oneShotDlCmd =
+      com.example.engine.TermuxApkBuilder.buildMoveDownloadsZipsCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+        continuousWatch = false,
+        extractIntoSubfolder = true,
+      )
+    assertTrue(oneShotDlCmd.contains("/storage/emulated/0/Download"))
+    assertTrue(oneShotDlCmd.contains("EXTRACT_MODE=1"))
+    assertTrue(oneShotDlCmd.contains("trigger_export_scan"))
+    val watchDlCmd =
+      com.example.engine.TermuxApkBuilder.buildMoveDownloadsZipsCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+        continuousWatch = true,
+      )
+    assertTrue(watchDlCmd.contains("sleep 3"))
+
     sourceZip.delete()
   }
 }

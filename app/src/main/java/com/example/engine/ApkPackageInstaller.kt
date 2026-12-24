@@ -748,4 +748,26 @@ object ApkPackageInstaller {
       InstallLaunchResult.Error(err.message ?: "Failed to launch Android Package Installer")
     }
   }
+
+  private const val SEEN_CERTS_PREFS = "seen_apk_cert_prefixes_prefs"
+
+  /**
+   * Records [apkCertPrefix] for [packageName] and returns the previously seen different prefix if
+   * consecutive APK builds for the same package arrived with different signing certificates
+   * (strong signal that CI is generating an ephemeral keystore per run).
+   */
+  fun recordAndDetectChangingApkCert(
+    context: Context,
+    packageName: String,
+    apkCertPrefix: String,
+  ): String {
+    val pkg = packageName.trim().lowercase(Locale.US)
+    val cert = apkCertPrefix.trim().uppercase(Locale.US)
+    if (pkg.isBlank() || cert.isBlank()) return ""
+    val prefs = context.applicationContext.getSharedPreferences(SEEN_CERTS_PREFS, Context.MODE_PRIVATE)
+    val key = "cert_$pkg"
+    val previous = prefs.getString(key, "").orEmpty().trim().uppercase(Locale.US)
+    prefs.edit().putString(key, cert).commit()
+    return if (previous.isNotBlank() && previous != cert) previous else ""
+  }
 }

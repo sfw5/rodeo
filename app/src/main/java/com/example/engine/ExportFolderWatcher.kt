@@ -1,10 +1,14 @@
 package com.example.engine
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.provider.OpenableColumns
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
@@ -588,44 +592,127 @@ object ExportFolderWatcher {
   }
 
   /**
-   * Copies a user-picked `.zip` into the export folder's `ArchiveWatcher_Sources` subfolder when
-   * needed so Termux has a `/storage/emulated/0/...` file path it can read directly.
+   * Copies a user-picked `.zip` into `Download/ArchiveWatcher_Sources` (via SAF export folder when
+   * configured, or zero-permission [MediaStore.Downloads] on Android 10+) so Termux always has a
+   * readable `/storage/emulated/0/...` path even when Android blocks picking the root Downloads folder.
    */
   suspend fun copyZipToSharedSourcesForTermux(
     context: Context,
     sourceUri: Uri,
     zipName: String,
   ): String? = withContext(Dispatchers.IO) {
-    val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(sourceUri)
+    val appCtx = context.applicationContext
+    val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri)
     if (!directPath.isNullOrBlank()) return@withContext directPath
 
-    val appCtx = context.applicationContext
+    val safeName =
+      zipName
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .trim('_')
+        .let { base -> if (base.lowercase(Locale.US).endsWith(".zip")) base else "$base.zip" }
+        .ifBlank { "archive_${System.currentTimeMillis()}.zip" }
+
     val cfg = loadConfig(appCtx)
     val treeUri = cfg.treeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
-      ?: return@withContext null
-    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@withContext null
-    val sourcesDirUri =
-      resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER)
-        ?: return@withContext null
-    val safeName =
-      if (zipName.lowercase(Locale.US).endsWith(".zip")) zipName else "$zipName.zip"
-    val created =
-      runCatching {
-        DocumentsContract.createDocument(appCtx.contentResolver, sourcesDirUri, "application/zip", safeName)
-      }.getOrNull() ?: return@withContext null
-    val copiedOk =
-      runCatching {
-        appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
-          appCtx.contentResolver.openOutputStream(created, "w")?.use { output ->
-            input.copyTo(output, bufferSize = 32 * 1024) > 0L
+    if (treeUri != null) {
+      val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+      val sourcesDirUri =
+        if (!rootDocId.isNullOrBlank()) {
+          resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER)
+        } else {
+          null
+        }
+      if (sourcesDirUri != null) {
+        val created =
+          runCatching {
+            DocumentsContract.createDocument(appCtx.contentResolver, sourcesDirUri, "application/zip", safeName)
+          }.getOrNull()
+        if (created != null) {
+          val copiedOk =
+            runCatching {
+              appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+                appCtx.contentResolver.openOutputStream(created, "w")?.use { output ->
+                  input.copyTo(output, bufferSize = 32 * 1024) > 0L
+                }
+              } ?: false
+            }.getOrDefault(false)
+          if (copiedOk) {
+            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, created)?.let { return@withContext it }
+          } else {
+            runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, created) }
           }
+        }
+      }
+    }
+
+    // Zero-permission MediaStore.Downloads staging on Android 10+ (works without any SAF folder selected)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      val uniqueName = "${System.currentTimeMillis()}_$safeName"
+      val values =
+        ContentValues().apply {
+          put(MediaStore.Downloads.DISPLAY_NAME, uniqueName)
+          put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+          put(
+            MediaStore.Downloads.RELATIVE_PATH,
+            "${Environment.DIRECTORY_DOWNLOADS}/${TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER}",
+          )
+          put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+      val resolver = appCtx.contentResolver
+      val itemUri =
+        runCatching { resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) }.getOrNull()
+      if (itemUri != null) {
+        val copied =
+          runCatching {
+            resolver.openInputStream(sourceUri)?.use { input ->
+              resolver.openOutputStream(itemUri, "w")?.use { output ->
+                input.copyTo(output, bufferSize = 32 * 1024) > 0L
+              }
+            } ?: false
+          }.getOrDefault(false)
+        if (copied) {
+          val clearPending = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+          runCatching { resolver.update(itemUri, clearPending, null, null) }
+          TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, itemUri)?.let { return@withContext it }
+          return@withContext "/storage/emulated/0/${Environment.DIRECTORY_DOWNLOADS}/${TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER}/$uniqueName"
+        } else {
+          runCatching { resolver.delete(itemUri, null, null) }
+        }
+      }
+    }
+    null
+  }
+
+  /**
+   * Copies a user-picked `.apk` (for example from `Download/ArchiveWatcher_Built`) into app staging
+   * storage so it can be verified and passed cleanly to [ApkPackageInstaller].
+   */
+  suspend fun copyApkUriToStagedFile(context: Context, apkUri: Uri): File? = withContext(Dispatchers.IO) {
+    val appCtx = context.applicationContext
+    val rawName =
+      runCatching {
+        appCtx.contentResolver.query(apkUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+          if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) c.getString(idx).orEmpty() else ""
+          } else {
+            ""
+          }
+        }.orEmpty()
+      }.getOrDefault("")
+    val safeName =
+      rawName
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .trim('_')
+        .let { if (it.lowercase(Locale.US).endsWith(".apk")) it else "picked_${System.currentTimeMillis()}.apk" }
+    val outFile = File(ZipExtractionEngine(appCtx).getCentralOutputDir(), "picked_$safeName")
+    val copied =
+      runCatching {
+        appCtx.contentResolver.openInputStream(apkUri)?.use { input ->
+          outFile.outputStream().use { out -> input.copyTo(out, bufferSize = 32 * 1024) > 0L }
         } ?: false
       }.getOrDefault(false)
-    if (!copiedOk) {
-      runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, created) }
-      return@withContext null
-    }
-    TermuxApkBuilder.resolveSharedStoragePathFromDocUri(created)
+    if (copied && outFile.exists() && outFile.length() > 0L) outFile else null
   }
 
   private fun resolveOrCreateSubdir(

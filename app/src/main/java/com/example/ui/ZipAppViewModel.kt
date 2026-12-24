@@ -50,6 +50,7 @@ data class SignatureMismatchPrompt(
   val message: String,
   val variantSwitchTarget: String? = null,
   val previousAttemptFailed: Boolean = false,
+  val previousSeenApkCertPrefix: String = "",
 )
 
 data class TermuxFallbackPrompt(
@@ -241,6 +242,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                 suppressedAutoMismatchKeys.add(key)
                 val prevFailed = key in attemptedReinstallKeys
                 val switchTarget = resolveVariantSwitchTarget(event.repoSlug, file)
+                val prevApkCert =
+                  ApkPackageInstaller.recordAndDetectChangingApkCert(
+                    appContext,
+                    event.packageName,
+                    event.apkCertPrefix,
+                  )
                 _uiState.update {
                   it.copy(
                     pendingSignatureMismatch =
@@ -253,6 +260,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                         message = event.message,
                         variantSwitchTarget = switchTarget,
                         previousAttemptFailed = prevFailed,
+                        previousSeenApkCertPrefix = prevApkCert,
                       ),
                   )
                 }
@@ -594,6 +602,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             val prevFailed = key in attemptedReinstallKeys
             suppressedAutoMismatchKeys.add(key)
             val switchTarget = resolveVariantSwitchTarget(result.repoLabel, result.apkFile)
+            val prevApkCert =
+              ApkPackageInstaller.recordAndDetectChangingApkCert(
+                appContext,
+                result.packageName,
+                result.apkCertPrefix,
+              )
             _uiState.update {
               it.copy(
                 pendingSignatureMismatch =
@@ -606,6 +620,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                     message = result.message,
                     variantSwitchTarget = switchTarget,
                     previousAttemptFailed = prevFailed,
+                    previousSeenApkCertPrefix = prevApkCert,
                   ),
               )
             }
@@ -910,6 +925,97 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun shareTermuxBuildScript() {
     TermuxApkBuilder.shareTermuxBuildScript(appContext)
       .onFailure { emitMessage("Could not share Termux build script: ${it.message}") }
+  }
+
+  fun shareDownloadsWatcherScript() {
+    TermuxApkBuilder.shareDownloadsWatcherScript(appContext)
+      .onFailure { emitMessage("Could not share Downloads watcher script: ${it.message}") }
+  }
+
+  fun onTriggeredExportScanFromTermux() {
+    refreshLocalStorage()
+    if (_uiState.value.exportFolderConfig.treeUri.isNotBlank()) {
+      viewModelScope.launch {
+        scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
+      }
+    } else {
+      emitMessage("Moved Download .zips to Download/ai-studio — pick that subfolder in Settings or tap Build .zip")
+    }
+  }
+
+  fun syncDownloadsViaTermux(continuousWatch: Boolean = false) {
+    val exportUri = _uiState.value.exportFolderConfig.treeUri
+    val targetDir = TermuxApkBuilder.resolveExportTargetDir(exportUri)
+    val result =
+      TermuxApkBuilder.launchDownloadsSync(
+        context = appContext,
+        exportTreeUri = exportUri,
+        continuousWatch = continuousWatch,
+        extractIntoSubfolder = false,
+      )
+    _uiState.update {
+      it.copy(
+        termuxConfig = TermuxApkBuilder.loadConfig(appContext),
+        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
+      )
+    }
+    when (result) {
+      is TermuxLaunchResult.Started -> {
+        emitMessage(
+          if (continuousWatch) "Termux watching /Download/*.zip → $targetDir"
+          else "Moving /Download/*.zip → $targetDir via Termux…",
+        )
+      }
+      is TermuxLaunchResult.TermuxNotInstalled -> {
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Termux Not Installed",
+                message = "Install Termux from F-Droid/GitHub to move AI Studio .zip files out of /Download into $targetDir automatically.",
+                command = result.command,
+              ),
+          )
+        }
+      }
+      is TermuxLaunchResult.PermissionRequired -> {
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Allow Termux Command Permission",
+                message = "Grant Termux command permission, or copy this command into Termux to move AI Studio .zip files out of Downloads into $targetDir:",
+                command = result.command,
+                needsPermissionRequest = TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
+              ),
+          )
+        }
+      }
+      is TermuxLaunchResult.LaunchFailed -> {
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Termux Downloads Sync Command",
+                message = result.reason,
+                command = result.fallbackCommand,
+              ),
+          )
+        }
+      }
+    }
+  }
+
+  fun installPickedApkUri(uri: Uri) {
+    viewModelScope.launch {
+      val stagedApk = ExportFolderWatcher.copyApkUriToStagedFile(appContext, uri)
+      if (stagedApk == null) {
+        emitMessage("Could not read selected APK file")
+        return@launch
+      }
+      refreshLocalStorage()
+      enqueueOrLaunchInstall(stagedApk, fromAutoTrigger = false)
+    }
   }
 
   fun extractAndBuildPickedZip(uri: Uri) {

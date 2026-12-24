@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import java.io.File
@@ -60,7 +61,9 @@ object TermuxApkBuilder {
 
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
+  const val DEFAULT_AI_STUDIO_FOLDER = "/storage/emulated/0/Download/ai-studio"
   private const val TERMUX_SCRIPT_ASSET = "termux-build-apk.sh"
+  private const val TERMUX_WATCH_DOWNLOADS_ASSET = "termux-watch-downloads.sh"
 
   private const val PREFS_NAME = "termux_apk_builder_prefs"
   private const val KEY_AUTO_BUILD = "auto_build_source_zips_enabled"
@@ -181,8 +184,18 @@ object TermuxApkBuilder {
     return updated
   }
 
+  fun buildDownloadsInitialTreeUri(): Uri =
+    Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload")
+
+  fun buildBuiltApksInitialDocUri(): Uri =
+    Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADownload%2F$BUILT_APK_SUBFOLDER")
+
   fun resolveSharedStoragePathFromDocId(docId: String?): String? {
     val trimmed = docId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    if (trimmed.startsWith("raw:", ignoreCase = true)) {
+      val rawPath = trimmed.substringAfter(":").trim().replace('\\', '/')
+      if (rawPath.startsWith("/")) return rawPath
+    }
     if (!trimmed.startsWith("primary:", ignoreCase = true)) return null
     val rel = trimmed.substringAfter(":").trim('/').replace('\\', '/')
     return if (rel.isBlank()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
@@ -198,10 +211,61 @@ object TermuxApkBuilder {
 
   fun resolveSharedStoragePathFromDocUri(docUri: Uri?): String? {
     if (docUri == null) return null
+    if (docUri.scheme == "file") {
+      return docUri.path?.takeIf { it.isNotBlank() }
+    }
     val docId =
       runCatching { DocumentsContract.getDocumentId(docUri) }.getOrNull()
         ?: runCatching { Uri.decode(docUri.toString()).substringAfterLast("/document/", "") }.getOrNull()
     return resolveSharedStoragePathFromDocId(docId)
+  }
+
+  /**
+   * Resolves a SAF/Downloads/MediaStore URI to a shared storage path (`/storage/emulated/0/...`)
+   * without requesting any storage permissions, handling `primary:`, `raw:`, and MediaStore
+   * `RELATIVE_PATH` + `DISPLAY_NAME` / `_data` columns on Downloads URIs.
+   */
+  fun resolveSharedStoragePathFromDocUri(context: Context, docUri: Uri?): String? {
+    resolveSharedStoragePathFromDocUri(docUri)?.let { return it }
+    if (docUri == null) return null
+    val resolver = context.contentResolver
+    val candidates = linkedSetOf<String>()
+    val projection =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        arrayOf(
+          MediaStore.MediaColumns.DATA,
+          MediaStore.MediaColumns.RELATIVE_PATH,
+          MediaStore.MediaColumns.DISPLAY_NAME,
+        )
+      } else {
+        arrayOf(
+          MediaStore.MediaColumns.DATA,
+          MediaStore.MediaColumns.DISPLAY_NAME,
+        )
+      }
+    runCatching {
+      resolver.query(docUri, projection, null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idxData = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+          if (idxData >= 0) {
+            cursor.getString(idxData)?.takeIf { it.startsWith("/") }?.let { candidates.add(it) }
+          }
+          val idxName = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+          val displayName = if (idxName >= 0) cursor.getString(idxName).orEmpty().trim() else ""
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val idxRel = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+            val relPath = if (idxRel >= 0) cursor.getString(idxRel).orEmpty().trim('/') else ""
+            if (relPath.isNotBlank() && displayName.isNotBlank()) {
+              candidates.add("/storage/emulated/0/$relPath/$displayName")
+            }
+          }
+          if (displayName.isNotBlank() && docUri.authority?.contains("downloads", ignoreCase = true) == true) {
+            candidates.add("/storage/emulated/0/Download/$displayName")
+          }
+        }
+      }
+    }
+    return candidates.firstOrNull { path -> runCatching { File(path).exists() }.getOrDefault(false) }
   }
 
   fun resolveOutputBuiltApkDir(exportTreeUri: String): String {
@@ -211,6 +275,20 @@ object TermuxApkBuilder {
     } else {
       "/storage/emulated/0/Download/$BUILT_APK_SUBFOLDER"
     }
+  }
+
+  /**
+   * Resolves the subfolder inside shared storage where `.zip` exports from `/Download` should be
+   * moved so Archive Watcher's SAF picker can watch them cleanly.
+   */
+  fun resolveExportTargetDir(exportTreeUri: String): String {
+    val exportPath = resolveSharedStoragePathFromTreeUri(exportTreeUri)
+    if (!exportPath.isNullOrBlank() &&
+      !exportPath.trimEnd('/').equals("/storage/emulated/0/Download", ignoreCase = true)
+    ) {
+      return exportPath.trimEnd('/')
+    }
+    return DEFAULT_AI_STUDIO_FOLDER
   }
 
   fun sanitizeProjectSlug(raw: String): String {
@@ -230,6 +308,106 @@ object TermuxApkBuilder {
       "(grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || " +
       "echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
       "pkg update -y && pkg install -y openjdk-17 unzip"
+  }
+
+  fun buildMoveDownloadsZipsCommand(
+    targetDir: String,
+    returnPackageName: String,
+    continuousWatch: Boolean = false,
+    extractIntoSubfolder: Boolean = false,
+  ): String {
+    val qTarget = shellSingleQuote(targetDir)
+    val qPkg = shellSingleQuote(returnPackageName)
+    val extractFlag = if (extractIntoSubfolder) "1" else "0"
+    val watchBlock =
+      if (continuousWatch) {
+        """
+          echo "[ArchiveWatcher] Watching /storage/emulated/0/Download every 3s (Ctrl+C to stop)..."
+          while true; do
+            sweep_once || true
+            sleep 3
+          done
+        """.trimIndent()
+      } else {
+        "sweep_once\necho '[ArchiveWatcher] Done checking Download/*.zip'"
+      }
+
+    return """
+      TARGET_DIR=$qTarget
+      RETURN_PKG=$qPkg
+      EXTRACT_MODE=$extractFlag
+      DL_DIR="/storage/emulated/0/Download"
+      mkdir -p "${'$'}TARGET_DIR" "${'$'}HOME/.archivewatcher"
+      SEEN_FILE="${'$'}HOME/.archivewatcher/seen_downloads.txt"
+      touch "${'$'}SEEN_FILE"
+      command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
+      sweep_once() {
+        local moved=0
+        shopt -s nullglob
+        for z in "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP; do
+          [ -f "${'$'}z" ] || continue
+          [ -f "${'$'}{z}.crdownload" ] || [ -f "${'$'}{z}.part" ] || [ -f "${'$'}{z}.tmp" ] && continue
+          local base="${'$'}(basename "${'$'}z")"
+          local meta="${'$'}(stat -c '%s:%Y' "${'$'}z" 2>/dev/null || wc -c < "${'$'}z")"
+          local fp="${'$'}{base}|${'$'}{meta}"
+          grep -Fxq "${'$'}fp" "${'$'}SEEN_FILE" 2>/dev/null && continue
+          local entries="${'$'}(unzip -Z1 "${'$'}z" 2>/dev/null || true)"
+          if [ -z "${'$'}entries" ] || printf '%s\n' "${'$'}entries" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+            printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
+            continue
+          fi
+          if ! printf '%s\n' "${'$'}entries" | grep -qiE '(\.apk$|build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$|(^|/)metadata\.json$)'; then
+            printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
+            continue
+          fi
+          local dest="${'$'}TARGET_DIR/${'$'}base"
+          [ -e "${'$'}dest" ] && dest="${'$'}TARGET_DIR/${'$'}(date +%s)_${'$'}base"
+          if mv -f "${'$'}z" "${'$'}dest"; then
+            printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
+            moved=${'$'}((moved + 1))
+            echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
+            if [ "${'$'}EXTRACT_MODE" -eq 1 ]; then
+              local stem="${'$'}(basename "${'$'}dest" .zip | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
+              mkdir -p "${'$'}TARGET_DIR/extracted/${'$'}stem"
+              unzip -q -o "${'$'}dest" -d "${'$'}TARGET_DIR/extracted/${'$'}stem" || true
+            fi
+          fi
+        done
+        shopt -u nullglob
+        if [ "${'$'}moved" -gt 0 ] && command -v am >/dev/null 2>&1; then
+          am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
+        fi
+      }
+      $watchBlock
+    """.trimIndent()
+  }
+
+  /**
+   * Ready-to-run command & GitHub Actions workflow step to stop a repo from generating a random
+   * signing key on every CI run.
+   */
+  fun buildCiKeystoreFixSnippet(repoSlug: String = ""): String {
+    val header = if (repoSlug.isNotBlank()) "# Fix changing signing key in $repoSlug" else "# Fix changing CI signing key"
+    return """
+      $header
+      # 1) Generate one persistent debug.keystore.base64 (run in Termux or PC):
+      keytool -genkeypair -noprompt -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      base64 -w0 debug.keystore > debug.keystore.base64
+      # Commit debug.keystore.base64 to your repo OR paste it into GitHub Secrets as DEBUG_KEYSTORE_BASE64.
+
+      # 2) In .github/workflows/*.yml before ./gradlew:
+      - name: Restore fixed debug.keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${'$'}{{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "${'$'}DEBUG_KEYSTORE_BASE64" ]; then
+            printf '%s' "${'$'}DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > debug.keystore
+          elif [ -f debug.keystore.base64 ]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          fi
+          [ -f debug.keystore ] && cp -f debug.keystore ~/.android/debug.keystore
+    """.trimIndent()
   }
 
   fun buildTermuxBuildCommand(
@@ -420,5 +598,101 @@ object TermuxApkBuilder {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
     context.startActivity(Intent.createChooser(intent, "Share Termux APK builder script"))
+  }
+
+  fun launchDownloadsSync(
+    context: Context,
+    exportTreeUri: String,
+    continuousWatch: Boolean = false,
+    extractIntoSubfolder: Boolean = false,
+  ): TermuxLaunchResult {
+    val appCtx = context.applicationContext
+    val targetDir = resolveExportTargetDir(exportTreeUri)
+    val cmd =
+      buildMoveDownloadsZipsCommand(
+        targetDir = targetDir,
+        returnPackageName = appCtx.packageName,
+        continuousWatch = continuousWatch,
+        extractIntoSubfolder = extractIntoSubfolder,
+      )
+    if (!isTermuxInstalled(appCtx)) {
+      return TermuxLaunchResult.TermuxNotInstalled(cmd)
+    }
+    if (!hasRunCommandPermission(appCtx)) {
+      return TermuxLaunchResult.PermissionRequired(cmd)
+    }
+
+    val intent =
+      Intent(ACTION_TERMUX_RUN_COMMAND).apply {
+        component = ComponentName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
+        putExtra(EXTRA_COMMAND_PATH, "/data/data/com.termux/files/usr/bin/bash")
+        putExtra(EXTRA_COMMAND_ARGUMENTS, arrayOf("-lc", cmd))
+        putExtra(EXTRA_COMMAND_WORKDIR, "/data/data/com.termux/files/home")
+        putExtra(EXTRA_COMMAND_BACKGROUND, false)
+        putExtra(EXTRA_SESSION_ACTION, "0")
+      }
+
+    val serviceInfo = runCatching { appCtx.packageManager.resolveService(intent, 0) }.getOrNull()
+    if (serviceInfo == null) {
+      return TermuxLaunchResult.LaunchFailed(
+        reason = "Termux RunCommandService not found (update Termux from F-Droid / GitHub)",
+        fallbackCommand = cmd,
+      )
+    }
+
+    val launched =
+      runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          appCtx.startForegroundService(intent)
+        } else {
+          appCtx.startService(intent)
+        }
+      }
+    return launched.fold(
+      onSuccess = {
+        val job =
+          TermuxBuildJob(
+            id = "dl_sync_${System.currentTimeMillis()}",
+            projectName = "Downloads → ${File(targetDir).name}",
+            zipName = "Download/*.zip",
+            extractedSourceDir = targetDir,
+            sharedInputPath = "/storage/emulated/0/Download",
+            sharedOutputDir = targetDir,
+            variant = if (continuousWatch) "watch" else "sync",
+            statusText =
+              if (continuousWatch) "Watching Download/*.zip → $targetDir"
+              else "Moving Download/*.zip → $targetDir",
+            triggeredAtMs = System.currentTimeMillis(),
+          )
+        recordJob(appCtx, job)
+        TermuxLaunchResult.Started(job, cmd)
+      },
+      onFailure = { err ->
+        val raw = err.message.orEmpty()
+        val friendly =
+          if (err is SecurityException || raw.contains("allow-external-apps", ignoreCase = true)) {
+            "Enable 'allow-external-apps = true' in ~/.termux/termux.properties, then run or copy the command below"
+          } else {
+            raw.ifBlank { "Could not start Termux RunCommandService" }
+          }
+        TermuxLaunchResult.LaunchFailed(friendly, cmd)
+      },
+    )
+  }
+
+  fun shareDownloadsWatcherScript(context: Context): Result<Unit> = runCatching {
+    val outFile = File(context.cacheDir, "termux-watch-downloads.sh")
+    context.assets.open(TERMUX_WATCH_DOWNLOADS_ASSET).use { input ->
+      outFile.outputStream().use { output -> input.copyTo(output) }
+    }
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    val intent =
+      Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, "termux-watch-downloads.sh")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+    context.startActivity(Intent.createChooser(intent, "Share Termux Downloads watcher script"))
   }
 }

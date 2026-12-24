@@ -110,6 +110,8 @@ fun SettingsTab(
   onSetTermuxBuildVariant: (String) -> Unit,
   onOpenTermux: () -> Unit,
   onShareTermuxScript: () -> Unit,
+  onSyncDownloadsViaTermux: (Boolean) -> Unit,
+  onShareDownloadsWatcher: () -> Unit,
   onExtractAndBuildZip: (Uri) -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
@@ -485,7 +487,7 @@ fun SettingsTab(
                   if (hasExportFolder) {
                     "Folder: ${state.exportFolderConfig.folderLabel}"
                   } else {
-                    "Pick your AI Studio export or Downloads folder to extract and install new .zip APK builds automatically."
+                    "Android blocks selecting the root Downloads folder directly. Tap Choose Subfolder, create a folder inside Downloads (e.g. 'ai-studio') and tap Use this folder—or use Build .zip directly on files in Downloads."
                   },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -495,12 +497,12 @@ fun SettingsTab(
 
           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilledTonalButton(
-              onClick = { exportFolderLauncher.launch(null) },
+              onClick = { exportFolderLauncher.launch(TermuxApkBuilder.buildDownloadsInitialTreeUri()) },
               modifier = Modifier.weight(1f).height(48.dp).testTag("choose_export_folder_button"),
             ) {
               Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text(if (hasExportFolder) "Change Folder" else "Choose Folder", maxLines = 1)
+              Text(if (hasExportFolder) "Change Folder" else "Choose Subfolder", maxLines = 1)
             }
             if (hasExportFolder) {
               OutlinedButton(
@@ -722,6 +724,21 @@ fun SettingsTab(
 
           Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
+              onClick = { onSyncDownloadsViaTermux(false) },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("sync_downloads_termux_button"),
+            ) {
+              Text("Move DL .zips", maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = { onSyncDownloadsViaTermux(true) },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("watch_downloads_termux_button"),
+            ) {
+              Text("Watch DL Loop", maxLines = 1)
+            }
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
               onClick = {
                 val setupCmd = TermuxApkBuilder.buildSetupCommand()
                 val mgr = context.getSystemService(ClipboardManager::class.java)
@@ -732,7 +749,7 @@ fun SettingsTab(
             ) {
               Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Copy Setup Cmd", maxLines = 1)
+              Text("Copy Setup", maxLines = 1)
             }
             OutlinedButton(
               onClick = onShareTermuxScript,
@@ -740,7 +757,13 @@ fun SettingsTab(
             ) {
               Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Share Script", maxLines = 1)
+              Text("Build Script", maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = onShareDownloadsWatcher,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("share_downloads_watcher_button"),
+            ) {
+              Text("DL Script", maxLines = 1)
             }
           }
         }
