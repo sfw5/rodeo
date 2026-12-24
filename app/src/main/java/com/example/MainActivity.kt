@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
 
   override fun onStop() {
     WidgetNotificationHelper.onActivityStopped()
+    WidgetNotificationHelper.syncAppBadgeDot(this)
     viewModel.onAppBackgrounded()
     super.onStop()
   }

@@ -19,10 +19,21 @@ import com.example.engine.FormatUtils
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
+data class PendingBuildDotSummary(
+  val readyCount: Int = 0,
+  val compilingCount: Int = 0,
+  val headline: String = "",
+) {
+  val totalCount: Int
+    get() = readyCount + compilingCount
+}
+
 object WidgetNotificationHelper {
   const val CHANNEL_SYNC = "widget_sync_channel"
   const val CHANNEL_BUILDS = "widget_builds_channel"
+  const val CHANNEL_BUILD_BADGE = "widget_build_badge_channel"
   const val SYNC_NOTIF_ID = 7001
+  const val BADGE_NOTIF_ID = 7099
   private const val BUILD_NOTIF_BASE = 7100
   const val EXTRA_STAGED_FOLDER_PATH = "extra_staged_folder_path"
   const val EXTRA_INSTALL_APK_PATH = "extra_install_apk_path"
@@ -62,6 +73,7 @@ object WidgetNotificationHelper {
         NotificationManager.IMPORTANCE_LOW,
       ).apply {
         description = context.getString(R.string.notif_channel_sync_desc)
+        setShowBadge(false)
       },
     )
     mgr.createNotificationChannel(
@@ -71,8 +83,131 @@ object WidgetNotificationHelper {
         NotificationManager.IMPORTANCE_HIGH,
       ).apply {
         description = context.getString(R.string.notif_channel_builds_desc)
+        setShowBadge(true)
       },
     )
+    mgr.createNotificationChannel(
+      NotificationChannel(
+        CHANNEL_BUILD_BADGE,
+        context.getString(R.string.notif_channel_badge_name),
+        NotificationManager.IMPORTANCE_DEFAULT,
+      ).apply {
+        description = context.getString(R.string.notif_channel_badge_desc)
+        setShowBadge(true)
+        setSound(null, null)
+        enableVibration(false)
+      },
+    )
+  }
+
+  /**
+   * Computes how many new/ready builds or active compiles should display the app notification dot.
+   */
+  fun computePendingBuildDotSummary(context: Context): PendingBuildDotSummary {
+    val appCtx = context.applicationContext
+    val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+    val readyRepos =
+      snapshot.repos.filter {
+        (it.stage == WidgetRepoStage.READY || it.stage == WidgetRepoStage.STAGED) && !it.isEffectivelyInstalled
+      }
+    val compilingRepos =
+      snapshot.repos.filter {
+        it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED
+      }
+
+    val latestTermuxJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx).firstOrNull()
+    val hasActiveTermuxCompile =
+      com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx) != null ||
+        (latestTermuxJob != null &&
+          latestTermuxJob.builtApkPath.isBlank() &&
+          !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
+          !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
+          !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true))
+    val hasReadyTermuxApk =
+      latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.let { it.exists() && it.isFile } == true
+
+    val readyCount = readyRepos.size + if (hasReadyTermuxApk) 1 else 0
+    val compilingCount = compilingRepos.size + if (hasActiveTermuxCompile) 1 else 0
+    val headline =
+      when {
+        readyRepos.isNotEmpty() -> readyRepos.first().repoSlug
+        hasReadyTermuxApk -> latestTermuxJob?.projectName.orEmpty().ifBlank { "Export APK" }
+        compilingRepos.isNotEmpty() -> compilingRepos.first().repoSlug
+        hasActiveTermuxCompile ->
+          com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx)?.projectName
+            ?: latestTermuxJob?.projectName.orEmpty().ifBlank { "Export compile" }
+        else -> ""
+      }
+    return PendingBuildDotSummary(
+      readyCount = readyCount,
+      compilingCount = compilingCount,
+      headline = headline,
+    )
+  }
+
+  /**
+   * Keeps the Android launcher app icon notification dot in sync whenever a new build or compile
+   * is active or ready while the app is in the background. Clears the dot automatically once
+   * builds are installed or the app is opened.
+   */
+  fun syncAppBadgeDot(context: Context, forceClear: Boolean = false) {
+    val appCtx = context.applicationContext
+    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    if (forceClear || isAppInForeground() || !hasPermission(appCtx)) {
+      mgr.cancel(BADGE_NOTIF_ID)
+      return
+    }
+    if (!WidgetSyncEngine.loadConfig(appCtx).notificationsEnabled) {
+      mgr.cancel(BADGE_NOTIF_ID)
+      return
+    }
+    val summary = computePendingBuildDotSummary(appCtx)
+    if (summary.totalCount <= 0) {
+      mgr.cancel(BADGE_NOTIF_ID)
+      return
+    }
+    ensureChannels(appCtx)
+    val openPi =
+      PendingIntent.getActivity(
+        appCtx,
+        BADGE_NOTIF_ID,
+        Intent(appCtx, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val title =
+      when {
+        summary.readyCount > 0 && summary.compilingCount > 0 ->
+          "${summary.readyCount} new build ready · ${summary.compilingCount} compiling"
+        summary.readyCount == 1 ->
+          "New build ready · ${summary.headline.ifBlank { "Archive Watcher" }}"
+        summary.readyCount > 1 ->
+          "${summary.readyCount} new builds ready to install"
+        summary.compilingCount == 1 ->
+          "Compiling · ${summary.headline.ifBlank { "New build" }}"
+        else ->
+          "${summary.compilingCount} builds compiling"
+      }
+    val body =
+      if (summary.readyCount > 0) "Tap to open Archive Watcher and install"
+      else "Tap to view live compile progress"
+    val iconRes =
+      if (summary.readyCount > 0) android.R.drawable.stat_sys_download_done
+      else android.R.drawable.stat_sys_download
+    val notif =
+      NotificationCompat.Builder(appCtx, CHANNEL_BUILD_BADGE)
+        .setSmallIcon(iconRes)
+        .setContentTitle(title)
+        .setContentText(body)
+        .setNumber(summary.totalCount)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setSilent(true)
+        .setOnlyAlertOnce(true)
+        .setAutoCancel(true)
+        .setContentIntent(openPi)
+        .build()
+    mgr.notify(BADGE_NOTIF_ID, notif)
   }
 
   fun cancelAllNotifications(context: Context) {
@@ -184,6 +319,8 @@ object WidgetNotificationHelper {
         .setContentTitle("Build Complete · ${item.repoSlug}")
         .setContentText("$runLabel passed$prevNote — Download or Install APK")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(openAppIntent)
@@ -293,6 +430,8 @@ object WidgetNotificationHelper {
         .setContentTitle("Build Complete · ${item.repoSlug}")
         .setContentText("$runLabel ready$prevNote — Tap to confirm or install")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(contentPi)
@@ -406,6 +545,8 @@ object WidgetNotificationHelper {
         .setContentText(summaryLine)
         .setStyle(NotificationCompat.BigTextStyle().bigText(summaryLine))
         .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(popupPi)

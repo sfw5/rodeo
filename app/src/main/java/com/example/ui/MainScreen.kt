@@ -120,12 +120,43 @@ fun MainScreen(viewModel: ZipAppViewModel) {
                   AssistantTab.SETTINGS ->
                     if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
                 }
-              val pendingCount =
-                state.widgetSnapshot.readyToInstallCount + state.widgetSnapshot.readyToDownloadCount
-              if (tab == AssistantTab.BUILDS && pendingCount > 0) {
+              val latestTermuxJob = state.termuxRecentJobs.firstOrNull()
+              val hasReadyTermuxApk =
+                latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { path ->
+                  java.io.File(path).let { it.exists() && it.isFile }
+                } == true
+              val isTermuxCompiling =
+                latestTermuxJob != null &&
+                  !hasReadyTermuxApk &&
+                  !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
+                  !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
+                  !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true)
+              val readyCount =
+                state.widgetSnapshot.readyToInstallCount +
+                  state.widgetSnapshot.readyToDownloadCount +
+                  if (hasReadyTermuxApk) 1 else 0
+              val activeCompileCount =
+                state.widgetSnapshot.repos.count {
+                  it.stage == com.example.widget.WidgetRepoStage.BUILDING ||
+                    it.stage == com.example.widget.WidgetRepoStage.QUEUED
+                } + (if (isTermuxCompiling) 1 else 0) + state.queuedTermuxBuildCount
+              if (tab == AssistantTab.BUILDS && (readyCount > 0 || activeCompileCount > 0)) {
                 BadgedBox(
                   badge = {
-                    Badge { Text("$pendingCount") }
+                    if (readyCount > 0) {
+                      Badge(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                        modifier = Modifier.testTag("builds_tab_notification_dot"),
+                      ) {
+                        Text("$readyCount")
+                      }
+                    } else {
+                      Badge(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.testTag("builds_tab_notification_dot"),
+                      )
+                    }
                   },
                 ) {
                   Icon(iconVector, contentDescription = tab.label)

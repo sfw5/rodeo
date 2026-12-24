@@ -179,11 +179,47 @@ fun BuildsTab(
             )
           }
           Spacer(modifier = Modifier.height(2.dp))
-          Text(
-            text = "Builds",
-            style = MaterialTheme.typography.displaySmall,
-            color = MaterialTheme.colorScheme.onBackground,
-          )
+          val latestHeaderJob = state.termuxRecentJobs.firstOrNull()
+          val headerHasReadyApk =
+            latestHeaderJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { path ->
+              File(path).let { it.exists() && it.isFile }
+            } == true
+          val headerHasActiveCompile =
+            state.widgetSnapshot.repos.any {
+              it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED
+            } ||
+              state.queuedTermuxBuildCount > 0 ||
+              (latestHeaderJob != null &&
+                !headerHasReadyApk &&
+                !latestHeaderJob.statusText.startsWith("Failed", ignoreCase = true) &&
+                !latestHeaderJob.statusText.contains("APK ready", ignoreCase = true) &&
+                !latestHeaderJob.statusText.startsWith("Finished", ignoreCase = true))
+          val headerHasNewBuild =
+            state.widgetSnapshot.readyToInstallCount > 0 ||
+              state.widgetSnapshot.readyToDownloadCount > 0 ||
+              headerHasReadyApk
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = "Builds",
+              style = MaterialTheme.typography.displaySmall,
+              color = MaterialTheme.colorScheme.onBackground,
+            )
+            if (headerHasNewBuild || headerHasActiveCompile) {
+              Box(
+                modifier =
+                  Modifier.size(10.dp)
+                    .clip(CircleShape)
+                    .background(
+                      if (headerHasNewBuild) MaterialTheme.colorScheme.error
+                      else statusColors.active,
+                    )
+                    .testTag("builds_header_notification_dot"),
+              )
+            }
+          }
         }
 
         Row(

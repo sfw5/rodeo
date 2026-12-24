@@ -2149,9 +2149,9 @@ class ZipExtractionEngineTest {
     assertTrue(staged.apkFile.exists())
     val recordedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).first { it.id == active1.jobId }
     assertEquals(staged.apkFile.absolutePath, recordedJob.builtApkPath)
-    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    assertEquals(2, shadowNotifMgr.allNotifications.size)
 
-    // Duplicate callback for same jobId is ignored (no second notification)
+    // Duplicate callback for same jobId is ignored (no duplicate notifications)
     val dup =
       com.example.engine.ExportBuildPipeline.onTermuxBuildCompleted(
         context = context,
@@ -2163,7 +2163,7 @@ class ZipExtractionEngineTest {
         launcher = fakeLauncher,
       )
     assertEquals(null, dup)
-    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    assertEquals(2, shadowNotifMgr.allNotifications.size)
 
     // SecondApp was automatically dequeued and started
     assertEquals(listOf("FirstApp", "SecondApp"), launchedNames)
@@ -2535,5 +2535,117 @@ class ZipExtractionEngineTest {
 
       tempHome.deleteRecursively()
     }
+  }
+
+  @Test
+  fun `app icon notification dot posts on new build or compile and clears when opened or installed`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+
+    // 1. Channels configure launcher badge dots explicitly (off for background sync, on for builds & badge dot)
+    com.example.widget.WidgetNotificationHelper.ensureChannels(context)
+    val syncChannel = notifMgr.getNotificationChannel(com.example.widget.WidgetNotificationHelper.CHANNEL_SYNC)
+    val buildsChannel = notifMgr.getNotificationChannel(com.example.widget.WidgetNotificationHelper.CHANNEL_BUILDS)
+    val badgeChannel = notifMgr.getNotificationChannel(com.example.widget.WidgetNotificationHelper.CHANNEL_BUILD_BADGE)
+    assertNotNull(syncChannel)
+    assertNotNull(buildsChannel)
+    assertNotNull(badgeChannel)
+    assertFalse(syncChannel!!.canShowBadge())
+    assertTrue(buildsChannel!!.canShowBadge())
+    assertTrue(badgeChannel!!.canShowBadge())
+
+    // 2. While backgrounded with an active compiling build, syncAppBadgeDot posts the launcher dot notification
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/rodeo",
+              runNumber = 90,
+              stage = WidgetRepoStage.BUILDING,
+              progressPercent = 45,
+            ),
+          ),
+      ),
+    )
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+    val compilingNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
+    assertNotNull("Expected launcher dot notification for active build", compilingNotif)
+    assertEquals(1, compilingNotif!!.number)
+    assertTrue(
+      compilingNotif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty().contains("Compiling"),
+    )
+
+    // 3. When a new build is READY and a Termux compile is also running, count reflects both
+    com.example.engine.TermuxApkBuilder.recordJob(
+      context,
+      com.example.engine.TermuxBuildJob(
+        id = "dot_test_job",
+        projectName = "ExportApp",
+        zipName = "export.zip",
+        extractedSourceDir = "",
+        sharedInputPath = "/tmp/export.zip",
+        sharedOutputDir = "/tmp/out",
+        variant = "debug",
+        statusText = "Compiling v1.1.261224.1439 (debug APK)…",
+        triggeredAtMs = System.currentTimeMillis(),
+      ),
+    )
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/rodeo",
+              runNumber = 90,
+              stage = WidgetRepoStage.READY,
+              progressPercent = 100,
+              downloadUrl = "https://example.com/90.zip",
+            ),
+          ),
+      ),
+    )
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+    val combinedNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
+    assertNotNull(combinedNotif)
+    assertEquals(2, combinedNotif!!.number)
+    assertTrue(
+      combinedNotif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty().contains("1 new build ready"),
+    )
+
+    // 4. Opening the app clears the launcher dot notification
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+    assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+
+    // 5. Returning to background after everything is installed keeps the launcher dot cleared
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/rodeo",
+              runNumber = 90,
+              stage = WidgetRepoStage.INSTALLED,
+              isInstalledOnDevice = true,
+            ),
+          ),
+      ),
+    )
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+    assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
   }
 }

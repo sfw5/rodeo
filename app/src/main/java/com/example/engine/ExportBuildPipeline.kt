@@ -696,6 +696,7 @@ object ExportBuildPipeline {
         hasVersionDowngrade = compat is InstallCompatibility.VersionDowngrade,
       )
     }
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
     TermuxApkBuilder.emitStatusEvent(
       TermuxStatusEvent.ApkReady(

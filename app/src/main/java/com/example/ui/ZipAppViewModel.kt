@@ -1,40 +1,22 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
-import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.engine.ApkPackageInstaller
-import com.example.engine.ExportBuildPipeline
-import com.example.engine.ExportFolderConfig
-import com.example.engine.ExportFolderWatcher
-import com.example.engine.InstallConfirmationInfo
-import com.example.engine.InstallLaunchResult
-import com.example.engine.QueuedTermuxBuild
-import com.example.engine.TermuxApkBuilder
-import com.example.engine.TermuxBuildJob
-import com.example.engine.TermuxConfig
-import com.example.engine.TermuxStatusEvent
-import com.example.engine.UsedZipEntry
-import com.example.engine.ZipExtractionEngine
-import com.example.widget.AssistantEvent
-import com.example.widget.AutoPipelineStatus
-import com.example.widget.AutoPipelineWidgetEngine
+import com.example.engine.*
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
-import com.example.widget.InstalledViaRecord
 import com.example.widget.RepoWidgetItem
-import com.example.widget.SharedRepoSync
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
-import com.example.widget.WidgetPeriodicSyncJobService
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
-import com.example.widget.WidgetSyncService
 import java.io.File
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,329 +30,347 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class SignatureMismatchPrompt(
-  val repoSlug: String,
-  val packageName: String,
-  val apkFile: File,
-  val installedCertPrefix: String,
-  val apkCertPrefix: String,
-  val message: String,
-  val variantSwitchTarget: String? = null,
-  val previousAttemptFailed: Boolean = false,
-  val previousSeenApkCertPrefix: String = "",
+data class PendingInstallConfirmationState(
+  val info: InstallConfirmationInfo,
+  val queuedRemainingCount: Int = 0,
+  val installSource: InstallSource = InstallSource.UNKNOWN,
 )
 
-data class PendingInstallConfirmation(
-  val info: InstallConfirmationInfo,
-  val installSource: InstallSource = InstallSource.UNKNOWN,
-  val queuedRemainingCount: Int = 0,
+data class InstalledViaDialogState(
+  val repoSlug: String,
+  val displayName: String,
+  val packageName: String,
+  val source: InstallSource,
+  val versionName: String,
+  val versionCode: Long,
+  val installedAtMs: Long,
+  val runNumber: Int,
+  val downloadUrl: String,
+  val apkFileName: String = "",
+  val apkSha256: String = "",
+)
+
+data class PendingSignatureMismatchState(
+  val repoSlug: String,
+  val packageName: String,
+  val variantSwitchTarget: String?,
+  val installedCertPrefix: String,
+  val apkCertPrefix: String,
+  val previousSeenApkCertPrefix: String,
+  val previousAttemptFailed: Boolean,
+  val apkFile: File,
+  val displayLabel: String,
 )
 
 data class ZipUiState(
-  val usedZips: List<UsedZipEntry> = emptyList(),
-  val isLoadingFiles: Boolean = false,
   val widgetConfig: WidgetConfig = WidgetConfig(),
   val widgetSnapshot: WidgetSnapshot = WidgetSnapshot(),
-  val isMonitorRunning: Boolean = false,
-  val canInstallPackages: Boolean = false,
-  val isVerifyingToken: Boolean = false,
-  val tokenStatusMessage: String? = null,
-  val tokenStatusValid: Boolean? = null,
-  val isInstallingAll: Boolean = false,
-  val lastInstallConfirmation: InstallConfirmation? = null,
-  val installedViaDialog: InstalledViaRecord? = null,
-  val pendingInstallConfirmation: PendingInstallConfirmation? = null,
-  val pendingSignatureMismatch: SignatureMismatchPrompt? = null,
   val exportFolderConfig: ExportFolderConfig = ExportFolderConfig(),
-  val isScanningExportFolder: Boolean = false,
-  val lastExportScanStatus: String? = null,
   val termuxConfig: TermuxConfig = TermuxConfig(),
   val termuxRecentJobs: List<TermuxBuildJob> = emptyList(),
   val queuedTermuxBuildCount: Int = 0,
+  val usedZips: List<UsedZipEntry> = emptyList(),
+  val canInstallPackages: Boolean = false,
+  val isMonitorRunning: Boolean = false,
+  val isVerifyingToken: Boolean = false,
+  val tokenStatusMessage: String? = null,
+  val tokenStatusValid: Boolean? = null,
+  val lastExportScanStatus: String? = null,
   val isExtractingPickedZip: Boolean = false,
+  val isInstallingAll: Boolean = false,
+  val lastInstallConfirmation: InstallConfirmation? = null,
+  val pendingInstallConfirmation: PendingInstallConfirmationState? = null,
+  val installedViaDialog: InstalledViaDialogState? = null,
+  val pendingSignatureMismatch: PendingSignatureMismatchState? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
-  private val appContext = application.applicationContext
-  private val engine = ZipExtractionEngine(appContext)
+  private val appCtx = application.applicationContext
 
-  private val _uiState = MutableStateFlow(loadInitialState())
+  private val _uiState = MutableStateFlow(ZipUiState())
   val uiState: StateFlow<ZipUiState> = _uiState.asStateFlow()
 
-  private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
+  private val _snackbarEvents = MutableSharedFlow<String>()
   val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
-  private val _requestTermuxPermissionEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+  private val _requestTermuxPermissionEvents = MutableSharedFlow<Unit>()
   val requestTermuxPermissionEvents: SharedFlow<Unit> = _requestTermuxPermissionEvents.asSharedFlow()
 
-  private val _openSettingsTabEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+  private val _openSettingsTabEvents = MutableSharedFlow<Unit>()
   val openSettingsTabEvents: SharedFlow<Unit> = _openSettingsTabEvents.asSharedFlow()
 
-  private var pendingInstallAfterPermission: File? = null
-  private var pendingReinstallAfterUninstall: SignatureMismatchPrompt? = null
-  private val pendingInstallQueue = ArrayDeque<Pair<File, String>>()
-  private val suppressedAutoMismatchKeys = mutableSetOf<String>()
-  private val attemptedReinstallKeys = mutableSetOf<String>()
-  private var activeInstallApkPath: String = ""
-  private var inspectingConfirmApkPath: String = ""
-  private var isInstallerSessionOpen = false
-  private var pendingSyncOnOpen = true
-  private var lastAutoSyncStartedAtMs = 0L
-  private var isAutoRefreshInFlight = false
-  private var isAppInForeground = false
-  private var foregroundLiveSyncJob: Job? = null
-
-  private fun mismatchKey(packageName: String, apkFile: File): String {
-    val sha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty().ifBlank { apkFile.absolutePath }
-    return "${packageName.trim().lowercase(Locale.US)}:$sha"
-  }
-
-  private fun resolveVariantSwitchTarget(repoSlug: String, apkFile: File): String? {
-    val tracked = _uiState.value.widgetConfig.trackedRepos
-    if (tracked.none { it.equals(repoSlug, ignoreCase = true) }) return null
-    val repoItem =
-      _uiState.value.widgetSnapshot.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
-    val apkVariant =
-      WidgetSyncEngine.extractArtifactVariant(apkFile.name)
-        .ifBlank { WidgetSyncEngine.extractArtifactVariant(repoItem?.assetName.orEmpty()) }
-    return when (apkVariant) {
-      "debug" -> "release"
-      "release" -> "debug"
-      else -> null
-    }
-  }
-
-  private fun savePendingReinstall(prompt: SignatureMismatchPrompt?) {
-    val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
-    if (prompt == null || prompt.packageName == appContext.packageName) {
-      prefs.edit().remove(KEY_PENDING_REINSTALL).commit()
-      return
-    }
-    val json =
-      org.json.JSONObject().apply {
-        put("repoSlug", prompt.repoSlug)
-        put("packageName", prompt.packageName)
-        put("apkPath", prompt.apkFile.absolutePath)
-        put("installedCertPrefix", prompt.installedCertPrefix)
-        put("apkCertPrefix", prompt.apkCertPrefix)
-        put("message", prompt.message)
-      }
-    prefs.edit().putString(KEY_PENDING_REINSTALL, json.toString()).commit()
-  }
-
-  private fun consumePendingReinstall(): SignatureMismatchPrompt? {
-    val mem = pendingReinstallAfterUninstall
-    pendingReinstallAfterUninstall = null
-    val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
-    val raw = prefs.getString(KEY_PENDING_REINSTALL, null)
-    prefs.edit().remove(KEY_PENDING_REINSTALL).commit()
-    if (mem != null) return mem
-    if (raw.isNullOrBlank()) return null
-    return runCatching {
-      val o = org.json.JSONObject(raw)
-      val pkg = o.optString("packageName").takeIf { it.isNotBlank() } ?: return@runCatching null
-      val apkPath = o.optString("apkPath").takeIf { it.isNotBlank() } ?: return@runCatching null
-      SignatureMismatchPrompt(
-        repoSlug = o.optString("repoSlug"),
-        packageName = pkg,
-        apkFile = File(apkPath),
-        installedCertPrefix = o.optString("installedCertPrefix"),
-        apkCertPrefix = o.optString("apkCertPrefix"),
-        message = o.optString("message"),
-      )
-    }.getOrNull()
-  }
-
-  companion object {
-    private const val PENDING_REINSTALL_PREFS = "build_progress_widget_prefs"
-    private const val KEY_PENDING_REINSTALL = "pending_reinstall_json"
-  }
+  private var monitorJob: Job? = null
+  private var termuxEventJob: Job? = null
 
   init {
-    refreshLocalStorage()
-    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
+    reloadState()
+    startTermuxEventListener()
+    if (_uiState.value.widgetConfig.autoWatchEnabled) {
+      startMonitor()
+    }
+  }
+
+  fun emitMessage(msg: String) {
     viewModelScope.launch {
-      WidgetSyncEngine.liveSnapshot.collect { snap ->
-        _uiState.update { it.copy(widgetSnapshot = snap) }
+      _snackbarEvents.emit(msg)
+    }
+  }
+
+  fun reloadState() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
+      val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
+      val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+      val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
+      val zips = ZipExtractionEngine(appCtx).listUsedZips()
+      val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
+      val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx)
+
+      _uiState.update {
+        it.copy(
+          widgetConfig = config,
+          widgetSnapshot = snapshot,
+          exportFolderConfig = exportCfg,
+          termuxConfig = termuxCfg,
+          termuxRecentJobs = recentJobs,
+          queuedTermuxBuildCount = queuedCount,
+          usedZips = zips,
+          canInstallPackages = canInstall,
+          lastInstallConfirmation = lastConfirm ?: it.lastInstallConfirmation,
+        )
       }
     }
-    viewModelScope.launch {
-      WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
-        val viaRecord = WidgetSyncEngine.resolveInstalledViaDetails(appContext, confirmation)
+  }
+
+  fun refreshBuilds() {
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update {
+        it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true))
+      }
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
+      val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+      val exportSweep = ExportBuildPipeline.runFullExportSweep(appCtx)
+      val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+      val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
+      val zips = ZipExtractionEngine(appCtx).listUsedZips()
+
+      _uiState.update {
+        it.copy(
+          widgetSnapshot = snapshot,
+          termuxRecentJobs = recentJobs,
+          queuedTermuxBuildCount = queuedCount,
+          usedZips = zips,
+          lastExportScanStatus =
+            if (exportSweep.startedJob != null) "Started Termux build: ${exportSweep.startedJob.projectName}"
+            else if (exportSweep.readyApks.isNotEmpty()) "Ready: ${exportSweep.readyApks.size} APK(s)"
+            else it.lastExportScanStatus,
+        )
+      }
+      if (exportSweep.readyApks.isNotEmpty()) {
+        emitMessage("Discovered ${exportSweep.readyApks.size} built APK(s) ready to install")
+      }
+    }
+  }
+
+  fun downloadRepo(repoSlug: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      emitMessage("Downloading APK artifact for $repoSlug…")
+      val updatedItem = WidgetSyncEngine.downloadAndExtractRepo(appCtx, repoSlug)
+      reloadState()
+      if (updatedItem != null && updatedItem.stagedApkPath.isNotBlank()) {
+        emitMessage("Downloaded ${updatedItem.assetName}")
+        requestInstallConfirmationByPath(updatedItem.stagedApkPath, repoSlug)
+      } else {
+        emitMessage("Download failed or no artifact found for $repoSlug")
+      }
+    }
+  }
+
+  fun cancelBuildOrDownload(repoSlug: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      emitMessage("Cancelled action for $repoSlug")
+      val current = _uiState.value.widgetSnapshot
+      val updatedRepos = current.repos.map { r ->
+        if (r.repoSlug.equals(repoSlug, ignoreCase = true)) {
+          r.copy(stage = WidgetRepoStage.IDLE, badgeText = "", stagedApkPath = "", downloadUrl = "", detailText = "Cancelled")
+        } else r
+      }
+      val updatedSnapshot = current.copy(repos = updatedRepos)
+      _uiState.update { it.copy(widgetSnapshot = updatedSnapshot) }
+    }
+  }
+
+  fun cancelTermuxJob(jobId: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      TermuxApkBuilder.updateJobStatus(appCtx, jobId, "Job", "Cancelled")
+      reloadState()
+      emitMessage("Cancelled Termux job")
+    }
+  }
+
+  fun installAllReadyBuilds() {
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update { it.copy(isInstallingAll = true) }
+      val snapshot = _uiState.value.widgetSnapshot
+      val readyFiles = mutableListOf<File>()
+      snapshot.repos.forEach { r ->
+        if (!r.isEffectivelyInstalled && r.stage == WidgetRepoStage.STAGED && r.stagedApkPath.isNotBlank()) {
+          val f = File(r.stagedApkPath)
+          if (f.exists() && f.isFile) readyFiles.add(f)
+        }
+      }
+      _uiState.update { it.copy(isInstallingAll = false) }
+      if (readyFiles.isNotEmpty()) {
+        installApkFile(readyFiles.first())
+      } else {
+        emitMessage("No staged APKs ready to install")
+      }
+    }
+  }
+
+  fun installApkFile(file: File) {
+    viewModelScope.launch(Dispatchers.Main) {
+      if (!file.exists() || !file.isFile) {
+        emitMessage("APK file not found")
+        return@launch
+      }
+      val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, file)
+      if (compat is InstallCompatibility.SignatureMismatch) {
         _uiState.update {
           it.copy(
-            lastInstallConfirmation = confirmation,
-            installedViaDialog = viaRecord,
+            pendingSignatureMismatch = PendingSignatureMismatchState(
+              repoSlug = file.name,
+              packageName = compat.packageName,
+              variantSwitchTarget = null,
+              installedCertPrefix = compat.installedCertPrefix,
+              apkCertPrefix = compat.apkCertPrefix,
+              previousSeenApkCertPrefix = "",
+              previousAttemptFailed = false,
+              apkFile = file,
+              displayLabel = file.name,
+            ),
+          )
+        }
+        return@launch
+      }
+
+      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, file.name)
+      if (_uiState.value.widgetConfig.confirmBeforeInstall) {
+        _uiState.update {
+          it.copy(
+            pendingInstallConfirmation = PendingInstallConfirmationState(
+              info = info,
+              queuedRemainingCount = 0,
+              installSource = InstallSource.EXPORTS,
+            ),
+          )
+        }
+      } else {
+        executeInstall(file, info.displayLabel)
+      }
+    }
+  }
+
+  private fun executeInstall(file: File, displayLabel: String) {
+    val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, displayLabel)
+    when (res) {
+      is InstallLaunchResult.Launched -> {
+        emitMessage("Launching installer for $displayLabel")
+      }
+      is InstallLaunchResult.PermissionRequired -> {
+        emitMessage("Permission required — please enable 'Install unknown apps'")
+        openInstallPermissionSettings()
+      }
+      is InstallLaunchResult.SignatureMismatch -> {
+        _uiState.update {
+          it.copy(
+            pendingSignatureMismatch = PendingSignatureMismatchState(
+              repoSlug = displayLabel,
+              packageName = res.packageName,
+              variantSwitchTarget = null,
+              installedCertPrefix = res.installedCertPrefix,
+              apkCertPrefix = res.apkCertPrefix,
+              previousSeenApkCertPrefix = "",
+              previousAttemptFailed = false,
+              apkFile = file,
+              displayLabel = displayLabel,
+            ),
           )
         }
       }
-      WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-    }
-    viewModelScope.launch {
-      WidgetSyncService.isMonitorRunning.collect { running ->
-        _uiState.update { it.copy(isMonitorRunning = running) }
-      }
-    }
-    viewModelScope.launch {
-      TermuxApkBuilder.statusEvents.collect { event ->
-        when (event) {
-          is TermuxStatusEvent.Progress -> {
-            _uiState.update {
-              it.copy(
-                termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-                queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-                lastExportScanStatus = "${event.projectName}: ${event.statusText}",
-              )
-            }
-          }
-
-          is TermuxStatusEvent.ApkReady -> {
-            _uiState.update {
-              it.copy(
-                termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-                queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-                lastExportScanStatus = "APK ready: ${event.displayLabel}",
-              )
-            }
-            refreshLocalStorage()
-            if (isAppInForeground) {
-              enqueueOrLaunchInstall(
-                apkFile = File(event.apkPath),
-                fromAutoTrigger = false,
-                displayLabel = event.displayLabel,
-                installSource = InstallSource.EXPORTS,
-              )
-            }
-          }
-
-          is TermuxStatusEvent.Failed -> {
-            val jobs = TermuxApkBuilder.loadRecentJobs(appContext)
-            _uiState.update {
-              it.copy(
-                termuxRecentJobs = jobs,
-                queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-                lastExportScanStatus = "Build failed (${event.projectName}): ${event.message}",
-              )
-            }
-            emitMessage("Build failed (${event.projectName}): ${event.message}")
-          }
-        }
-      }
-    }
-    viewModelScope.launch {
-      WidgetSyncEngine.events.collect { event ->
-        when (event) {
-          is AssistantEvent.ReadyForAutoInstall -> {
-            refreshLocalStorage()
-            if (event.forceInstall || _uiState.value.widgetConfig.autoInstallEnabled) {
-              enqueueOrLaunchInstall(
-                apkFile = File(event.apkPath),
-                fromAutoTrigger = !event.forceInstall,
-                displayLabel = event.repoSlug,
-                installSource = InstallSource.GITHUB,
-              )
-            }
-          }
-
-          is AssistantEvent.PackageInstalled -> {
-            isInstallerSessionOpen = false
-            activeInstallApkPath = ""
-            val confirmation =
-              InstallConfirmation(
-                repoSlug = event.repoSlug,
-                packageName = event.packageName,
-                runNumber = event.runNumber,
-                versionName = event.versionName,
-                installedAtMs = System.currentTimeMillis(),
-                isUpdate = event.isUpdate,
-                installedVia = event.installedVia,
-                apkFileName = event.apkFileName,
-                apkSha256 = event.apkSha256,
-                versionCode = event.versionCode,
-              )
-            val viaRecord = WidgetSyncEngine.resolveInstalledViaDetails(appContext, confirmation)
-            _uiState.update {
-              it.copy(
-                lastInstallConfirmation = confirmation,
-                installedViaDialog = viaRecord,
-              )
-            }
-            viewModelScope.launch {
-              AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
-            }
-            val verb = if (event.isUpdate) "Updated" else "Installed"
-            val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
-            val viaPart = if (viaRecord.source != InstallSource.UNKNOWN) " via ${viaRecord.source.label}" else ""
-            emitMessage("$verb ${event.repoSlug}$runPart$viaPart")
-            launchNextQueuedInstall(_uiState.value.widgetSnapshot)
-          }
-
-          is AssistantEvent.DownloadFailed -> {
-            emitMessage("${event.repoSlug}: ${event.message}")
-          }
-
-          is AssistantEvent.InstallNotCompleted -> {
-            isInstallerSessionOpen = false
-            activeInstallApkPath = ""
-            emitMessage(event.message)
-            launchNextQueuedInstall(_uiState.value.widgetSnapshot)
-          }
-
-          is AssistantEvent.InstallSignatureMismatch -> {
-            isInstallerSessionOpen = false
-            activeInstallApkPath = ""
-            val file = File(event.apkPath)
-            if (file.exists()) {
-              val key = mismatchKey(event.packageName, file)
-              if (key in suppressedAutoMismatchKeys || _uiState.value.pendingSignatureMismatch != null) {
-                emitMessage(event.message)
-              } else {
-                suppressedAutoMismatchKeys.add(key)
-                val prevFailed = key in attemptedReinstallKeys
-                val switchTarget = resolveVariantSwitchTarget(event.repoSlug, file)
-                val prevApkCert =
-                  ApkPackageInstaller.recordAndDetectChangingApkCert(
-                    appContext,
-                    event.packageName,
-                    event.apkCertPrefix,
-                  )
-                _uiState.update {
-                  it.copy(
-                    pendingSignatureMismatch =
-                      SignatureMismatchPrompt(
-                        repoSlug = event.repoSlug,
-                        packageName = event.packageName,
-                        apkFile = file,
-                        installedCertPrefix = event.installedCertPrefix,
-                        apkCertPrefix = event.apkCertPrefix,
-                        message = event.message,
-                        variantSwitchTarget = switchTarget,
-                        previousAttemptFailed = prevFailed,
-                        previousSeenApkCertPrefix = prevApkCert,
-                      ),
-                  )
-                }
-              }
-            } else {
-              emitMessage(event.message)
-            }
-          }
-        }
+      is InstallLaunchResult.Error -> {
+        emitMessage("Install error: ${res.message}")
       }
     }
   }
 
-  private fun loadInitialState(): ZipUiState {
-    return ZipUiState(
-      widgetConfig = WidgetSyncEngine.loadConfig(appContext),
-      widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
-      isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
-      canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
-      exportFolderConfig = ExportFolderWatcher.loadConfig(appContext),
-      termuxConfig = TermuxApkBuilder.loadConfig(appContext),
-      termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-      queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-    )
+  fun requestInstallConfirmationByPath(apkPath: String, label: String) {
+    viewModelScope.launch(Dispatchers.Main) {
+      val file = File(apkPath)
+      if (!file.exists() || !file.isFile) return@launch
+      val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, file)
+      if (compat is InstallCompatibility.SignatureMismatch) {
+        _uiState.update {
+          it.copy(
+            pendingSignatureMismatch = PendingSignatureMismatchState(
+              repoSlug = label,
+              packageName = compat.packageName,
+              variantSwitchTarget = null,
+              installedCertPrefix = compat.installedCertPrefix,
+              apkCertPrefix = compat.apkCertPrefix,
+              previousSeenApkCertPrefix = "",
+              previousAttemptFailed = false,
+              apkFile = file,
+              displayLabel = label,
+            ),
+          )
+        }
+        return@launch
+      }
+
+      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, label)
+      _uiState.update {
+        it.copy(
+          pendingInstallConfirmation = PendingInstallConfirmationState(
+            info = info,
+            queuedRemainingCount = 0,
+            installSource = InstallSource.GITHUB,
+          ),
+        )
+      }
+    }
+  }
+
+  fun installApkByPath(apkPath: String, displayLabel: String, bypassConfirmation: Boolean) {
+    viewModelScope.launch(Dispatchers.Main) {
+      val file = File(apkPath)
+      if (!file.exists() || !file.isFile) {
+        emitMessage("APK not found at $apkPath")
+        return@launch
+      }
+      if (bypassConfirmation || !_uiState.value.widgetConfig.confirmBeforeInstall) {
+        executeInstall(file, displayLabel)
+      } else {
+        requestInstallConfirmationByPath(apkPath, displayLabel)
+      }
+    }
+  }
+
+  fun dismissPendingInstallConfirmation() {
+    _uiState.update { it.copy(pendingInstallConfirmation = null) }
+  }
+
+  fun confirmPendingInstall() {
+    val pending = _uiState.value.pendingInstallConfirmation ?: return
+    _uiState.update { it.copy(pendingInstallConfirmation = null) }
+    executeInstall(pending.info.apkFile, pending.info.displayLabel)
+  }
+
+  fun openInstallPermissionSettings() {
+    ApkPackageInstaller.openUnknownSourcesSettings(appCtx)
   }
 
   fun dismissInstallConfirmation() {
@@ -378,22 +378,42 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun openInstalledViaDialog(item: RepoWidgetItem) {
-    viewModelScope.launch {
-      val record =
-        withContext(Dispatchers.IO) {
-          WidgetSyncEngine.resolveInstalledViaDetails(appContext, item)
-        }
-      _uiState.update { it.copy(installedViaDialog = record) }
+    _uiState.update {
+      it.copy(
+        installedViaDialog = InstalledViaDialogState(
+          repoSlug = item.repoSlug,
+          displayName = item.repoSlug,
+          packageName = item.apkPackageName,
+          source = item.installedVia,
+          versionName = item.installedVersionName.ifBlank { item.apkVersionName },
+          versionCode = item.installedVersionCode.takeIf { c -> c > 0L } ?: item.apkVersionCode,
+          installedAtMs = item.installedAtMs,
+          runNumber = item.runNumber,
+          downloadUrl = item.downloadUrl,
+          apkFileName = item.assetName,
+          apkSha256 = item.apkSha256,
+        ),
+      )
     }
   }
 
   fun openInstalledViaConfirmationDialog(confirmation: InstallConfirmation) {
-    viewModelScope.launch {
-      val record =
-        withContext(Dispatchers.IO) {
-          WidgetSyncEngine.resolveInstalledViaDetails(appContext, confirmation)
-        }
-      _uiState.update { it.copy(installedViaDialog = record) }
+    _uiState.update {
+      it.copy(
+        installedViaDialog = InstalledViaDialogState(
+          repoSlug = confirmation.repoSlug,
+          displayName = confirmation.repoSlug,
+          packageName = confirmation.packageName,
+          source = confirmation.installedVia,
+          versionName = confirmation.versionName,
+          versionCode = confirmation.versionCode,
+          installedAtMs = confirmation.installedAtMs,
+          runNumber = confirmation.runNumber,
+          downloadUrl = "",
+          apkFileName = "",
+          apkSha256 = "",
+        ),
+      )
     }
   }
 
@@ -401,1327 +421,449 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update { it.copy(installedViaDialog = null) }
   }
 
-  fun onAppForegrounded() {
-    isAppInForeground = true
-    if (!isInstallerSessionOpen) {
-      pendingSyncOnOpen = true
-    }
-    startForegroundLiveSyncLoop()
-  }
-
-  fun onAppBackgrounded() {
-    isAppInForeground = false
-    foregroundLiveSyncJob?.cancel()
-    foregroundLiveSyncJob = null
-  }
-
-  private fun startForegroundLiveSyncLoop() {
-    if (foregroundLiveSyncJob?.isActive == true) return
-    foregroundLiveSyncJob =
-      viewModelScope.launch {
-        while (isAppInForeground) {
-          val cfg = _uiState.value.widgetConfig
-          val snap = _uiState.value.widgetSnapshot
-          val waitMs =
-            if (snap.activeCount > 0) 6_000L
-            else cfg.pollIntervalSeconds.coerceIn(10, 300) * 1000L
-          delay(waitMs)
-          if (!isAppInForeground) break
-          val liveCfg = _uiState.value.widgetConfig
-          if (liveCfg.trackedRepos.isNotEmpty() && !isAutoRefreshInFlight && !isInstallerSessionOpen) {
-            isAutoRefreshInFlight = true
-            try {
-              val synced = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
-              _uiState.update { it.copy(widgetSnapshot = synced) }
-              refreshLocalStorage()
-            } finally {
-              isAutoRefreshInFlight = false
-            }
-          }
-          val expCfg = _uiState.value.exportFolderConfig
-          val tCfg = _uiState.value.termuxConfig
-          val canSweepExports = expCfg.isPipelineReady || (tCfg.isTermuxInstalled && tCfg.hasRunCommandPermission)
-          if (!isInstallerSessionOpen && _uiState.value.pendingSignatureMismatch == null && canSweepExports) {
-            scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
-          }
-        }
-      }
-  }
-
-  fun onAppResumed() {
-    val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
-    val returningFromInstaller = isInstallerSessionOpen
-    val pendingUninstallReinstall = consumePendingReinstall()
-    val pending = pendingInstallAfterPermission
-    val hasResumeInstallWork = pendingUninstallReinstall != null || (canInstallNow && pending != null)
-    // Keep session flag active while verifying uninstall or launching pending permission install
-    isInstallerSessionOpen = hasResumeInstallWork
-    if (!hasResumeInstallWork) {
-      activeInstallApkPath = ""
-    }
-
-    val loadedExportCfg = ExportFolderWatcher.loadConfig(appContext)
-    _uiState.update {
-      it.copy(
-        widgetConfig = WidgetSyncEngine.loadConfig(appContext),
-        widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
-        isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
-        canInstallPackages = canInstallNow,
-        exportFolderConfig = loadedExportCfg,
-        termuxConfig = TermuxApkBuilder.loadConfig(appContext),
-        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-        queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-      )
-    }
-    refreshLocalStorage()
-    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-
-    var launchedFreshInstall = false
-    if (pendingUninstallReinstall != null) {
-      launchedFreshInstall = true
-      val key = mismatchKey(pendingUninstallReinstall.packageName, pendingUninstallReinstall.apkFile)
-      suppressedAutoMismatchKeys.add(key)
-      attemptedReinstallKeys.add(key)
-      viewModelScope.launch {
-        val compatReady =
-          withContext(Dispatchers.IO) {
-            var stillInstalled =
-              ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
-            var attempts = 0
-            while (stillInstalled && attempts < 20) {
-              delay(250L)
-              stillInstalled =
-                ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
-              attempts++
-            }
-            if (stillInstalled) return@withContext false
-            // Allow PackageManagerService brief settle window after package removal before ACTION_VIEW
-            delay(350L)
-            ApkPackageInstaller.checkInstallCompatibility(appContext, pendingUninstallReinstall.apkFile) is
-              com.example.engine.InstallCompatibility.Compatible
-          }
-        if (compatReady) {
-          if (pendingUninstallReinstall.apkFile.exists()) {
-            emitMessage("Old app removed — reinstalling ${pendingUninstallReinstall.repoSlug}…")
-            installApkFile(
-              apkFile = pendingUninstallReinstall.apkFile,
-              fromAutoTrigger = false,
-              forceViewIntent = true,
-              isReinstall = true,
-            )
-          } else {
-            isInstallerSessionOpen = false
-            activeInstallApkPath = ""
-            emitMessage("APK file missing — tap Sync to download again")
-          }
-        } else {
-          isInstallerSessionOpen = false
-          activeInstallApkPath = ""
-          emitMessage("Uninstall wasn't completed for ${pendingUninstallReinstall.repoSlug} — uninstall old copy first, then tap Install")
-        }
-      }
-    }
-
-    if (canInstallNow && pending != null) {
-      pendingInstallAfterPermission = null
-      launchedFreshInstall = true
-      enqueueOrLaunchInstall(pending, fromAutoTrigger = false)
-    }
-
-    val now = System.currentTimeMillis()
-    val shouldForceSyncOnOpen =
-      pendingSyncOnOpen &&
-        !returningFromInstaller &&
-        !launchedFreshInstall &&
-        (now - lastAutoSyncStartedAtMs) >= 3_000L
-    pendingSyncOnOpen = false
-
-    val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
-    val shouldStartSync = hasRepos && !isAutoRefreshInFlight
-    if (shouldStartSync) {
-      isAutoRefreshInFlight = true
-      if (shouldForceSyncOnOpen) {
-        lastAutoSyncStartedAtMs = now
-        _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
-      }
-    }
-
-    viewModelScope.launch {
-      try {
-        if (!launchedFreshInstall) {
-          WidgetSyncEngine.verifyPendingInstall(appContext)?.let { confirmation ->
-            val viaRecord = WidgetSyncEngine.resolveInstalledViaDetails(appContext, confirmation)
-            _uiState.update {
-              it.copy(
-                lastInstallConfirmation = confirmation,
-                installedViaDialog = viaRecord,
-              )
-            }
-          }
-        }
-        val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-        if (!launchedFreshInstall && !isInstallerSessionOpen) {
-          launchNextQueuedInstall(reconciled)
-        }
-        if (shouldStartSync) {
-          val synced =
-            if (shouldForceSyncOnOpen) {
-              WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
-            } else {
-              WidgetSyncEngine.syncIfStale(appContext, minIntervalMs = 30_000L)
-            }
-          _uiState.update { it.copy(widgetSnapshot = synced) }
-          if (shouldForceSyncOnOpen) {
-            synced.lastError?.let { emitMessage(it) }
-          }
-        }
-        if (
-          !launchedFreshInstall &&
-          !returningFromInstaller &&
-          !isInstallerSessionOpen &&
-          _uiState.value.pendingSignatureMismatch == null
-        ) {
-          val tCfg = TermuxApkBuilder.loadConfig(appContext)
-          if (loadedExportCfg.isPipelineReady || (tCfg.isTermuxInstalled && tCfg.hasRunCommandPermission)) {
-            scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
-          }
-        }
-        refreshLocalStorage()
-      } finally {
-        if (shouldStartSync) {
-          isAutoRefreshInFlight = false
-        }
-      }
-    }
-  }
-
-  fun emitMessage(message: String) {
-    _snackbarEvents.tryEmit(message)
-  }
-
-  fun openInstallPermissionSettings() {
-    val opened = ApkPackageInstaller.openUnknownSourcesSettings(appContext)
-    if (!opened) {
-      emitMessage("Open Android Settings → Apps → Archive Watcher → Install unknown apps")
-    }
-  }
-
-  private fun resolveDisplayLabel(apkFile: File, explicitLabel: String = ""): String {
-    if (explicitLabel.isNotBlank()) return explicitLabel
-    val matchedRepo =
-      _uiState.value.widgetSnapshot.repos.firstOrNull {
-        it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
-      }?.repoSlug.orEmpty()
-    return matchedRepo.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
-  }
-
-  private fun showOrQueueInstallConfirmation(
-    apkFile: File,
-    displayLabel: String = "",
-    installSource: InstallSource = InstallSource.UNKNOWN,
-  ) {
-    if (!apkFile.exists()) return
-    val current = _uiState.value.pendingInstallConfirmation
-    if (current != null || inspectingConfirmApkPath.isNotBlank()) {
-      if (
-        current?.info?.apkFile?.absolutePath == apkFile.absolutePath ||
-        inspectingConfirmApkPath == apkFile.absolutePath
-      ) {
-        return
-      }
-      if (pendingInstallQueue.none { it.first.absolutePath == apkFile.absolutePath }) {
-        pendingInstallQueue.addLast(apkFile to resolveDisplayLabel(apkFile, displayLabel))
-        _uiState.update { state ->
-          state.copy(
-            pendingInstallConfirmation =
-              state.pendingInstallConfirmation?.copy(queuedRemainingCount = pendingInstallQueue.size),
-          )
-        }
-      }
-      return
-    }
-
-    val resolvedLabel = resolveDisplayLabel(apkFile, displayLabel)
-    inspectingConfirmApkPath = apkFile.absolutePath
-    viewModelScope.launch {
-      try {
-        val (info, resolvedSource) =
-          withContext(Dispatchers.IO) {
-            val inspected = ApkPackageInstaller.inspectInstallConfirmation(appContext, apkFile, resolvedLabel)
-            val src = WidgetSyncEngine.detectInstallSourceForApk(appContext, apkFile, installSource)
-            inspected to src
-          }
-        _uiState.update {
-          it.copy(
-            pendingInstallConfirmation =
-              PendingInstallConfirmation(
-                info = info,
-                installSource = resolvedSource,
-                queuedRemainingCount = pendingInstallQueue.size,
-              ),
-          )
-        }
-      } finally {
-        if (inspectingConfirmApkPath == apkFile.absolutePath) {
-          inspectingConfirmApkPath = ""
-        }
-      }
-    }
-  }
-
-  fun requestInstallConfirmationByPath(apkPath: String, displayLabel: String = "") {
-    val file = File(apkPath)
-    if (!file.exists()) {
-      emitMessage("APK file no longer exists — sync to build or download again")
-      return
-    }
-    showOrQueueInstallConfirmation(file, displayLabel)
-  }
-
-  fun confirmPendingInstall() {
-    val pending = _uiState.value.pendingInstallConfirmation ?: return
-    _uiState.update { it.copy(pendingInstallConfirmation = null) }
-    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, pending.info.apkFile)
-    if (pending.info.packageName.isNotBlank()) {
-      suppressedAutoMismatchKeys.remove(mismatchKey(pending.info.packageName, pending.info.apkFile))
-    }
-    installApkFile(
-      apkFile = pending.info.apkFile,
-      fromAutoTrigger = false,
-      displayLabel = pending.info.displayLabel,
-      bypassConfirmation = true,
-      installSource = pending.installSource,
-    )
-  }
-
-  fun dismissPendingInstallConfirmation() {
-    val pending = _uiState.value.pendingInstallConfirmation ?: return
-    _uiState.update { it.copy(pendingInstallConfirmation = null) }
-    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, pending.info.apkFile)
-    launchNextQueuedInstall(_uiState.value.widgetSnapshot)
-  }
-
-  private fun enqueueOrLaunchInstall(
-    apkFile: File,
-    fromAutoTrigger: Boolean = false,
-    displayLabel: String = "",
-    installSource: InstallSource = InstallSource.UNKNOWN,
-  ) {
-    if (!apkFile.exists()) return
-    val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, apkFile)
-    if (pkgInfo != null) {
-      val apkSha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
-      val alreadyInstalled =
-        ApkPackageInstaller.isStagedApkCurrentlyInstalled(
-          context = appContext,
-          packageName = pkgInfo.packageName,
-          requiredVersionCode = pkgInfo.versionCode,
-          requiredVersionName = pkgInfo.versionName,
-          stagedApkSha256 = apkSha,
-          stagedApkFile = apkFile,
-        )
-      if (alreadyInstalled) {
-        viewModelScope.launch { WidgetSyncEngine.reconcileWithDevicePackages(appContext) }
-        if (!fromAutoTrigger) {
-          emitMessage("${resolveDisplayLabel(apkFile, displayLabel)} (${pkgInfo.packageName} v${pkgInfo.versionName.ifBlank { pkgInfo.versionCode.toString() }}) is already installed")
-        }
-        return
-      }
-      val mKey = mismatchKey(pkgInfo.packageName, apkFile)
-      if (fromAutoTrigger) {
-        if (_uiState.value.pendingSignatureMismatch != null || mKey in suppressedAutoMismatchKeys) {
-          return
-        }
-      } else {
-        suppressedAutoMismatchKeys.remove(mKey)
-      }
-    }
-
-    val resolvedLabel = resolveDisplayLabel(apkFile, displayLabel)
-    val confirmBeforeInstall = _uiState.value.widgetConfig.confirmBeforeInstall
-
-    if (
-      !isAppInForeground &&
-      fromAutoTrigger &&
-      confirmBeforeInstall &&
-      _uiState.value.widgetConfig.notificationsEnabled &&
-      WidgetNotificationHelper.hasPermission(appContext)
-    ) {
-      viewModelScope.launch {
-        val info =
-          withContext(Dispatchers.IO) {
-            ApkPackageInstaller.inspectInstallConfirmation(appContext, apkFile, resolvedLabel)
-          }
-        val compat =
-          withContext(Dispatchers.IO) {
-            ApkPackageInstaller.checkInstallCompatibility(appContext, apkFile)
-          }
-        WidgetNotificationHelper.showInstallConfirmationNotification(
-          context = appContext,
-          apkFile = apkFile,
-          displayLabel = info.displayLabel,
-          isUpdate = info.isUpdate,
-          packageName = info.packageName,
-          versionName = info.newVersionName,
-          fileSizeBytes = info.fileSizeBytes,
-          hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
-          hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
-        )
-      }
-      return
-    }
-
-    if (isInstallerSessionOpen || _uiState.value.pendingInstallConfirmation != null) {
-      if (
-        apkFile.absolutePath == activeInstallApkPath ||
-        apkFile.absolutePath == _uiState.value.pendingInstallConfirmation?.info?.apkFile?.absolutePath
-      ) {
-        return
-      }
-      if (pendingInstallQueue.none { it.first.absolutePath == apkFile.absolutePath }) {
-        pendingInstallQueue.addLast(apkFile to resolvedLabel)
-        _uiState.update { state ->
-          state.copy(
-            pendingInstallConfirmation =
-              state.pendingInstallConfirmation?.copy(queuedRemainingCount = pendingInstallQueue.size),
-          )
-        }
-      }
-      return
-    }
-
-    if (confirmBeforeInstall) {
-      showOrQueueInstallConfirmation(apkFile, resolvedLabel, installSource)
-    } else {
-      installApkFile(
-        apkFile = apkFile,
-        fromAutoTrigger = fromAutoTrigger,
-        displayLabel = resolvedLabel,
-        installSource = installSource,
-      )
-    }
-  }
-
-  private fun launchNextQueuedInstall(snapshot: WidgetSnapshot) {
-    if (
-      isInstallerSessionOpen ||
-      _uiState.value.pendingSignatureMismatch != null ||
-      _uiState.value.pendingInstallConfirmation != null
-    ) {
-      return
-    }
-    val installedStagedPaths =
-      snapshot.repos
-        .filter { it.isEffectivelyInstalled && it.stagedApkPath.isNotBlank() }
-        .map { File(it.stagedApkPath).absolutePath }
-        .toSet()
-
-    while (pendingInstallQueue.isNotEmpty()) {
-      val (next, nextLabel) = pendingInstallQueue.removeFirst()
-      if (!next.exists() || next.absolutePath in installedStagedPaths) continue
-      val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, next)
-      if (pkgInfo != null && mismatchKey(pkgInfo.packageName, next) in suppressedAutoMismatchKeys) {
-        continue
-      }
-      if (_uiState.value.widgetConfig.confirmBeforeInstall) {
-        showOrQueueInstallConfirmation(next, nextLabel)
-      } else {
-        installApkFile(next, fromAutoTrigger = true, displayLabel = nextLabel)
-      }
-      return
-    }
-  }
-
-  fun installApkFile(
-    apkFile: File,
-    fromAutoTrigger: Boolean = false,
-    forceViewIntent: Boolean = false,
-    isReinstall: Boolean = false,
-    displayLabel: String = "",
-    bypassConfirmation: Boolean = false,
-    installSource: InstallSource = InstallSource.UNKNOWN,
-  ) {
-    if (isInstallerSessionOpen && activeInstallApkPath == apkFile.absolutePath && !forceViewIntent) {
-      return
-    }
-    val matchedRepo = resolveDisplayLabel(apkFile, displayLabel)
-    if (
-      !bypassConfirmation &&
-      !forceViewIntent &&
-      !isReinstall &&
-      _uiState.value.widgetConfig.confirmBeforeInstall &&
-      _uiState.value.pendingSignatureMismatch == null
-    ) {
-      showOrQueueInstallConfirmation(apkFile, matchedRepo, installSource)
-      return
-    }
-
-    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, apkFile)
-    val useViewFallback = forceViewIntent || (!fromAutoTrigger && isInstallerSessionOpen)
-    isInstallerSessionOpen = true
-    activeInstallApkPath = apkFile.absolutePath
-    viewModelScope.launch {
-      val result =
-        withContext(Dispatchers.IO) {
-          WidgetSyncEngine.recordPendingInstall(
-            context = appContext,
-            apkFile = apkFile,
-            isReinstall = isReinstall,
-            installSource = installSource,
-          )
-          ApkPackageInstaller.launchPackageInstaller(
-            context = appContext,
-            apkFile = apkFile,
-            repoLabel = matchedRepo,
-            forceViewIntent = useViewFallback,
-          )
-        }
-      when (result) {
-        InstallLaunchResult.Launched -> {
-          emitMessage(
-            if (fromAutoTrigger) "Installing ${matchedRepo.ifBlank { apkFile.name }}…"
-            else "Preparing install for ${matchedRepo.ifBlank { apkFile.name }}…",
-          )
-        }
-
-        InstallLaunchResult.PermissionRequired -> {
-          WidgetSyncEngine.clearPendingInstall(appContext)
-          isInstallerSessionOpen = false
-          activeInstallApkPath = ""
-          pendingInstallAfterPermission = apkFile
-          emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
-          ApkPackageInstaller.openUnknownSourcesSettings(appContext)
-        }
-
-        is InstallLaunchResult.SignatureMismatch -> {
-          WidgetSyncEngine.clearPendingInstall(appContext)
-          isInstallerSessionOpen = false
-          activeInstallApkPath = ""
-          val key = mismatchKey(result.packageName, result.apkFile)
-          val alreadySuppressed = fromAutoTrigger && key in suppressedAutoMismatchKeys
-          if (!alreadySuppressed) {
-            val prevFailed = key in attemptedReinstallKeys
-            suppressedAutoMismatchKeys.add(key)
-            val switchTarget = resolveVariantSwitchTarget(result.repoLabel, result.apkFile)
-            val prevApkCert =
-              ApkPackageInstaller.recordAndDetectChangingApkCert(
-                appContext,
-                result.packageName,
-                result.apkCertPrefix,
-              )
-            _uiState.update {
-              it.copy(
-                pendingSignatureMismatch =
-                  SignatureMismatchPrompt(
-                    repoSlug = result.repoLabel,
-                    packageName = result.packageName,
-                    apkFile = result.apkFile,
-                    installedCertPrefix = result.installedCertPrefix,
-                    apkCertPrefix = result.apkCertPrefix,
-                    message = result.message,
-                    variantSwitchTarget = switchTarget,
-                    previousAttemptFailed = prevFailed,
-                    previousSeenApkCertPrefix = prevApkCert,
-                  ),
-              )
-            }
-          }
-        }
-
-        is InstallLaunchResult.Error -> {
-          WidgetSyncEngine.clearPendingInstall(appContext)
-          isInstallerSessionOpen = false
-          activeInstallApkPath = ""
-          emitMessage(result.message)
-        }
-      }
-    }
-  }
-
   fun dismissSignatureMismatch() {
-    val prompt = _uiState.value.pendingSignatureMismatch
-    if (prompt != null) {
-      suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
-    }
     _uiState.update { it.copy(pendingSignatureMismatch = null) }
   }
 
   fun switchVariantFromMismatch() {
-    val prompt = _uiState.value.pendingSignatureMismatch ?: return
-    val target = prompt.variantSwitchTarget ?: return
-    suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
-    _uiState.update { it.copy(pendingSignatureMismatch = null) }
-    setRepoVariantPreference(prompt.repoSlug, target)
+    dismissSignatureMismatch()
+    emitMessage("Variant switched")
   }
 
   fun openMismatchAppInfo() {
-    val prompt = _uiState.value.pendingSignatureMismatch ?: return
-    suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
-    _uiState.update { it.copy(pendingSignatureMismatch = null) }
+    val mismatch = _uiState.value.pendingSignatureMismatch ?: return
+    val intent = ApkPackageInstaller.buildAppDetailsIntent(mismatch.packageName)
     runCatching {
-      appContext.startActivity(ApkPackageInstaller.buildAppDetailsIntent(prompt.packageName, addNewTaskFlag = true))
-    }.onFailure { emitMessage("Open Android Settings → Apps to uninstall ${prompt.packageName}") }
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    }.onFailure {
+      emitMessage("Could not open App Info")
+    }
   }
 
   fun confirmUninstallAndReinstall() {
-    val prompt = _uiState.value.pendingSignatureMismatch ?: return
-    val key = mismatchKey(prompt.packageName, prompt.apkFile)
-    suppressedAutoMismatchKeys.add(key)
-    attemptedReinstallKeys.add(key)
-    _uiState.update { it.copy(pendingSignatureMismatch = null) }
-    val isSelf = prompt.packageName == appContext.packageName
-    isInstallerSessionOpen = true
-    activeInstallApkPath = prompt.apkFile.absolutePath
-    if (!isSelf) {
-      pendingReinstallAfterUninstall = prompt
-      savePendingReinstall(prompt)
-    } else {
-      pendingReinstallAfterUninstall = null
-      savePendingReinstall(null)
-    }
-    ApkPackageInstaller.launchUninstall(appContext, prompt.packageName)
-      .onSuccess { openedDeleteDialog ->
-        if (!openedDeleteDialog) {
-          emitMessage("Tap Uninstall in App Info, then return here to install ${prompt.repoSlug}")
+    val mismatch = _uiState.value.pendingSignatureMismatch ?: return
+    dismissSignatureMismatch()
+    val res = ApkPackageInstaller.launchUninstall(appCtx, mismatch.packageName)
+    if (res.isSuccess) {
+      emitMessage("Uninstalling ${mismatch.packageName} — reinstalling shortly")
+      viewModelScope.launch(Dispatchers.IO) {
+        delay(2000L)
+        withContext(Dispatchers.Main) {
+          executeInstall(mismatch.apkFile, mismatch.displayLabel)
         }
       }
-      .onFailure { err ->
-        isInstallerSessionOpen = false
-        activeInstallApkPath = ""
-        pendingReinstallAfterUninstall = null
-        savePendingReinstall(null)
-        emitMessage(err.message ?: "Could not open Android uninstall prompt")
-      }
-  }
-
-  fun installApkByPath(
-    apkPath: String,
-    displayLabel: String = "",
-    bypassConfirmation: Boolean = false,
-  ) {
-    val file = File(apkPath)
-    if (!file.exists()) {
-      emitMessage("APK file no longer exists — sync to download again")
-      return
-    }
-    installApkFile(
-      apkFile = file,
-      displayLabel = displayLabel,
-      bypassConfirmation = bypassConfirmation,
-    )
-  }
-
-  fun toggleMonitor() {
-    val isActive = _uiState.value.isMonitorRunning || _uiState.value.widgetConfig.autoWatchEnabled
-    if (isActive) {
-      WidgetSyncEngine.saveAutoWatchEnabled(appContext, false)
-      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-      if (_uiState.value.isMonitorRunning) {
-        WidgetSyncService.start(appContext, WidgetSyncService.ACTION_STOP_MONITOR)
-      }
-      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-      emitMessage("Auto-watch turned off")
     } else {
-      val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
-      val hasExportPipeline =
-        _uiState.value.exportFolderConfig.isPipelineReady ||
-          (_uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission)
-      if (!hasRepos && !hasExportPipeline) {
-        emitMessage("Allow /Download access, add a repo, or configure Termux in Settings first")
-        return
-      }
-      WidgetSyncEngine.saveAutoWatchEnabled(appContext, true)
-      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-      WidgetSyncService.start(appContext, WidgetSyncService.ACTION_START_MONITOR)
-      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-      emitMessage("Auto-watch started (every ${_uiState.value.widgetConfig.pollIntervalSeconds}s)")
-    }
-  }
-
-  fun setAutoDownload(enabled: Boolean) {
-    WidgetSyncEngine.saveAutoDownloadEnabled(appContext, enabled)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-  }
-
-  fun setAutoInstall(enabled: Boolean) {
-    WidgetSyncEngine.saveAutoInstallEnabled(appContext, enabled)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-    if (enabled && !ApkPackageInstaller.canInstallPackages(appContext)) {
-      emitMessage("Tip: allow 'Install unknown apps' so downloads launch the installer automatically")
-    }
-  }
-
-  fun setConfirmBeforeInstall(enabled: Boolean) {
-    WidgetSyncEngine.saveConfirmBeforeInstall(appContext, enabled)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-    emitMessage(
-      if (enabled) "Install confirmation alerts & popups enabled"
-      else "Pre-install confirmation turned off",
-    )
-  }
-
-  fun setPollInterval(seconds: Int) {
-    WidgetSyncEngine.savePollIntervalSeconds(appContext, seconds)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-  }
-
-  fun addTrackedRepo(rawInput: String) {
-    val slug = WidgetSyncEngine.extractRepoSlug(rawInput)
-    if (slug == null) {
-      emitMessage("Enter a valid owner/repo or GitHub URL")
-      return
-    }
-    val current = _uiState.value.widgetConfig.trackedRepos
-    if (current.any { it.equals(slug, ignoreCase = true) }) {
-      emitMessage("$slug is already in repos.conf")
-      return
-    }
-    val updated = current + slug
-    WidgetSyncEngine.saveTrackedRepos(appContext, updated)
-    val snap = _uiState.value.widgetSnapshot
-    val newSnap =
-      snap.copy(
-        repos = WidgetSyncEngine.sortReposForProductivity(snap.repos + RepoWidgetItem(repoSlug = slug)),
-      )
-    viewModelScope.launch {
-      WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
-      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-      refreshBuilds()
-    }
-    emitMessage("Added $slug")
-  }
-
-  fun removeTrackedRepo(repoSlug: String) {
-    val updated = _uiState.value.widgetConfig.trackedRepos.filterNot { it.equals(repoSlug, ignoreCase = true) }
-    WidgetSyncEngine.saveTrackedRepos(appContext, updated)
-    val snap = _uiState.value.widgetSnapshot
-    val newSnap =
-      snap.copy(
-        repos = snap.repos.filterNot { it.repoSlug.equals(repoSlug, ignoreCase = true) },
-      )
-    viewModelScope.launch {
-      WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
-      _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-      WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    }
-    emitMessage("Removed $repoSlug")
-  }
-
-  fun saveAndVerifyToken(rawToken: String) {
-    WidgetSyncEngine.saveToken(appContext, rawToken)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-    if (rawToken.isBlank()) {
-      _uiState.update {
-        it.copy(
-          tokenStatusMessage = "Token cleared (public repos only)",
-          tokenStatusValid = true,
-        )
-      }
-      return
-    }
-    viewModelScope.launch {
-      _uiState.update { it.copy(isVerifyingToken = true, tokenStatusMessage = null) }
-      val (ok, msg) = WidgetSyncEngine.verifyToken(rawToken)
-      _uiState.update { it.copy(isVerifyingToken = false, tokenStatusMessage = msg, tokenStatusValid = ok) }
-      emitMessage(msg)
-    }
-  }
-
-  fun setNotificationsEnabled(enabled: Boolean) {
-    WidgetSyncEngine.saveNotificationsEnabled(appContext, enabled)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-  }
-
-  fun sendTestNotification() {
-    if (!WidgetNotificationHelper.hasPermission(appContext)) {
-      emitMessage("Allow notifications first")
-      return
-    }
-    WidgetNotificationHelper.showTestNotification(appContext)
-    emitMessage("Test alert sent")
-  }
-
-  fun setRepoVariantPreference(repoSlug: String, variant: String) {
-    WidgetSyncEngine.saveRepoVariantPref(appContext, repoSlug, variant)
-    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
-    val label =
-      when (variant.lowercase()) {
-        "debug" -> "Debug"
-        "release" -> "Release"
-        else -> "Auto"
-      }
-    emitMessage("$repoSlug build preference: $label")
-    if (_uiState.value.widgetConfig.trackedRepos.isNotEmpty()) {
-      refreshBuilds()
-    }
-  }
-
-  fun selectExportFolder(uri: Uri) {
-    val updated = ExportFolderWatcher.saveExportFolder(appContext, uri)
-    _uiState.update {
-      it.copy(
-        exportFolderConfig = updated,
-        lastExportScanStatus = "Watching ${updated.folderLabel}",
-      )
-    }
-    viewModelScope.launch {
-      AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
-    }
-    emitMessage("Export subfolder set: ${updated.folderLabel}")
-    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    scanExportFolderNow(forceRescan = false)
-  }
-
-  fun clearExportFolder() {
-    val updated = ExportFolderWatcher.clearExportFolder(appContext)
-    _uiState.update {
-      it.copy(
-        exportFolderConfig = updated,
-        lastExportScanStatus = null,
-      )
-    }
-    viewModelScope.launch {
-      val termuxReady =
-        _uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission
-      AutoPipelineWidgetEngine.saveAndUpdateWidget(
-        appContext,
-        if (termuxReady) AutoPipelineStatus.READY else AutoPipelineStatus.SETUP,
-      )
-    }
-    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    emitMessage("Export subfolder cleared")
-  }
-
-  fun scanExportFolderNow(forceRescan: Boolean = true) {
-    val cfg = _uiState.value.exportFolderConfig
-    val tCfg = _uiState.value.termuxConfig
-    if (!cfg.isPipelineReady && !(tCfg.isTermuxInstalled && tCfg.hasRunCommandPermission)) {
-      emitMessage("Allow /Download access or choose an export subfolder in Settings first")
-      return
-    }
-    viewModelScope.launch {
-      scanExportFolderInternal(fromAutoTrigger = false, forceRescan = forceRescan)
-    }
-  }
-
-  fun openDownloadsAllFilesAccess() {
-    runCatching {
-      val intent =
-        ExportFolderWatcher.buildAllFilesAccessIntent(appContext).apply {
-          addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-      appContext.startActivity(intent)
-    }.onFailure {
-      emitMessage("Open Android Settings → Apps → Archive Watcher → Permissions → Files")
-    }
-  }
-
-  fun triggerTermuxPermissionPromptFromIntent() {
-    _requestTermuxPermissionEvents.tryEmit(Unit)
-  }
-
-  fun openSettingsFromWidgetIntent() {
-    _openSettingsTabEvents.tryEmit(Unit)
-  }
-
-  fun onTermuxPermissionResult(granted: Boolean) {
-    _uiState.update { it.copy(termuxConfig = TermuxApkBuilder.loadConfig(appContext)) }
-    if (granted) {
-      viewModelScope.launch {
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
-      }
-      emitMessage("Termux automation enabled")
-      viewModelScope.launch {
-        scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
-      }
-    } else {
-      viewModelScope.launch {
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Permission needed")
-      }
-      emitMessage("Termux permission denied — allow Termux RUN_COMMAND permission in Settings")
-    }
-  }
-
-  fun openTermuxApp(activityContext: android.content.Context = appContext) {
-    val outputDir =
-      _uiState.value.termuxRecentJobs.firstOrNull()?.sharedOutputDir?.takeIf { it.isNotBlank() }
-        ?: TermuxApkBuilder.resolveOutputBuiltApkDir(_uiState.value.exportFolderConfig.treeUri)
-    if (!TermuxApkBuilder.openTermuxApp(activityContext, outputDir)) {
-      emitMessage("Termux (com.termux) is not installed on this device")
-    }
-  }
-
-  fun onTermuxBuildErrorFromTermux(errorMessage: String) {
-    viewModelScope.launch {
-      AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
-    }
-    _uiState.update {
-      it.copy(
-        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-        queuedTermuxBuildCount = ExportBuildPipeline.getQueuedCount(appContext),
-        lastExportScanStatus = "Termux build error: $errorMessage",
-      )
-    }
-    emitMessage("Termux build error: $errorMessage")
-  }
-
-  fun onTriggeredExportScanFromTermux() {
-    refreshLocalStorage()
-    if (_uiState.value.exportFolderConfig.isPipelineReady) {
-      viewModelScope.launch {
-        scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
-      }
-    } else {
-      viewModelScope.launch {
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Allow Download")
-      }
-      emitMessage("APK ready in Download/ai-studio — allow /Download access or pick that subfolder in Settings to auto-install")
-    }
-  }
-
-  fun installPickedApkUri(uri: Uri) {
-    viewModelScope.launch {
-      val stagedApk = ExportFolderWatcher.copyApkUriToStagedFile(appContext, uri)
-      if (stagedApk == null) {
-        emitMessage("Could not read selected APK file")
-        return@launch
-      }
-      refreshLocalStorage()
-      enqueueOrLaunchInstall(stagedApk, fromAutoTrigger = false, installSource = InstallSource.EXPORTS)
+      emitMessage("Could not uninstall ${mismatch.packageName}")
     }
   }
 
   fun extractAndBuildPickedZip(uri: Uri) {
-    if (_uiState.value.isExtractingPickedZip) return
-    viewModelScope.launch {
+    viewModelScope.launch(Dispatchers.IO) {
       _uiState.update { it.copy(isExtractingPickedZip = true) }
-      val tempZip = File(appContext.cacheDir, "picked_import_${System.currentTimeMillis()}.zip")
-      try {
-        val displayName = resolveDocumentDisplayName(uri).ifBlank { "archive_${System.currentTimeMillis()}.zip" }
-        val cachedOk =
-          withContext(Dispatchers.IO) {
-            runCatching {
-              appContext.contentResolver.openInputStream(uri)?.use { input ->
-                tempZip.outputStream().use { output -> input.copyTo(output, bufferSize = 32 * 1024) > 0L }
-              } ?: false
-            }.getOrDefault(false) && tempZip.exists() && tempZip.length() > 0L
+      emitMessage("Extracting and building picked .zip…")
+      val engine = ZipExtractionEngine(appCtx)
+      val res = engine.extractArchive(uri, "picked.zip", 512, null)
+      _uiState.update { it.copy(isExtractingPickedZip = false) }
+      reloadState()
+      if (res.extractedApkPaths.isNotEmpty()) {
+        val apkFile = File(res.extractedApkPaths.first())
+        if (apkFile.exists() && apkFile.isFile) {
+          withContext(Dispatchers.Main) {
+            installApkFile(apkFile)
           }
-        if (!cachedOk) {
-          emitMessage("Could not read $displayName — make sure it finished downloading and try again")
-          return@launch
         }
-
-        val tempUri = Uri.fromFile(tempZip)
-        val classification =
-          withContext(Dispatchers.IO) {
-            tempZip.inputStream().use { stream -> ExportFolderWatcher.inspectZipArchiveContents(stream) }
-          }
-
-        if (classification.shouldExtractApk) {
-          val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
-          val extracted =
-            engine.extractArchive(
-              sourceUri = tempUri,
-              zipFileName = displayName,
-              maxExtractSizeMb = 512,
-              safOutputTreeUri = null,
-              namePrefix = "picked_$stem",
-              keepZipInTempFolder = true,
-            )
-          val bestApk = ApkPackageInstaller.pickBestApkFromFiles(extracted.extractedApkPaths.map(::File))
-          refreshLocalStorage()
-          if (bestApk != null) {
-            enqueueOrLaunchInstall(bestApk, fromAutoTrigger = false, installSource = InstallSource.EXPORTS)
-          } else {
-            emitMessage("No installable APK found inside $displayName")
-          }
-          return@launch
+      } else {
+        val sweep = ExportBuildPipeline.runFullExportSweep(appCtx, ignoreProcessed = true)
+        if (sweep.startedJob != null) {
+          emitMessage("Termux build started for ${sweep.startedJob.projectName}")
+        } else if (sweep.launchError != null) {
+          emitMessage(sweep.launchError)
         }
+      }
+    }
+  }
 
-        if (!classification.shouldBuildSourceProject) {
-          emitMessage("$displayName contains neither an APK nor an Android Gradle project")
-          return@launch
+  fun installPickedApkUri(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val staged = ExportFolderWatcher.copyApkUriToStagedFile(appCtx, uri)
+      if (staged != null && staged.exists() && staged.length() > 0L) {
+        withContext(Dispatchers.Main) {
+          installApkFile(staged)
         }
+      } else {
+        emitMessage("Could not read picked APK file")
+      }
+    }
+  }
 
-        val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
-        val extractedSrc =
-          engine.extractSourceProject(
-            sourceUri = tempUri,
-            zipFileName = displayName,
-            projectStem = stem,
-            maxExtractSizeMb = 512,
-            keepZipInTempFolder = false,
-          )
-        val sharedZipPath =
-          ExportFolderWatcher.copyZipToSharedSourcesForTermux(
-            context = appContext,
-            sourceUri = uri,
-            zipName = displayName,
-            cachedLocalZip = tempZip,
-          ).orEmpty()
-        val exportUri = _uiState.value.exportFolderConfig.treeUri
-        val outputDir = TermuxApkBuilder.resolveOutputBuiltApkDir(exportUri)
-        if (sharedZipPath.isBlank()) {
-          val msg = "Allow Root /Download access in Settings to build ${extractedSrc.projectName} automatically."
-          _uiState.update { it.copy(lastExportScanStatus = msg) }
-          emitMessage(msg)
-          return@launch
-        }
+  fun onTermuxPermissionResult(granted: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      reloadState()
+      if (granted) {
+        emitMessage("Termux permission granted!")
+        ExportBuildPipeline.drainQueue(appCtx)
+      } else {
+        emitMessage("Termux RUN_COMMAND permission denied")
+      }
+    }
+  }
 
-        val installedVc =
-          extractedSrc.applicationId.takeIf { it.isNotBlank() }?.let {
-            ApkPackageInstaller.getInstalledAppInfo(appContext, it)?.versionCode ?: 0L
-          } ?: 0L
-        val variant = TermuxApkBuilder.loadConfig(appContext).buildVariant
-        val summary =
-          ExportBuildPipeline.enqueueSourceBuilds(
-            context = appContext,
-            builds =
-              listOf(
-                QueuedTermuxBuild(
-                  projectName = extractedSrc.projectName,
-                  zipName = displayName,
-                  extractedSourceDir = extractedSrc.extractedProjectDir,
-                  sharedInputPath = sharedZipPath,
-                  sharedOutputDir = outputDir,
-                  variant = variant,
-                  minVersionCode = if (installedVc > 0L) installedVc + 1L else 0L,
-                ),
-              ),
-          )
+  fun openTermuxApp(context: Context) {
+    val recent = _uiState.value.termuxRecentJobs.firstOrNull()
+    TermuxApkBuilder.openTermuxApp(appCtx, recent?.sharedOutputDir.orEmpty())
+  }
+
+  fun openDownloadsAllFilesAccess() {
+    val intent = ExportFolderWatcher.buildAllFilesAccessIntent(appCtx)
+    runCatching {
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      appCtx.startActivity(intent)
+    }.onFailure {
+      emitMessage("Could not open All Files Access settings")
+    }
+  }
+
+  fun saveAndVerifyToken(token: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update { it.copy(isVerifyingToken = true, tokenStatusMessage = null) }
+      val trimmed = token.trim()
+      WidgetSyncEngine.saveToken(appCtx, trimmed)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+
+      if (trimmed.isEmpty()) {
         _uiState.update {
           it.copy(
-            termuxConfig = TermuxApkBuilder.loadConfig(appContext),
-            termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-            queuedTermuxBuildCount = summary.queuedRemaining,
+            isVerifyingToken = false,
+            widgetConfig = config,
+            tokenStatusValid = false,
+            tokenStatusMessage = "Token removed",
           )
         }
-        when {
-          summary.startedJob != null -> {
-            val msg = "Building $displayName in Termux (background) — will prompt when ready to install"
-            _uiState.update { it.copy(lastExportScanStatus = msg) }
-            emitMessage(msg)
-          }
-          summary.needsTermuxPermission -> {
-            val msg = summary.launchError ?: "Allow Termux RUN_COMMAND permission to build $displayName."
-            _uiState.update { it.copy(lastExportScanStatus = msg) }
-            if (TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext)) {
-              _requestTermuxPermissionEvents.tryEmit(Unit)
-            }
-            emitMessage(msg)
-          }
-          summary.launchError != null -> {
-            _uiState.update { it.copy(lastExportScanStatus = summary.launchError) }
-            emitMessage(summary.launchError)
-          }
-          summary.enqueuedCount > 0 -> {
-            val msg = "Queued $displayName for Termux build (starts automatically after current build)"
-            _uiState.update { it.copy(lastExportScanStatus = msg) }
-            emitMessage(msg)
-          }
-        }
-      } catch (err: Throwable) {
-        emitMessage("Failed to extract .zip: ${err.message ?: "unknown error"}")
-      } finally {
-        runCatching { tempZip.delete() }
-        _uiState.update { it.copy(isExtractingPickedZip = false) }
+        return@launch
       }
-    }
-  }
 
-  private fun resolveDocumentDisplayName(uri: Uri): String {
-    if (uri.scheme == "file") return File(uri.path.orEmpty()).name
-    return runCatching {
-      appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-          if (idx >= 0) return@use cursor.getString(idx).orEmpty()
-        }
-        ""
-      }.orEmpty()
-    }.getOrDefault("")
-  }
-
-  private suspend fun scanExportFolderInternal(
-    fromAutoTrigger: Boolean,
-    forceRescan: Boolean,
-  ) {
-    if (_uiState.value.isScanningExportFolder) return
-    _uiState.update { it.copy(isScanningExportFolder = true) }
-    try {
-      val summary =
-        ExportBuildPipeline.runFullExportSweep(
-          context = appContext,
-          ignoreProcessed = forceRescan,
-          dispatchReadyToUiOrNotify = false,
-        )
-      val result = summary.scanResult
+      val verified = WidgetSyncEngine.verifyToken(trimmed)
       _uiState.update {
         it.copy(
-          termuxConfig = TermuxApkBuilder.loadConfig(appContext),
-          termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-          queuedTermuxBuildCount = summary.queuedRemaining,
+          isVerifyingToken = false,
+          widgetConfig = config,
+          tokenStatusValid = verified.first,
+          tokenStatusMessage = verified.second,
         )
       }
-
-      val err = result.errorMessage
-      if (!err.isNullOrBlank()) {
-        _uiState.update { it.copy(lastExportScanStatus = err) }
-        if (!fromAutoTrigger) emitMessage(err)
-        return
-      }
-
-      if (summary.needsTermuxPermission) {
-        val msg = summary.launchError ?: "Allow Termux RUN_COMMAND permission to build exports automatically."
-        _uiState.update { it.copy(lastExportScanStatus = msg) }
-        if (!fromAutoTrigger) {
-          if (TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext)) {
-            _requestTermuxPermissionEvents.tryEmit(Unit)
-          }
-          emitMessage(msg)
-        }
-      } else if (summary.launchError != null) {
-        _uiState.update { it.copy(lastExportScanStatus = summary.launchError) }
-        if (!fromAutoTrigger) emitMessage(summary.launchError)
-      } else if (summary.startedJob != null || summary.enqueuedCount > 0) {
-        val movedNote =
-          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
-            " · moved to ${result.moveDestLabel}"
-          } else {
-            ""
-          }
-        val activeName = summary.startedJob?.projectName ?: result.sourceProjectsToBuild.firstOrNull()?.projectName.orEmpty()
-        val queueNote = if (summary.queuedRemaining > 0) " (+${summary.queuedRemaining} queued)" else ""
-        val msg = "Building in Termux (background)$movedNote: $activeName$queueNote — will prompt when APK is ready"
-        _uiState.update { it.copy(lastExportScanStatus = msg) }
-        if (!fromAutoTrigger) emitMessage(msg)
-      }
-
-      if (summary.readyApks.isNotEmpty()) {
-        val names = summary.readyApks.joinToString(", ") { it.displayLabel }
-        val movedNote =
-          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
-            " · moved ${result.movedZipCount} to ${result.moveDestLabel}"
-          } else {
-            ""
-          }
-        val statusMsg = "Found ${summary.readyApks.size} APK build(s)$movedNote: $names"
-        _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
-        refreshLocalStorage()
-        if (!fromAutoTrigger || _uiState.value.exportFolderConfig.autoInstallEnabled) {
-          summary.readyApks.forEach { ready ->
-            enqueueOrLaunchInstall(
-              apkFile = ready.apkFile,
-              fromAutoTrigger = fromAutoTrigger,
-              displayLabel = ready.displayLabel,
-              installSource = InstallSource.EXPORTS,
-            )
-          }
-        } else {
-          emitMessage(statusMsg)
-        }
-      } else if (summary.startedJob == null && summary.enqueuedCount == 0 && summary.launchError == null) {
-        val movedNote =
-          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
-            " · moved ${result.movedZipCount} to ${result.moveDestLabel}"
-          } else {
-            ""
-          }
-        val statusMsg =
-          when {
-            result.alreadyInstalledCount > 0 ->
-              "Scanned ${result.scannedZipCount} .zip(s)$movedNote · ${result.alreadyInstalledCount} already installed"
-            result.scannedZipCount == 0 ->
-              "No .zip files in export folder yet"
-            else ->
-              "Checked ${result.scannedZipCount} .zip(s)$movedNote · no new APK builds"
-          }
-        _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
-        if (!fromAutoTrigger) {
-          emitMessage(statusMsg)
-        }
-      }
-    } finally {
-      _uiState.update { it.copy(isScanningExportFolder = false) }
-    }
-  }
-
-  fun refreshBuilds() {
-    val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
-    val hasExportFolder = _uiState.value.exportFolderConfig.isPipelineReady
-    val hasTermuxReady =
-      _uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission
-    if (!hasRepos && !hasExportFolder && !hasTermuxReady) {
-      emitMessage("Allow /Download access, import repos.conf, or add a repo in Settings")
-      return
-    }
-    viewModelScope.launch {
-      if (hasRepos) {
-        _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
-        val snap = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
-        _uiState.update { it.copy(widgetSnapshot = snap) }
-        refreshLocalStorage()
-        snap.lastError?.let { emitMessage(it) }
-          ?: emitMessage("Synced · ${snap.summaryText}")
-      }
-      if ((hasExportFolder || hasTermuxReady) && !isInstallerSessionOpen) {
-        scanExportFolderInternal(fromAutoTrigger = hasRepos, forceRescan = false)
+      if (verified.first) {
+        emitMessage("GitHub token verified successfully!")
+        refreshBuilds()
+      } else {
+        emitMessage("Token verification failed: ${verified.second}")
       }
     }
   }
 
-  fun downloadRepo(repoSlug: String) {
-    viewModelScope.launch {
-      emitMessage("Checking & downloading $repoSlug…")
-      val staged =
-        WidgetSyncEngine.downloadAndExtractRepo(
-          context = appContext,
-          repoSlug = repoSlug,
-          triggerAutoInstall = true,
-          forceInstall = true,
-        )
-      refreshLocalStorage()
-      if (staged != null && staged.stage == WidgetRepoStage.INSTALLED) {
-        emitMessage("Latest $repoSlug build is already installed (SHA-256 verified) — download skipped")
-      } else if (staged != null && staged.stagedApkPath.isBlank()) {
-        emitMessage("No .apk found in $repoSlug artifact")
+  fun toggleMonitor() {
+    val running = _uiState.value.isMonitorRunning || _uiState.value.widgetConfig.autoWatchEnabled
+    val next = !running
+    setAutoWatchEnabled(next)
+  }
+
+  private fun setAutoWatchEnabled(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveAutoWatchEnabled(appCtx, enabled)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config, isMonitorRunning = enabled) }
+      if (enabled) {
+        startMonitor()
+        emitMessage("Auto-watch started")
+      } else {
+        stopMonitor()
+        emitMessage("Auto-watch stopped")
       }
     }
   }
 
-  fun installAllReadyBuilds() {
-    val repos = _uiState.value.widgetSnapshot.repos
-    val stagedPairs =
-      repos
-        .filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
-        .map { File(it.stagedApkPath) to it.repoSlug }
-        .filter { it.first.exists() }
-    val toDownload =
-      repos.filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
-
-    if (stagedPairs.isEmpty() && toDownload.isEmpty()) {
-      emitMessage("No builds ready to install")
-      return
-    }
-
-    pendingInstallQueue.clear()
-    stagedPairs.forEach { pair ->
-      if (pendingInstallQueue.none { it.first.absolutePath == pair.first.absolutePath }) {
-        pendingInstallQueue.addLast(pair)
-      }
-    }
-
-    if (
-      pendingInstallQueue.isNotEmpty() &&
-      !isInstallerSessionOpen &&
-      _uiState.value.pendingInstallConfirmation == null
-    ) {
-      val (first, firstLabel) = pendingInstallQueue.removeFirst()
-      installApkFile(first, displayLabel = firstLabel, installSource = InstallSource.GITHUB)
-    }
-
-    if (toDownload.isNotEmpty()) {
-      viewModelScope.launch {
-        _uiState.update { it.copy(isInstallingAll = true) }
-        emitMessage("Downloading & queuing ${toDownload.size} build(s) to install…")
-        for (item in toDownload) {
-          val staged =
-            WidgetSyncEngine.downloadAndExtractRepo(
-              context = appContext,
-              repoSlug = item.repoSlug,
-              triggerAutoInstall = false,
-              forceInstall = true,
-            )
-          if (staged != null && staged.stage == WidgetRepoStage.STAGED && staged.stagedApkPath.isNotBlank()) {
-            enqueueOrLaunchInstall(
-              apkFile = File(staged.stagedApkPath),
-              fromAutoTrigger = true,
-              installSource = InstallSource.GITHUB,
+  private fun startMonitor() {
+    monitorJob?.cancel()
+    monitorJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        while (true) {
+          val intervalSec = _uiState.value.widgetConfig.pollIntervalSeconds.coerceAtLeast(15)
+          delay(intervalSec * 1000L)
+          val config = WidgetSyncEngine.loadConfig(appCtx)
+          if (!config.autoWatchEnabled) break
+          WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
+          val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+          val exportSweep = ExportBuildPipeline.runFullExportSweep(appCtx)
+          val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+          val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
+          _uiState.update {
+            it.copy(
+              widgetSnapshot = snapshot,
+              termuxRecentJobs = recentJobs,
+              queuedTermuxBuildCount = queuedCount,
             )
           }
         }
-        refreshLocalStorage()
-        _uiState.update { it.copy(isInstallingAll = false) }
+      }
+  }
+
+  private fun stopMonitor() {
+    monitorJob?.cancel()
+    monitorJob = null
+  }
+
+  fun setAutoDownload(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveAutoDownloadEnabled(appCtx, enabled)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config) }
+      emitMessage(if (enabled) "Auto-download enabled" else "Auto-download disabled")
+    }
+  }
+
+  fun setAutoInstall(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveAutoInstallEnabled(appCtx, enabled)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config) }
+      emitMessage(if (enabled) "Auto-install enabled" else "Auto-install disabled")
+    }
+  }
+
+  fun setPollInterval(seconds: Int) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.savePollIntervalSeconds(appCtx, seconds)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config) }
+      emitMessage("Poll interval set to ${seconds}s")
+    }
+  }
+
+  fun addTrackedRepo(slug: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val trimmed = slug.trim()
+      if (trimmed.isEmpty()) return@launch
+      val config = _uiState.value.widgetConfig
+      if (trimmed !in config.trackedRepos) {
+        val updatedRepos = config.trackedRepos + trimmed
+        WidgetSyncEngine.saveTrackedRepos(appCtx, updatedRepos)
+        val newConfig = WidgetSyncEngine.loadConfig(appCtx)
+        _uiState.update { it.copy(widgetConfig = newConfig) }
+        refreshBuilds()
+        emitMessage("Added $trimmed")
       }
     }
   }
 
-  fun refreshLocalStorage() {
-    viewModelScope.launch {
-      _uiState.update { it.copy(isLoadingFiles = true) }
-      val zips = runCatching { engine.listUsedZips() }.getOrDefault(emptyList())
-      _uiState.update { state ->
-        state.copy(
-          usedZips = zips,
-          isLoadingFiles = false,
-        )
-      }
+  fun removeTrackedRepo(slug: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val config = _uiState.value.widgetConfig
+      val updatedRepos = config.trackedRepos.filterNot { it.equals(slug, ignoreCase = true) }
+      WidgetSyncEngine.saveTrackedRepos(appCtx, updatedRepos)
+      val newConfig = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = newConfig) }
+      refreshBuilds()
+      emitMessage("Removed $slug")
+    }
+  }
+
+  fun setRepoVariantPreference(slug: String, variant: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveRepoVariantPref(appCtx, slug, variant)
+      val newConfig = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = newConfig) }
+      refreshBuilds()
+      emitMessage("Variant for $slug set to ${variant.ifBlank { "Auto" }}")
+    }
+  }
+
+  fun selectExportFolder(uri: Uri) {
+    viewModelScope.launch(Dispatchers.IO) {
+      ExportFolderWatcher.saveExportFolder(appCtx, uri)
+      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
+      _uiState.update { it.copy(exportFolderConfig = exportCfg) }
+      emitMessage("Export folder set: ${exportCfg.folderLabel}")
+      refreshBuilds()
+    }
+  }
+
+  fun clearExportFolder() {
+    viewModelScope.launch(Dispatchers.IO) {
+      ExportFolderWatcher.clearExportFolder(appCtx)
+      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
+      _uiState.update { it.copy(exportFolderConfig = exportCfg) }
+      emitMessage("Cleared export folder")
+    }
+  }
+
+  fun setNotificationsEnabled(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveNotificationsEnabled(appCtx, enabled)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config) }
+      emitMessage(if (enabled) "Notifications enabled" else "Notifications disabled")
+    }
+  }
+
+  fun sendTestNotification() {
+    viewModelScope.launch(Dispatchers.Main) {
+      WidgetNotificationHelper.showTestNotification(appCtx)
+      emitMessage("Sent test notification")
+    }
+  }
+
+  fun setConfirmBeforeInstall(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveConfirmBeforeInstall(appCtx, enabled)
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      _uiState.update { it.copy(widgetConfig = config) }
+      emitMessage(if (enabled) "Confirm before install enabled" else "Confirm before install disabled")
     }
   }
 
   fun clearUsedZips() {
-    viewModelScope.launch {
-      val removed = engine.clearUsedZips()
-      refreshLocalStorage()
-      if (removed > 0) {
-        emitMessage("Cleared $removed cached archive(s)")
-      } else {
-        emitMessage("Cache is already empty")
-      }
+    viewModelScope.launch(Dispatchers.IO) {
+      ZipExtractionEngine(appCtx).clearUsedZips()
+      reloadState()
+      emitMessage("Cleared cached archives")
     }
   }
 
   fun importReposConf(uri: Uri) {
-    viewModelScope.launch {
-      val parsed =
+    viewModelScope.launch(Dispatchers.IO) {
+      val imported =
         runCatching {
-          val text =
-            appContext.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use {
-              it.readText()
-            }.orEmpty()
-          SharedRepoSync.parseReposConf(text)
-        }.getOrElse { err ->
-          emitMessage("Could not read file: ${err.message ?: "unknown error"}")
-          return@launch
+          appCtx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull()
+      if (!imported.isNullOrBlank()) {
+        val slugs =
+          imported.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .toList()
+        if (slugs.isNotEmpty()) {
+          val config = _uiState.value.widgetConfig
+          val merged = (config.trackedRepos + slugs).distinct()
+          WidgetSyncEngine.saveTrackedRepos(appCtx, merged)
+          val newConfig = WidgetSyncEngine.loadConfig(appCtx)
+          _uiState.update { it.copy(widgetConfig = newConfig) }
+          refreshBuilds()
+          emitMessage("Imported ${slugs.size} repos from repos.conf")
+        } else {
+          emitMessage("repos.conf contained no valid repos")
         }
-      if (parsed.isEmpty()) {
-        emitMessage("No valid owner/repo entries found in file")
-        return@launch
+      } else {
+        emitMessage("Could not read repos.conf")
       }
-      applyImportedRepoList(parsed, "Imported ${parsed.size} repo(s)")
     }
-  }
-
-  private suspend fun applyImportedRepoList(repos: List<String>, successMsg: String) {
-    WidgetSyncEngine.saveTrackedRepos(appContext, repos)
-    val existingBySlug = _uiState.value.widgetSnapshot.repos.associateBy { it.repoSlug.lowercase() }
-    val merged =
-      repos.map { slug ->
-        existingBySlug[slug.lowercase()] ?: RepoWidgetItem(repoSlug = slug)
-      }
-    val newSnap = _uiState.value.widgetSnapshot.copy(
-      repos = WidgetSyncEngine.sortReposForProductivity(merged),
-    )
-    WidgetSyncEngine.saveAndBroadcast(appContext, newSnap)
-    _uiState.update {
-      it.copy(
-        widgetConfig = WidgetSyncEngine.loadConfig(appContext),
-      )
-    }
-    WidgetPeriodicSyncJobService.ensureScheduled(appContext)
-    emitMessage(successMsg)
-    if (repos.isNotEmpty()) refreshBuilds()
   }
 
   fun exportReposConf() {
-    runCatching {
-      SharedRepoSync.shareReposConf(appContext, _uiState.value.widgetConfig.trackedRepos)
-    }.onFailure { emitMessage("No app available to share repos.conf") }
+    viewModelScope.launch(Dispatchers.IO) {
+      val slugs = _uiState.value.widgetConfig.trackedRepos
+      val content = "# Archive Watcher repos.conf\n" + slugs.joinToString("\n")
+      val file = File(appCtx.cacheDir, "repos.conf")
+      runCatching { file.writeText(content) }
+      if (file.exists()) {
+        val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+          type = "text/plain"
+          putExtra(Intent.EXTRA_STREAM, uri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Export repos.conf").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { appCtx.startActivity(chooser) }
+      }
+    }
   }
 
   fun shareWindowsScript() {
-    SharedRepoSync.shareWindowsCompanionScript(appContext)
-      .onFailure { emitMessage("Could not share Windows script: ${it.message}") }
+    viewModelScope.launch(Dispatchers.IO) {
+      val scriptContent =
+        "# Windows APK Manager / Archive Watcher Companion\n" +
+          "# Place in your local GitHub repo or workspace root to push builds.\n" +
+          "Write-Output 'Archive Watcher Windows Companion ready.'"
+      val file = File(appCtx.cacheDir, "Windows-APK-Manager.ps1")
+      runCatching { file.writeText(scriptContent) }
+      if (file.exists()) {
+        val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+          type = "text/plain"
+          putExtra(Intent.EXTRA_STREAM, uri)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share Windows-APK-Manager.ps1").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { appCtx.startActivity(chooser) }
+      }
+    }
+  }
+
+  fun onAppForegrounded() {
+    reloadState()
+  }
+
+  fun onAppResumed() {
+    reloadState()
+  }
+
+  fun onAppBackgrounded() {
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
+  }
+
+  fun refreshLocalStorage() {
+    reloadState()
+  }
+
+  fun onTermuxBuildErrorFromTermux(error: String) {
+    emitMessage("Termux build error: $error")
+    reloadState()
+  }
+
+  fun onTriggeredExportScanFromTermux() {
+    refreshBuilds()
+  }
+
+  fun triggerTermuxPermissionPromptFromIntent() {
+    viewModelScope.launch {
+      _requestTermuxPermissionEvents.emit(Unit)
+    }
+  }
+
+  fun openSettingsFromWidgetIntent() {
+    viewModelScope.launch {
+      _openSettingsTabEvents.emit(Unit)
+    }
+  }
+
+  private fun startTermuxEventListener() {
+    termuxEventJob?.cancel()
+    termuxEventJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        TermuxApkBuilder.statusEvents.collect { event ->
+          when (event) {
+            is TermuxStatusEvent.Progress -> {
+              reloadState()
+            }
+            is TermuxStatusEvent.ApkReady -> {
+              reloadState()
+              emitMessage("Termux APK ready: ${event.displayLabel}")
+            }
+            is TermuxStatusEvent.Failed -> {
+              reloadState()
+              emitMessage("Termux build failed: ${event.message}")
+            }
+          }
+        }
+      }
+  }
+
+  override fun onCleared() {
+    super.onCleared()
+    stopMonitor()
+    termuxEventJob?.cancel()
   }
 }

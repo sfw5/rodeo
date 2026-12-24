@@ -206,6 +206,42 @@ object TermuxApkBuilder {
     return updated
   }
 
+  fun clearJob(context: Context, jobId: String): List<TermuxBuildJob> {
+    val appCtx = context.applicationContext
+    val jobs = loadRecentJobs(appCtx)
+    val updated = jobs.filterNot { it.id == jobId }
+    val arr = JSONArray()
+    updated.forEach { item ->
+      arr.put(
+        JSONObject().apply {
+          put("id", item.id)
+          put("projectName", item.projectName)
+          put("zipName", item.zipName)
+          put("extractedSourceDir", item.extractedSourceDir)
+          put("sharedInputPath", item.sharedInputPath)
+          put("sharedOutputDir", item.sharedOutputDir)
+          put("variant", item.variant)
+          put("statusText", item.statusText)
+          put("triggeredAtMs", item.triggeredAtMs)
+          if (item.command.isNotBlank()) put("command", item.command)
+          if (item.builtApkPath.isNotBlank()) put("builtApkPath", item.builtApkPath)
+        },
+      )
+    }
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_RECENT_JOBS, arr.toString())
+      .commit()
+    return updated
+  }
+
+  fun clearJobs(context: Context) {
+    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .remove(KEY_RECENT_JOBS)
+      .commit()
+  }
+
   private val _statusEvents = MutableSharedFlow<TermuxStatusEvent>(extraBufferCapacity = 24)
   val statusEvents: SharedFlow<TermuxStatusEvent> = _statusEvents.asSharedFlow()
   private val finishedWatchDirs = ConcurrentHashMap<String, Long>()
@@ -1165,6 +1201,7 @@ object TermuxApkBuilder {
             command = cmd,
           )
         recordJob(appCtx, job)
+        com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(appCtx)
         com.example.widget.WidgetSyncService.startWatchTermuxBuild(
           context = appCtx,
           jobId = jobId,

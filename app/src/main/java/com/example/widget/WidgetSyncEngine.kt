@@ -2298,7 +2298,9 @@ object WidgetSyncEngine {
         downloadAndExtractRepo(appCtx, item.repoSlug, triggerAutoInstall = cfg.autoInstallEnabled)
       }
 
-      reconcileWithDevicePackages(appCtx)
+      val finalSnap = reconcileWithDevicePackages(appCtx)
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
+      finalSnap
     }
   }
 
