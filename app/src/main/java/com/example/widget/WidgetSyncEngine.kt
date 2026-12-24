@@ -153,6 +153,7 @@ data class WidgetConfig(
   val autoWatchEnabled: Boolean = false,
   val autoDownloadEnabled: Boolean = false,
   val autoInstallEnabled: Boolean = false,
+  val confirmBeforeInstall: Boolean = true,
   val pollIntervalSeconds: Int = 30,
   val repoVariantPrefs: Map<String, String> = emptyMap(),
 )
@@ -232,6 +233,7 @@ object WidgetSyncEngine {
   private const val KEY_AUTO_WATCH = "auto_watch_enabled"
   private const val KEY_AUTO_DOWNLOAD = "auto_download_enabled"
   private const val KEY_AUTO_INSTALL = "auto_install_enabled"
+  private const val KEY_CONFIRM_BEFORE_INSTALL = "confirm_before_install"
   private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
   private const val KEY_SNAPSHOT = "snapshot_json"
   private const val KEY_PENDING_INSTALL = "pending_install_json"
@@ -298,6 +300,7 @@ object WidgetSyncEngine {
       autoWatchEnabled = prefs.getBoolean(KEY_AUTO_WATCH, false),
       autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, false),
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, false),
+      confirmBeforeInstall = prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
       repoVariantPrefs = loadRepoVariantPrefs(appCtx),
     )
@@ -383,6 +386,7 @@ object WidgetSyncEngine {
           put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, false))
           put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, false))
           put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, false))
+          put("confirmBeforeInstall", prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true))
           put("pollInterval", prefs.getInt(KEY_POLL_INTERVAL, 30))
           put("repoVariantPrefs", prefs.getString(KEY_REPO_VARIANT_PREFS, "{}"))
         }
@@ -1235,6 +1239,15 @@ object WidgetSyncEngine {
       .edit()
       .putBoolean(KEY_AUTO_INSTALL, enabled)
       .apply()
+    backupConfigAndToken(appCtx)
+  }
+
+  fun saveConfirmBeforeInstall(context: Context, enabled: Boolean) {
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_CONFIRM_BEFORE_INSTALL, enabled)
+      .commit()
     backupConfigAndToken(appCtx)
   }
 

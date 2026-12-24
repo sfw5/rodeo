@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.engine.ApkPackageInstaller
 import com.example.engine.ExportFolderConfig
 import com.example.engine.ExportFolderWatcher
+import com.example.engine.InstallConfirmationInfo
 import com.example.engine.InstallLaunchResult
 import com.example.engine.TermuxApkBuilder
 import com.example.engine.TermuxBuildJob
@@ -62,6 +63,11 @@ data class TermuxFallbackPrompt(
   val needsPermissionRequest: Boolean = false,
 )
 
+data class PendingInstallConfirmation(
+  val info: InstallConfirmationInfo,
+  val queuedRemainingCount: Int = 0,
+)
+
 data class ZipUiState(
   val usedZips: List<UsedZipEntry> = emptyList(),
   val isLoadingFiles: Boolean = false,
@@ -74,6 +80,7 @@ data class ZipUiState(
   val tokenStatusValid: Boolean? = null,
   val isInstallingAll: Boolean = false,
   val lastInstallConfirmation: InstallConfirmation? = null,
+  val pendingInstallConfirmation: PendingInstallConfirmation? = null,
   val pendingSignatureMismatch: SignatureMismatchPrompt? = null,
   val exportFolderConfig: ExportFolderConfig = ExportFolderConfig(),
   val isScanningExportFolder: Boolean = false,
@@ -102,10 +109,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private var pendingInstallAfterPermission: File? = null
   private var pendingReinstallAfterUninstall: SignatureMismatchPrompt? = null
-  private val pendingInstallQueue = ArrayDeque<File>()
+  private val pendingInstallQueue = ArrayDeque<Pair<File, String>>()
   private val suppressedAutoMismatchKeys = mutableSetOf<String>()
   private val attemptedReinstallKeys = mutableSetOf<String>()
   private var activeInstallApkPath: String = ""
+  private var inspectingConfirmApkPath: String = ""
   private var isInstallerSessionOpen = false
   private var pendingSyncOnOpen = true
   private var lastAutoSyncStartedAtMs = 0L
@@ -206,7 +214,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           is AssistantEvent.ReadyForAutoInstall -> {
             refreshLocalStorage()
             if (event.forceInstall || _uiState.value.widgetConfig.autoInstallEnabled) {
-              enqueueOrLaunchInstall(File(event.apkPath), fromAutoTrigger = !event.forceInstall)
+              enqueueOrLaunchInstall(
+                apkFile = File(event.apkPath),
+                fromAutoTrigger = !event.forceInstall,
+                displayLabel = event.repoSlug,
+              )
             }
           }
 
@@ -502,7 +514,98 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  private fun enqueueOrLaunchInstall(apkFile: File, fromAutoTrigger: Boolean = false) {
+  private fun resolveDisplayLabel(apkFile: File, explicitLabel: String = ""): String {
+    if (explicitLabel.isNotBlank()) return explicitLabel
+    val matchedRepo =
+      _uiState.value.widgetSnapshot.repos.firstOrNull {
+        it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
+      }?.repoSlug.orEmpty()
+    return matchedRepo.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
+  }
+
+  private fun showOrQueueInstallConfirmation(apkFile: File, displayLabel: String = "") {
+    if (!apkFile.exists()) return
+    val current = _uiState.value.pendingInstallConfirmation
+    if (current != null || inspectingConfirmApkPath.isNotBlank()) {
+      if (
+        current?.info?.apkFile?.absolutePath == apkFile.absolutePath ||
+        inspectingConfirmApkPath == apkFile.absolutePath
+      ) {
+        return
+      }
+      if (pendingInstallQueue.none { it.first.absolutePath == apkFile.absolutePath }) {
+        pendingInstallQueue.addLast(apkFile to resolveDisplayLabel(apkFile, displayLabel))
+        _uiState.update { state ->
+          state.copy(
+            pendingInstallConfirmation =
+              state.pendingInstallConfirmation?.copy(queuedRemainingCount = pendingInstallQueue.size),
+          )
+        }
+      }
+      return
+    }
+
+    val resolvedLabel = resolveDisplayLabel(apkFile, displayLabel)
+    inspectingConfirmApkPath = apkFile.absolutePath
+    viewModelScope.launch {
+      try {
+        val info =
+          withContext(Dispatchers.IO) {
+            ApkPackageInstaller.inspectInstallConfirmation(appContext, apkFile, resolvedLabel)
+          }
+        _uiState.update {
+          it.copy(
+            pendingInstallConfirmation =
+              PendingInstallConfirmation(
+                info = info,
+                queuedRemainingCount = pendingInstallQueue.size,
+              ),
+          )
+        }
+      } finally {
+        if (inspectingConfirmApkPath == apkFile.absolutePath) {
+          inspectingConfirmApkPath = ""
+        }
+      }
+    }
+  }
+
+  fun requestInstallConfirmationByPath(apkPath: String, displayLabel: String = "") {
+    val file = File(apkPath)
+    if (!file.exists()) {
+      emitMessage("APK file no longer exists — sync to build or download again")
+      return
+    }
+    showOrQueueInstallConfirmation(file, displayLabel)
+  }
+
+  fun confirmPendingInstall() {
+    val pending = _uiState.value.pendingInstallConfirmation ?: return
+    _uiState.update { it.copy(pendingInstallConfirmation = null) }
+    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, pending.info.apkFile)
+    if (pending.info.packageName.isNotBlank()) {
+      suppressedAutoMismatchKeys.remove(mismatchKey(pending.info.packageName, pending.info.apkFile))
+    }
+    installApkFile(
+      apkFile = pending.info.apkFile,
+      fromAutoTrigger = false,
+      displayLabel = pending.info.displayLabel,
+      bypassConfirmation = true,
+    )
+  }
+
+  fun dismissPendingInstallConfirmation() {
+    val pending = _uiState.value.pendingInstallConfirmation ?: return
+    _uiState.update { it.copy(pendingInstallConfirmation = null) }
+    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, pending.info.apkFile)
+    launchNextQueuedInstall(_uiState.value.widgetSnapshot)
+  }
+
+  private fun enqueueOrLaunchInstall(
+    apkFile: File,
+    fromAutoTrigger: Boolean = false,
+    displayLabel: String = "",
+  ) {
     if (!apkFile.exists()) return
     val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, apkFile)
     if (pkgInfo != null) {
@@ -518,6 +621,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         )
       if (alreadyInstalled) {
         viewModelScope.launch { WidgetSyncEngine.reconcileWithDevicePackages(appContext) }
+        if (!fromAutoTrigger) {
+          emitMessage("${resolveDisplayLabel(apkFile, displayLabel)} (${pkgInfo.packageName} v${pkgInfo.versionName.ifBlank { pkgInfo.versionCode.toString() }}) is already installed")
+        }
         return
       }
       val mKey = mismatchKey(pkgInfo.packageName, apkFile)
@@ -530,18 +636,68 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
     }
 
-    if (isInstallerSessionOpen) {
-      if (apkFile.absolutePath == activeInstallApkPath) return
-      if (pendingInstallQueue.none { it.absolutePath == apkFile.absolutePath }) {
-        pendingInstallQueue.addLast(apkFile)
+    val resolvedLabel = resolveDisplayLabel(apkFile, displayLabel)
+    val confirmBeforeInstall = _uiState.value.widgetConfig.confirmBeforeInstall
+
+    if (
+      !isAppInForeground &&
+      fromAutoTrigger &&
+      confirmBeforeInstall &&
+      _uiState.value.widgetConfig.notificationsEnabled &&
+      WidgetNotificationHelper.hasPermission(appContext)
+    ) {
+      viewModelScope.launch {
+        val info =
+          withContext(Dispatchers.IO) {
+            ApkPackageInstaller.inspectInstallConfirmation(appContext, apkFile, resolvedLabel)
+          }
+        WidgetNotificationHelper.showInstallConfirmationNotification(
+          context = appContext,
+          apkFile = apkFile,
+          displayLabel = info.displayLabel,
+          isUpdate = info.isUpdate,
+          packageName = info.packageName,
+          versionName = info.newVersionName,
+          fileSizeBytes = info.fileSizeBytes,
+        )
       }
       return
     }
-    installApkFile(apkFile, fromAutoTrigger = fromAutoTrigger)
+
+    if (isInstallerSessionOpen || _uiState.value.pendingInstallConfirmation != null) {
+      if (
+        apkFile.absolutePath == activeInstallApkPath ||
+        apkFile.absolutePath == _uiState.value.pendingInstallConfirmation?.info?.apkFile?.absolutePath
+      ) {
+        return
+      }
+      if (pendingInstallQueue.none { it.first.absolutePath == apkFile.absolutePath }) {
+        pendingInstallQueue.addLast(apkFile to resolvedLabel)
+        _uiState.update { state ->
+          state.copy(
+            pendingInstallConfirmation =
+              state.pendingInstallConfirmation?.copy(queuedRemainingCount = pendingInstallQueue.size),
+          )
+        }
+      }
+      return
+    }
+
+    if (confirmBeforeInstall) {
+      showOrQueueInstallConfirmation(apkFile, resolvedLabel)
+    } else {
+      installApkFile(apkFile, fromAutoTrigger = fromAutoTrigger, displayLabel = resolvedLabel)
+    }
   }
 
   private fun launchNextQueuedInstall(snapshot: WidgetSnapshot) {
-    if (isInstallerSessionOpen || _uiState.value.pendingSignatureMismatch != null) return
+    if (
+      isInstallerSessionOpen ||
+      _uiState.value.pendingSignatureMismatch != null ||
+      _uiState.value.pendingInstallConfirmation != null
+    ) {
+      return
+    }
     val installedStagedPaths =
       snapshot.repos
         .filter { it.isEffectivelyInstalled && it.stagedApkPath.isNotBlank() }
@@ -549,13 +705,17 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         .toSet()
 
     while (pendingInstallQueue.isNotEmpty()) {
-      val next = pendingInstallQueue.removeFirst()
+      val (next, nextLabel) = pendingInstallQueue.removeFirst()
       if (!next.exists() || next.absolutePath in installedStagedPaths) continue
       val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, next)
       if (pkgInfo != null && mismatchKey(pkgInfo.packageName, next) in suppressedAutoMismatchKeys) {
         continue
       }
-      installApkFile(next, fromAutoTrigger = true)
+      if (_uiState.value.widgetConfig.confirmBeforeInstall) {
+        showOrQueueInstallConfirmation(next, nextLabel)
+      } else {
+        installApkFile(next, fromAutoTrigger = true, displayLabel = nextLabel)
+      }
       return
     }
   }
@@ -565,14 +725,25 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     fromAutoTrigger: Boolean = false,
     forceViewIntent: Boolean = false,
     isReinstall: Boolean = false,
+    displayLabel: String = "",
+    bypassConfirmation: Boolean = false,
   ) {
     if (isInstallerSessionOpen && activeInstallApkPath == apkFile.absolutePath && !forceViewIntent) {
       return
     }
-    val matchedRepo =
-      _uiState.value.widgetSnapshot.repos.firstOrNull {
-        it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
-      }?.repoSlug.orEmpty()
+    val matchedRepo = resolveDisplayLabel(apkFile, displayLabel)
+    if (
+      !bypassConfirmation &&
+      !forceViewIntent &&
+      !isReinstall &&
+      _uiState.value.widgetConfig.confirmBeforeInstall &&
+      _uiState.value.pendingSignatureMismatch == null
+    ) {
+      showOrQueueInstallConfirmation(apkFile, matchedRepo)
+      return
+    }
+
+    WidgetNotificationHelper.cancelInstallConfirmNotification(appContext, apkFile)
     val useViewFallback = forceViewIntent || (!fromAutoTrigger && isInstallerSessionOpen)
     isInstallerSessionOpen = true
     activeInstallApkPath = apkFile.absolutePath
@@ -748,6 +919,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     if (enabled && !ApkPackageInstaller.canInstallPackages(appContext)) {
       emitMessage("Tip: allow 'Install unknown apps' so downloads launch the installer automatically")
     }
+  }
+
+  fun setConfirmBeforeInstall(enabled: Boolean) {
+    WidgetSyncEngine.saveConfirmBeforeInstall(appContext, enabled)
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+    emitMessage(
+      if (enabled) "Install confirmation alerts & popups enabled"
+      else "Pre-install confirmation turned off",
+    )
   }
 
   fun setPollInterval(seconds: Int) {
@@ -1323,7 +1503,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         refreshLocalStorage()
         if (!fromAutoTrigger || _uiState.value.exportFolderConfig.autoInstallEnabled) {
           result.readyToInstall.forEach { candidate ->
-            enqueueOrLaunchInstall(candidate.apkFile, fromAutoTrigger = fromAutoTrigger)
+            enqueueOrLaunchInstall(
+              apkFile = candidate.apkFile,
+              fromAutoTrigger = fromAutoTrigger,
+              displayLabel = candidate.zipName,
+            )
           }
         } else {
           emitMessage(statusMsg)
@@ -1407,29 +1591,33 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun installAllReadyBuilds() {
     val repos = _uiState.value.widgetSnapshot.repos
-    val stagedFiles =
+    val stagedPairs =
       repos
         .filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
-        .map { File(it.stagedApkPath) }
-        .filter { it.exists() }
+        .map { File(it.stagedApkPath) to it.repoSlug }
+        .filter { it.first.exists() }
     val toDownload =
       repos.filter { !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank() }
 
-    if (stagedFiles.isEmpty() && toDownload.isEmpty()) {
+    if (stagedPairs.isEmpty() && toDownload.isEmpty()) {
       emitMessage("No builds ready to install")
       return
     }
 
     pendingInstallQueue.clear()
-    stagedFiles.forEach { file ->
-      if (pendingInstallQueue.none { it.absolutePath == file.absolutePath }) {
-        pendingInstallQueue.addLast(file)
+    stagedPairs.forEach { pair ->
+      if (pendingInstallQueue.none { it.first.absolutePath == pair.first.absolutePath }) {
+        pendingInstallQueue.addLast(pair)
       }
     }
 
-    if (pendingInstallQueue.isNotEmpty() && !isInstallerSessionOpen) {
-      val first = pendingInstallQueue.removeFirst()
-      installApkFile(first)
+    if (
+      pendingInstallQueue.isNotEmpty() &&
+      !isInstallerSessionOpen &&
+      _uiState.value.pendingInstallConfirmation == null
+    ) {
+      val (first, firstLabel) = pendingInstallQueue.removeFirst()
+      installApkFile(first, displayLabel = firstLabel)
     }
 
     if (toDownload.isNotEmpty()) {

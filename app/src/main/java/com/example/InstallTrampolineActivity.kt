@@ -29,6 +29,11 @@ class InstallTrampolineActivity : Activity() {
 
     val repoSlug = intent.getStringExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG).orEmpty()
     val apkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH).orEmpty()
+    val cancelNotifId = intent.getIntExtra(WidgetNotificationHelper.EXTRA_CANCEL_NOTIF_ID, -1)
+    if (cancelNotifId > 0) {
+      val mgr = getSystemService(NOTIFICATION_SERVICE) as? android.app.NotificationManager
+      mgr?.cancel(cancelNotifId)
+    }
     if (apkPath.isBlank() && repoSlug.isBlank()) {
       finishAndRemoveTaskCompat()
       return

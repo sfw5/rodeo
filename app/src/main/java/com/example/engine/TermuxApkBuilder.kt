@@ -350,6 +350,58 @@ object TermuxApkBuilder {
           [ -f "${'$'}shared_ks" ] && cp -f "${'$'}shared_ks" "${'$'}HOME/.android/debug.keystore"
         fi
       }
+      bump_project_version() {
+        local sroot="${'$'}{1:-}"
+        local slug="${'$'}{2:-app}"
+        local gf=""
+        for cand in "${'$'}sroot/app/build.gradle.kts" "${'$'}sroot/app/build.gradle"; do
+          if [ -f "${'$'}cand" ]; then
+            gf="${'$'}cand"
+            break
+          fi
+        done
+        [ -z "${'$'}gf" ] && gf="${'$'}(find "${'$'}sroot" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
+        local app_id=""
+        if [ -n "${'$'}gf" ]; then
+          app_id="${'$'}(grep -E 'applicationId[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E 'namespace[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+        fi
+        local vkey="${'$'}(printf '%s' "${'$'}{app_id:-${'$'}slug}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
+        [ -n "${'$'}vkey" ] || vkey="default"
+        local vfile="${'$'}HOME/.archivewatcher/ver_${'$'}vkey"
+        local prev_seq=1
+        local prev_vc=1
+        if [ -f "${'$'}vfile" ]; then
+          prev_seq="${'$'}(awk -F: '{print $1}' "${'$'}vfile" 2>/dev/null || echo 1)"
+          prev_vc="${'$'}(awk -F: '{print $2}' "${'$'}vfile" 2>/dev/null || echo 1)"
+        fi
+        case "${'$'}prev_seq" in ''|*[!0-9]*) prev_seq=1 ;; esac
+        case "${'$'}prev_vc" in ''|*[!0-9]*) prev_vc=1 ;; esac
+        local cur_vc=1
+        if [ -n "${'$'}gf" ]; then
+          cur_vc="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9]+).*/\2/' || true)"
+          case "${'$'}cur_vc" in ''|*[!0-9]*) cur_vc=1 ;; esac
+        fi
+        local now_s="${'$'}(date +%s 2>/dev/null || echo 1735689600)"
+        local offset=0
+        [ "${'$'}now_s" -gt 1735689600 ] && offset=${'$'}((now_s - 1735689600))
+        local min_vc=${'$'}((1000000 + (offset / 60)))
+        NEXT_SEQ=${'$'}((prev_seq + 1))
+        NEXT_VC=${'$'}((prev_vc + 1))
+        [ "${'$'}NEXT_VC" -le "${'$'}cur_vc" ] && NEXT_VC=${'$'}((cur_vc + 1))
+        [ "${'$'}NEXT_VC" -lt "${'$'}min_vc" ] && NEXT_VC="${'$'}min_vc"
+        printf '%s:%s\n' "${'$'}NEXT_SEQ" "${'$'}NEXT_VC" > "${'$'}vfile"
+        export GITHUB_RUN_NUMBER="${'$'}NEXT_VC"
+        if [ -n "${'$'}gf" ]; then
+          sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1${'$'}{NEXT_VC}/" "${'$'}gf" 2>/dev/null || true
+          local cur_vn="${'$'}(grep -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)"[^"]+"' "${'$'}gf" | head -n1 | awk -F'"' '{print $2}' || true)"
+          local base_vn="${'$'}{cur_vn%%-b*}"
+          [ -n "${'$'}base_vn" ] || base_vn="1.0"
+          local new_vn="${'$'}{base_vn}-b${'$'}{NEXT_SEQ}"
+          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{new_vn}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{new_vn}\2/" "${'$'}gf" 2>/dev/null || true
+        fi
+        echo "[ArchiveWatcher] Build version: code=${'$'}NEXT_VC seq=b${'$'}NEXT_SEQ"
+      }
       sweep_once() {
         local produced=0
         shopt -s nullglob
@@ -395,6 +447,9 @@ object TermuxApkBuilder {
                 local src_root="${'$'}work_dir"
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
                 sync_keystore "${'$'}src_root"
+                NEXT_SEQ=2
+                NEXT_VC=1000000
+                bump_project_version "${'$'}src_root" "${'$'}stem"
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}src_root/local.properties" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
                 local log_file="${'$'}BUILT_DIR/last_build.log"
                 local aapt_arg=""
@@ -413,7 +468,8 @@ object TermuxApkBuilder {
                   local built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
-                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk"
+                    rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" 2>/dev/null || true
+                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk"
                     printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
                     produced=${'$'}((produced + 1))
                   fi
@@ -535,6 +591,54 @@ object TermuxApkBuilder {
         keytool -genkeypair -noprompt -keystore "${'$'}SHARED_KS" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
         [ -f "${'$'}SHARED_KS" ] && cp -f "${'$'}SHARED_KS" "${'$'}HOME/.android/debug.keystore"
       fi
+      GF=""
+      for cand in "${'$'}SRC_ROOT/app/build.gradle.kts" "${'$'}SRC_ROOT/app/build.gradle"; do
+        if [ -f "${'$'}cand" ]; then
+          GF="${'$'}cand"
+          break
+        fi
+      done
+      [ -z "${'$'}GF" ] && GF="${'$'}(find "${'$'}SRC_ROOT" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
+      APP_ID=""
+      if [ -n "${'$'}GF" ]; then
+        APP_ID="${'$'}(grep -E 'applicationId[[:space:]]*(=|[[:space:]])' "${'$'}GF" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+        [ -z "${'$'}APP_ID" ] && APP_ID="${'$'}(grep -E 'namespace[[:space:]]*(=|[[:space:]])' "${'$'}GF" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+      fi
+      VKEY="${'$'}(printf '%s' "${'$'}{APP_ID:-${'$'}SLUG}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
+      [ -n "${'$'}VKEY" ] || VKEY="default"
+      VFILE="${'$'}HOME/.archivewatcher/ver_${'$'}VKEY"
+      PREV_SEQ=1
+      PREV_VC=1
+      if [ -f "${'$'}VFILE" ]; then
+        PREV_SEQ="${'$'}(awk -F: '{print $1}' "${'$'}VFILE" 2>/dev/null || echo 1)"
+        PREV_VC="${'$'}(awk -F: '{print $2}' "${'$'}VFILE" 2>/dev/null || echo 1)"
+      fi
+      case "${'$'}PREV_SEQ" in ''|*[!0-9]*) PREV_SEQ=1 ;; esac
+      case "${'$'}PREV_VC" in ''|*[!0-9]*) PREV_VC=1 ;; esac
+      CUR_VC=1
+      if [ -n "${'$'}GF" ]; then
+        CUR_VC="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9]+' "${'$'}GF" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9]+).*/\2/' || true)"
+        case "${'$'}CUR_VC" in ''|*[!0-9]*) CUR_VC=1 ;; esac
+      fi
+      NOW_S="${'$'}(date +%s 2>/dev/null || echo 1735689600)"
+      OFFSET=0
+      [ "${'$'}NOW_S" -gt 1735689600 ] && OFFSET=${'$'}((NOW_S - 1735689600))
+      MIN_VC=${'$'}((1000000 + (OFFSET / 60)))
+      NEXT_SEQ=${'$'}((PREV_SEQ + 1))
+      NEXT_VC=${'$'}((PREV_VC + 1))
+      [ "${'$'}NEXT_VC" -le "${'$'}CUR_VC" ] && NEXT_VC=${'$'}((CUR_VC + 1))
+      [ "${'$'}NEXT_VC" -lt "${'$'}MIN_VC" ] && NEXT_VC="${'$'}MIN_VC"
+      printf '%s:%s\n' "${'$'}NEXT_SEQ" "${'$'}NEXT_VC" > "${'$'}VFILE"
+      export GITHUB_RUN_NUMBER="${'$'}NEXT_VC"
+      if [ -n "${'$'}GF" ]; then
+        sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1${'$'}{NEXT_VC}/" "${'$'}GF" 2>/dev/null || true
+        CUR_VN="${'$'}(grep -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)"[^"]+"' "${'$'}GF" | head -n1 | awk -F'"' '{print $2}' || true)"
+        BASE_VN="${'$'}{CUR_VN%%-b*}"
+        [ -n "${'$'}BASE_VN" ] || BASE_VN="1.0"
+        NEW_VN="${'$'}{BASE_VN}-b${'$'}{NEXT_SEQ}"
+        sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEW_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEW_VN}\2/" "${'$'}GF" 2>/dev/null || true
+      fi
+      echo "[ArchiveWatcher] Building ${'$'}SLUG v${'$'}NEXT_SEQ (code=${'$'}NEXT_VC, ${'$'}VARIANT)..."
       if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}SRC_ROOT/local.properties" ]; then
         printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}SRC_ROOT/local.properties"
       fi
@@ -567,7 +671,8 @@ object TermuxApkBuilder {
         am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Build finished for ${'$'}SLUG but no APK output was found" >/dev/null 2>&1 || true
         exit 1
       fi
-      DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk"
+      rm -f "${'$'}OUT_DIR/${'$'}SLUG-"*"-${'$'}VARIANT.apk" "${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk" 2>/dev/null || true
+      DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-v${'$'}NEXT_SEQ-${'$'}VARIANT.apk"
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK"
       echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
       am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true

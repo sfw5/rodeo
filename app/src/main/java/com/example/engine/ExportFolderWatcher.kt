@@ -315,8 +315,28 @@ object ExportFolderWatcher {
         runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
           ?: return@withLock directResult ?: ExportFolderScanResult(errorMessage = "Cannot access export folder — please re-select it")
 
-      // Always check ArchiveWatcher_Built subfolder first (where Termux deposits built/extracted APKs)
-      val builtApks = collectBuiltApksFromSubfolder(appCtx, treeUri, rootDocId, ignoreProcessed = ignoreProcessed)
+      val directBuiltCanonical =
+        if (directResult != null) {
+          runCatching {
+            File(TermuxApkBuilder.resolveExportTargetDir(cfg.treeUri), TermuxApkBuilder.BUILT_APK_SUBFOLDER).canonicalPath
+          }.getOrNull()
+        } else {
+          null
+        }
+      val safBuiltCanonical =
+        runCatching {
+          TermuxApkBuilder.resolveSharedStoragePathFromTreeUri(cfg.treeUri)?.let {
+            File(it, TermuxApkBuilder.BUILT_APK_SUBFOLDER).canonicalPath
+          }
+        }.getOrNull()
+
+      // Check ArchiveWatcher_Built subfolder (skip if direct Download scan already covered this exact directory)
+      val builtApks =
+        if (directBuiltCanonical != null && directBuiltCanonical == safBuiltCanonical) {
+          emptyList()
+        } else {
+          collectBuiltApksFromSubfolder(appCtx, treeUri, rootDocId, ignoreProcessed = ignoreProcessed)
+        }
 
       val zipEntries =
         runCatching { collectZipDocuments(appCtx, treeUri, rootDocId) }

@@ -101,6 +101,7 @@ fun SettingsTab(
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
+  onSetConfirmBeforeInstall: (Boolean) -> Unit,
   onClearUsedZips: () -> Unit,
   onImportReposConf: (Uri) -> Unit,
   onExportReposConf: () -> Unit,
@@ -698,6 +699,29 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
+          }
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = "Confirm before installing",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Ask via popup or notification before launching the installer.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = state.widgetConfig.confirmBeforeInstall,
+              onCheckedChange = onSetConfirmBeforeInstall,
+              modifier = Modifier.testTag("confirm_before_install_toggle"),
+            )
           }
           OutlinedButton(
             onClick = onOpenInstallPermission,

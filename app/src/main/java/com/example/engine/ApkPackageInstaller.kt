@@ -61,6 +61,21 @@ sealed interface InstallLaunchResult {
   data class Error(val message: String) : InstallLaunchResult
 }
 
+data class InstallConfirmationInfo(
+  val apkFile: File,
+  val displayLabel: String,
+  val packageName: String,
+  val newVersionName: String,
+  val newVersionCode: Long,
+  val installedVersionName: String,
+  val installedVersionCode: Long,
+  val isUpdate: Boolean,
+  val fileSizeBytes: Long,
+  val apkCertPrefix: String,
+  val installedCertPrefix: String,
+  val signaturesMatch: Boolean,
+)
+
 object ApkPackageInstaller {
   private val ABI_TOKENS = listOf("arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86")
   private val shaCache = ConcurrentHashMap<String, String>()
@@ -490,6 +505,41 @@ object ApkPackageInstaller {
     return InstallCompatibility.Compatible
   }
 
+  fun inspectInstallConfirmation(
+    context: Context,
+    apkFile: File,
+    displayLabel: String = "",
+  ): InstallConfirmationInfo {
+    val pm = context.packageManager
+    val parsed = inspectApkPackage(context, apkFile)
+    val pkgName = parsed?.packageName.orEmpty()
+    val installed = if (pkgName.isNotBlank()) getInstalledAppInfo(context, pkgName) else null
+    val archiveSigs = loadSigningDigestsForArchive(pm, apkFile)
+    val installedSigs =
+      if (installed != null && pkgName.isNotBlank()) loadSigningDigestsForInstalled(pm, pkgName)
+      else SigningDigestSet(emptySet())
+    val sigMatch =
+      installed == null || areSigningDigestSetsCompatible(installedSigs, archiveSigs)
+    val resolvedLabel =
+      displayLabel.trim().ifBlank {
+        apkFile.nameWithoutExtension.ifBlank { pkgName.ifBlank { apkFile.name } }
+      }
+    return InstallConfirmationInfo(
+      apkFile = apkFile,
+      displayLabel = resolvedLabel,
+      packageName = pkgName,
+      newVersionName = parsed?.versionName.orEmpty(),
+      newVersionCode = parsed?.versionCode ?: 0L,
+      installedVersionName = installed?.versionName.orEmpty(),
+      installedVersionCode = installed?.versionCode ?: 0L,
+      isUpdate = installed != null,
+      fileSizeBytes = apkFile.length().coerceAtLeast(0L),
+      apkCertPrefix = shortCertFingerprint(archiveSigs.current.firstOrNull()),
+      installedCertPrefix = shortCertFingerprint(installedSigs.current.firstOrNull()),
+      signaturesMatch = sigMatch,
+    )
+  }
+
   fun getInstalledAppInfo(context: Context, packageName: String?): InstalledAppInfo? {
     if (packageName.isNullOrBlank()) return null
     return runCatching {
@@ -555,20 +605,17 @@ object ApkPackageInstaller {
     if (!stagedHash.isNullOrBlank() && !installedHash.isNullOrBlank()) {
       return stagedHash == installedHash
     }
-    // Fallback only when sourceDir SHA-256 is unreadable by the OS:
+    // Fallback only when sourceDir SHA-256 is unreadable by the OS AND we have an explicit install record:
+    if (recordedInstalledAtMs <= 0L) {
+      return false
+    }
     if (requiredVersionCode != null && requiredVersionCode > 0L && installed.versionCode != requiredVersionCode) {
       return false
     }
     if (!requiredVersionName.isNullOrBlank() && installed.versionName != requiredVersionName) {
       return false
     }
-    if (stagedApkFile != null && stagedApkFile.exists()) {
-      val stagedTime = stagedApkFile.lastModified()
-      if (installed.lastUpdateTime > 0L && stagedTime > 0L) {
-        return installed.lastUpdateTime >= stagedTime
-      }
-    }
-    return recordedInstalledAtMs > 0L && installed.lastUpdateTime >= recordedInstalledAtMs
+    return installed.lastUpdateTime >= recordedInstalledAtMs
   }
 
   fun isPackageInstalledAndUpdated(

@@ -14,7 +14,9 @@ import androidx.core.content.ContextCompat
 import com.example.InstallTrampolineActivity
 import com.example.MainActivity
 import com.example.R
-
+import com.example.engine.ApkInstallConfirmReceiver
+import com.example.engine.FormatUtils
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 object WidgetNotificationHelper {
@@ -24,6 +26,9 @@ object WidgetNotificationHelper {
   private const val BUILD_NOTIF_BASE = 7100
   const val EXTRA_STAGED_FOLDER_PATH = "extra_staged_folder_path"
   const val EXTRA_INSTALL_APK_PATH = "extra_install_apk_path"
+  const val EXTRA_CONFIRM_INSTALL_APK_PATH = "extra_confirm_install_apk_path"
+  const val EXTRA_CONFIRM_DISPLAY_LABEL = "extra_confirm_display_label"
+  const val EXTRA_CANCEL_NOTIF_ID = "extra_cancel_notif_id"
   const val EXTRA_REPO_SLUG = "extra_repo_slug"
 
   private val startedActivityCount = AtomicInteger(0)
@@ -87,6 +92,16 @@ object WidgetNotificationHelper {
     if (repoSlug.isBlank()) return
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     mgr.cancel(repoNotifId(repoSlug))
+  }
+
+  fun installConfirmNotifId(apkFile: File): Int {
+    val reqCode = apkFile.absolutePath.hashCode() and 0x7FFF
+    return BUILD_NOTIF_BASE + 200 + (reqCode and 0x7F)
+  }
+
+  fun cancelInstallConfirmNotification(context: Context, apkFile: File) {
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.cancel(installConfirmNotifId(apkFile))
   }
 
   fun hasPermission(context: Context): Boolean {
@@ -245,15 +260,33 @@ object WidgetNotificationHelper {
       } else {
         ""
       }
+    val confirmPopupIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, item.stagedApkPath)
+        putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, item.repoSlug)
+        putExtra(EXTRA_CANCEL_NOTIF_ID, repoNotifId(item.repoSlug))
+      }
+    val contentPi =
+      if (WidgetSyncEngine.loadConfig(context).confirmBeforeInstall) {
+        PendingIntent.getActivity(
+          context,
+          slugHash + 32,
+          confirmPopupIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      } else {
+        installPi
+      }
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("Build Complete · ${item.repoSlug}")
-        .setContentText("$runLabel ready$prevNote — Download or Install APK")
+        .setContentText("$runLabel ready$prevNote — Tap to confirm or install")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
-        .setContentIntent(installPi)
+        .setContentIntent(contentPi)
         .addAction(0, "Download", dlPi)
         .addAction(0, "Install", installPi)
         .build()
@@ -262,42 +295,106 @@ object WidgetNotificationHelper {
     mgr.notify(repoNotifId(item.repoSlug), notif)
   }
 
-  fun showExportReadyInstallNotification(
+  fun showInstallConfirmationNotification(
     context: Context,
-    apkFile: java.io.File,
+    apkFile: File,
     displayLabel: String,
     isUpdate: Boolean,
+    packageName: String = "",
+    versionName: String = "",
+    fileSizeBytes: Long = apkFile.length(),
   ) {
     if (!hasPermission(context) || !apkFile.exists()) return
     ensureChannels(context)
-    val installIntent =
+    val notifId = installConfirmNotifId(apkFile)
+    val reqBase = (apkFile.absolutePath.hashCode() and 0x7FFF) * 4
+    val cleanLabel = displayLabel.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
+
+    val confirmInstallIntent =
       Intent(context, InstallTrampolineActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
         putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
+        putExtra(EXTRA_REPO_SLUG, cleanLabel)
+        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
       }
-    val reqCode = apkFile.absolutePath.hashCode() and 0x7FFF
-    val installPi =
+    val confirmInstallPi =
       PendingIntent.getActivity(
         context,
-        reqCode + 50,
-        installIntent,
+        reqBase + 1,
+        confirmInstallIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val actionWord = if (isUpdate) "Update" else "Install"
-    val cleanLabel = displayLabel.ifBlank { apkFile.name }
+
+    val popupIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, apkFile.absolutePath)
+        putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, cleanLabel)
+        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
+      }
+    val popupPi =
+      PendingIntent.getActivity(
+        context,
+        reqBase + 2,
+        popupIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val cancelIntent =
+      Intent(context, ApkInstallConfirmReceiver::class.java).apply {
+        action = ApkInstallConfirmReceiver.ACTION_DISMISS_CONFIRM
+        putExtra(ApkInstallConfirmReceiver.EXTRA_NOTIF_ID, notifId)
+      }
+    val cancelPi =
+      PendingIntent.getBroadcast(
+        context,
+        reqBase + 3,
+        cancelIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val verb = if (isUpdate) "Update" else "Install"
+    val confirmActionTitle = if (isUpdate) "Confirm Update" else "Confirm Install"
+    val detailsParts =
+      buildList {
+        if (versionName.isNotBlank()) add("v$versionName")
+        if (fileSizeBytes > 0L) add(FormatUtils.formatBytes(fileSizeBytes))
+        if (packageName.isNotBlank()) add(packageName)
+      }
+    val summaryLine =
+      if (detailsParts.isNotEmpty()) "${detailsParts.joinToString(" · ")} — Confirm to install"
+      else "Ready to ${verb.lowercase()} — Tap Confirm or open details"
+
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("$actionWord Ready · $cleanLabel")
-        .setContentText("Tap to install built APK from Auto Pipeline")
+        .setContentTitle("Confirm $verb · $cleanLabel")
+        .setContentText(summaryLine)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(summaryLine))
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
-        .setContentIntent(installPi)
-        .addAction(0, actionWord, installPi)
+        .setContentIntent(popupPi)
+        .addAction(0, confirmActionTitle, confirmInstallPi)
+        .addAction(0, "Cancel", cancelPi)
         .build()
+
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(BUILD_NOTIF_BASE + 200 + (reqCode and 0x7F), notif)
+    mgr.notify(notifId, notif)
+  }
+
+  fun showExportReadyInstallNotification(
+    context: Context,
+    apkFile: File,
+    displayLabel: String,
+    isUpdate: Boolean,
+  ) {
+    showInstallConfirmationNotification(
+      context = context,
+      apkFile = apkFile,
+      displayLabel = displayLabel,
+      isUpdate = isUpdate,
+    )
   }
 
   fun showInstalledNotification(

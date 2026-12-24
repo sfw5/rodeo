@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.engine.FormatUtils
 import com.example.engine.TermuxApkBuilder
 import com.example.widget.WidgetSyncEngine
 
@@ -177,6 +178,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
+            onSetConfirmBeforeInstall = viewModel::setConfirmBeforeInstall,
             onClearUsedZips = viewModel::clearUsedZips,
             onImportReposConf = viewModel::importReposConf,
             onExportReposConf = viewModel::exportReposConf,
@@ -184,6 +186,113 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onMessage = viewModel::emitMessage,
           )
       }
+    }
+
+    state.pendingInstallConfirmation?.let { pending ->
+      val info = pending.info
+      val sizeLabel = if (info.fileSizeBytes > 0L) FormatUtils.formatBytes(info.fileSizeBytes) else ""
+      val versionLine =
+        when {
+          info.isUpdate && info.installedVersionName.isNotBlank() && info.newVersionName.isNotBlank() ->
+            "Installed v${info.installedVersionName} (${info.installedVersionCode}) → New v${info.newVersionName} (${info.newVersionCode})"
+          info.newVersionName.isNotBlank() ->
+            "Version v${info.newVersionName} (${info.newVersionCode})"
+          info.newVersionCode > 0L ->
+            "Version code ${info.newVersionCode}"
+          else -> ""
+        }
+      val certStatusLine =
+        when {
+          info.isUpdate && !info.signaturesMatch ->
+            "Warning: Signing certificate differs (${info.installedCertPrefix} vs ${info.apkCertPrefix}) — uninstalling the existing app may be required."
+          info.isUpdate && info.apkCertPrefix.isNotBlank() ->
+            "Signing key matches installed app (${info.apkCertPrefix})"
+          info.apkCertPrefix.isNotBlank() ->
+            "Signing key ${info.apkCertPrefix}"
+          else -> ""
+        }
+      AlertDialog(
+        onDismissRequest = viewModel::dismissPendingInstallConfirmation,
+        modifier = Modifier.testTag("install_confirm_dialog"),
+        title = {
+          Text(if (info.isUpdate) "Confirm App Update" else "Confirm App Install")
+        },
+        text = {
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = info.displayLabel,
+              style = MaterialTheme.typography.titleMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (info.packageName.isNotBlank()) {
+              Text(
+                text = info.packageName,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            if (versionLine.isNotBlank()) {
+              Text(
+                text = versionLine,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
+            val metaLine = listOfNotNull(sizeLabel.takeIf { it.isNotBlank() }, info.apkFile.name).joinToString(" · ")
+            if (metaLine.isNotBlank()) {
+              Text(
+                text = metaLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            if (certStatusLine.isNotBlank()) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.small,
+                color =
+                  if (info.isUpdate && !info.signaturesMatch) MaterialTheme.colorScheme.errorContainer
+                  else MaterialTheme.colorScheme.surfaceVariant,
+              ) {
+                Text(
+                  text = certStatusLine,
+                  style = MaterialTheme.typography.bodySmall,
+                  color =
+                    if (info.isUpdate && !info.signaturesMatch) MaterialTheme.colorScheme.onErrorContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                  modifier = Modifier.padding(10.dp),
+                )
+              }
+            }
+            if (pending.queuedRemainingCount > 0) {
+              Text(
+                text = "${pending.queuedRemainingCount} more APK(s) queued after this one",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+              )
+            }
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = viewModel::dismissPendingInstallConfirmation,
+            modifier = Modifier.height(48.dp).testTag("install_confirm_cancel_button"),
+          ) {
+            Text(if (pending.queuedRemainingCount > 0) "Skip" else "Cancel")
+          }
+        },
+        confirmButton = {
+          Button(
+            onClick = viewModel::confirmPendingInstall,
+            modifier = Modifier.height(48.dp).testTag("install_confirm_proceed_button"),
+          ) {
+            Text(if (info.isUpdate) "Confirm & Update" else "Confirm & Install")
+          }
+        },
+      )
     }
 
     state.pendingSignatureMismatch?.let { mismatch ->

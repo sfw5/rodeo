@@ -154,24 +154,75 @@ class WidgetSyncService : Service() {
                     )
                   } else if (scanResult.readyToInstall.isNotEmpty()) {
                     val firstApk = scanResult.readyToInstall.first()
+                    val confirmInfo =
+                      com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
+                        context = applicationContext,
+                        apkFile = firstApk.apkFile,
+                        displayLabel = firstApk.zipName,
+                      )
+                    val widgetCfg = WidgetSyncEngine.loadConfig(applicationContext)
                     AutoPipelineWidgetEngine.saveAndUpdateWidget(
                       applicationContext,
                       AutoPipelineStatus.DONE,
                       "${scanResult.readyToInstall.size} APK",
                     )
-                    WidgetNotificationHelper.showExportReadyInstallNotification(
-                      context = applicationContext,
-                      apkFile = firstApk.apkFile,
-                      displayLabel = firstApk.zipName,
-                      isUpdate = firstApk.isUpdate,
-                    )
-                    runCatching {
-                      startActivity(
-                        Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
-                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                          putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
-                        },
-                      )
+                    if (widgetCfg.confirmBeforeInstall) {
+                      if (
+                        !WidgetNotificationHelper.isAppInForeground() &&
+                        widgetCfg.notificationsEnabled &&
+                        WidgetNotificationHelper.hasPermission(applicationContext)
+                      ) {
+                        WidgetNotificationHelper.showInstallConfirmationNotification(
+                          context = applicationContext,
+                          apkFile = firstApk.apkFile,
+                          displayLabel = confirmInfo.displayLabel,
+                          isUpdate = confirmInfo.isUpdate,
+                          packageName = confirmInfo.packageName,
+                          versionName = confirmInfo.newVersionName,
+                          fileSizeBytes = confirmInfo.fileSizeBytes,
+                        )
+                      } else {
+                        runCatching {
+                          startActivity(
+                            Intent(applicationContext, com.example.MainActivity::class.java).apply {
+                              addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                  Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                  Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                              )
+                              putExtra(
+                                WidgetNotificationHelper.EXTRA_CONFIRM_INSTALL_APK_PATH,
+                                firstApk.apkFile.absolutePath,
+                              )
+                              putExtra(
+                                WidgetNotificationHelper.EXTRA_CONFIRM_DISPLAY_LABEL,
+                                confirmInfo.displayLabel,
+                              )
+                            },
+                          )
+                        }
+                      }
+                    } else {
+                      if (widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(applicationContext)) {
+                        WidgetNotificationHelper.showInstallConfirmationNotification(
+                          context = applicationContext,
+                          apkFile = firstApk.apkFile,
+                          displayLabel = confirmInfo.displayLabel,
+                          isUpdate = confirmInfo.isUpdate,
+                          packageName = confirmInfo.packageName,
+                          versionName = confirmInfo.newVersionName,
+                          fileSizeBytes = confirmInfo.fileSizeBytes,
+                        )
+                      }
+                      runCatching {
+                        startActivity(
+                          Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                            putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
+                            putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, confirmInfo.displayLabel)
+                          },
+                        )
+                      }
                     }
                   } else {
                     delay(1200L)

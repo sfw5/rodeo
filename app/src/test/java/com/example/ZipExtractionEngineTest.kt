@@ -1521,4 +1521,120 @@ class ZipExtractionEngineTest {
     val reloaded = com.example.engine.TermuxApkBuilder.loadRecentJobs(context)
     assertEquals(singleCmd, reloaded.first { it.id == "test_job_cmd" }.command)
   }
+
+  @Test
+  fun installConfirmationPreferenceNotificationAndDismissReceiverWorkCorrectly() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    // Defaults to ON and persists cleanly
+    assertTrue(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+    WidgetSyncEngine.saveConfirmBeforeInstall(context, false)
+    assertFalse(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+    WidgetSyncEngine.saveConfirmBeforeInstall(context, true)
+    assertTrue(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+
+    // Confirmation info inspects APK metadata and size accurately
+    val tempApk = File(context.cacheDir, "confirm_sample.apk").apply { writeText("apk-payload-bytes") }
+    val info = ApkPackageInstaller.inspectInstallConfirmation(context, tempApk, "Demo App")
+    assertEquals("Demo App", info.displayLabel)
+    assertFalse(info.isUpdate)
+    assertTrue(info.signaturesMatch)
+    assertEquals(tempApk.length(), info.fileSizeBytes)
+
+    // Notification shows Confirm Update / Cancel actions and receiver dismisses it
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    com.example.widget.WidgetNotificationHelper.showInstallConfirmationNotification(
+      context = context,
+      apkFile = tempApk,
+      displayLabel = "Demo App",
+      isUpdate = true,
+      packageName = "com.example.demo",
+      versionName = "2.1.0",
+      fileSizeBytes = tempApk.length(),
+    )
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val notif = shadowNotifMgr.allNotifications.first()
+    assertEquals("Confirm Update · Demo App", notif.extras.getString(android.app.Notification.EXTRA_TITLE))
+    assertEquals(listOf("Confirm Update", "Cancel"), notif.actions.map { it.title.toString() })
+
+    val notifId = com.example.widget.WidgetNotificationHelper.installConfirmNotifId(tempApk)
+    com.example.engine.ApkInstallConfirmReceiver().onReceive(
+      context,
+      android.content.Intent(context, com.example.engine.ApkInstallConfirmReceiver::class.java).apply {
+        action = com.example.engine.ApkInstallConfirmReceiver.ACTION_DISMISS_CONFIRM
+        putExtra(com.example.engine.ApkInstallConfirmReceiver.EXTRA_NOTIF_ID, notifId)
+      },
+    )
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+    tempApk.delete()
+  }
+
+  @Test
+  fun unreadableInstalledShaDoesNotFalselyMarkNewApkAlreadyInstalledAndTermuxBumpsVersions() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.example.unreadable.sha"
+    val newApk = File(context.cacheDir, "brand_new_build.apk").apply { writeText("brand-new-bytes") }
+    newApk.setLastModified(1_000_000L)
+
+    // Installed package has no readable sourceDir SHA-256 and lastUpdateTime > staged APK lastModified
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0"
+        @Suppress("DEPRECATION")
+        versionCode = 1
+        longVersionCode = 1L
+        lastUpdateTime = 9_000_000L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = testPkg
+            sourceDir = "/nonexistent/base.apk"
+          }
+      },
+    )
+
+    // Must NOT falsely return true without an explicit recordedInstalledAtMs match
+    assertFalse(
+      ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = testPkg,
+        requiredVersionCode = 1L,
+        requiredVersionName = "1.0",
+        stagedApkSha256 = ApkPackageInstaller.computeFileSha256(newApk),
+        stagedApkFile = newApk,
+        recordedInstalledAtMs = 0L,
+      ),
+    )
+
+    // Termux commands bump versionCode, versionName, GITHUB_RUN_NUMBER, and APK filename
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/demo.zip",
+        outputDir = "/storage/emulated/0/Download/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "DemoApp",
+      )
+    assertTrue(singleCmd.contains("GITHUB_RUN_NUMBER"))
+    assertTrue(singleCmd.contains("versionCode"))
+    assertTrue(singleCmd.contains("versionName"))
+    assertTrue(singleCmd.contains("-v\$NEXT_SEQ-"))
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("bump_project_version"))
+    assertTrue(dlCmd.contains("GITHUB_RUN_NUMBER"))
+    assertTrue(dlCmd.contains("-v\$NEXT_SEQ-debug.apk"))
+    newApk.delete()
+  }
 }

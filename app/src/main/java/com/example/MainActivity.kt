@@ -58,6 +58,13 @@ class MainActivity : ComponentActivity() {
   private fun handleIncomingIntent(intent: Intent?) {
     if (intent == null) return
     val installApkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH)
+    val confirmApkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_CONFIRM_INSTALL_APK_PATH)
+    val confirmDisplayLabel = intent.getStringExtra(WidgetNotificationHelper.EXTRA_CONFIRM_DISPLAY_LABEL).orEmpty()
+    val cancelNotifId = intent.getIntExtra(WidgetNotificationHelper.EXTRA_CANCEL_NOTIF_ID, -1)
+    if (cancelNotifId > 0) {
+      val mgr = getSystemService(NOTIFICATION_SERVICE) as? android.app.NotificationManager
+      mgr?.cancel(cancelNotifId)
+    }
     val stagedFolder = intent.getStringExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH)
     val triggerExportScan = intent.getBooleanExtra("trigger_export_scan", false)
     val termuxBuildError = intent.getStringExtra(EXTRA_TERMUX_BUILD_ERROR).orEmpty()
@@ -83,7 +90,9 @@ class MainActivity : ComponentActivity() {
     if (setupReason.isNotBlank() && setupCommand.isNotBlank()) {
       viewModel.showTermuxSetupPromptFromWidget(setupReason, setupCommand)
     }
-    if (!installApkPath.isNullOrBlank()) {
+    if (!confirmApkPath.isNullOrBlank()) {
+      viewModel.requestInstallConfirmationByPath(confirmApkPath, confirmDisplayLabel)
+    } else if (!installApkPath.isNullOrBlank()) {
       viewModel.installApkByPath(installApkPath)
     }
   }
