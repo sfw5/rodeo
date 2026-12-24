@@ -1637,4 +1637,33 @@ class ZipExtractionEngineTest {
     assertTrue(dlCmd.contains("-v\$NEXT_SEQ-debug.apk"))
     newApk.delete()
   }
+
+  @Test
+  fun termuxKeystoreVisibleMirrorAndCheckCommandWorkCorrectly() {
+    val setupCmd = com.example.engine.TermuxApkBuilder.buildSetupCommand()
+    assertTrue(setupCmd.contains("ArchiveWatcher_Keystore/debug.keystore"))
+    assertTrue(setupCmd.contains("keytool -genkeypair"))
+    assertTrue(setupCmd.contains("shared-debug.keystore"))
+
+    val checkCmd = com.example.engine.TermuxApkBuilder.buildKeystoreCheckCommand("/storage/emulated/0/Download/ai-studio")
+    assertTrue(checkCmd.contains("ArchiveWatcher_Keystore"))
+    assertTrue(checkCmd.contains("shared-debug.keystore"))
+    assertTrue(checkCmd.contains("/storage/emulated/0/Download/debug.keystore"))
+    assertTrue(checkCmd.contains("keytool -list -v"))
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = "com.aistudio.archivewatcher.zpvktm",
+      )
+    assertTrue(dlCmd.contains("ArchiveWatcher_Keystore"))
+    assertTrue(dlCmd.contains("HOME/debug.keystore"))
+
+    assertTrue(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = com.example.engine.TermuxApkBuilder.KEYSTORE_VISIBLE_SUBFOLDER,
+        dirDocId = "primary:Download/ai-studio/ArchiveWatcher_Keystore",
+      ),
+    )
+  }
 }

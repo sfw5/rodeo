@@ -215,6 +215,7 @@ object ExportFolderWatcher {
     if (dirName.equals(DEFAULT_PROCESSED_SUBFOLDER, ignoreCase = true)) return true
     if (dirName.equals(TermuxApkBuilder.BUILT_APK_SUBFOLDER, ignoreCase = true)) return true
     if (dirName.equals(TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER, ignoreCase = true)) return true
+    if (dirName.equals(TermuxApkBuilder.KEYSTORE_VISIBLE_SUBFOLDER, ignoreCase = true)) return true
     if (!excludedDestDocId.isNullOrBlank() && dirDocId == excludedDestDocId) return true
     return false
   }

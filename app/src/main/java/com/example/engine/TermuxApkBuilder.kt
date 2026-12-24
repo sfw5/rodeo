@@ -61,6 +61,7 @@ object TermuxApkBuilder {
 
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
+  const val KEYSTORE_VISIBLE_SUBFOLDER = "ArchiveWatcher_Keystore"
   const val DEFAULT_AI_STUDIO_FOLDER = "/storage/emulated/0/Download/ai-studio"
 
   private const val PREFS_NAME = "termux_apk_builder_prefs"
@@ -280,10 +281,89 @@ object TermuxApkBuilder {
     "'" + value.replace("'", "'\"'\"'") + "'"
 
   fun buildSetupCommand(): String {
-    return "termux-setup-storage && mkdir -p ~/.termux ~/.archivewatcher && " +
+    return "termux-setup-storage && mkdir -p ~/.termux ~/.archivewatcher ~/.android ~/$KEYSTORE_VISIBLE_SUBFOLDER && " +
       "(grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || " +
       "echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
-      "pkg update -y && pkg install -y openjdk-17 unzip aapt2"
+      "pkg update -y && pkg install -y openjdk-17 unzip aapt2 && " +
+      "if [ ! -f ~/.archivewatcher/shared-debug.keystore ]; then " +
+      "keytool -genkeypair -noprompt -keystore ~/.archivewatcher/shared-debug.keystore " +
+      "-storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 " +
+      "-dname \"CN=Android Debug,O=Android,C=US\"; fi && " +
+      "cp -f ~/.archivewatcher/shared-debug.keystore ~/.android/debug.keystore && " +
+      "cp -f ~/.archivewatcher/shared-debug.keystore ~/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore && " +
+      "ls -la ~/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore ~/.archivewatcher/shared-debug.keystore"
+  }
+
+  /**
+   * Short Termux command to reveal, locate, or create the persistent shared debug keystore
+   * in a visible folder (`~/ArchiveWatcher_Keystore/debug.keystore`).
+   */
+  fun buildKeystoreCheckCommand(targetDir: String = DEFAULT_AI_STUDIO_FOLDER): String {
+    val qTarget = shellSingleQuote(targetDir)
+    return """
+      TARGET_KS_DIR=$qTarget/$KEYSTORE_VISIBLE_SUBFOLDER
+      mkdir -p "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}HOME/$KEYSTORE_VISIBLE_SUBFOLDER"
+      ${buildSyncKeystoreFunction()}
+      sync_keystore "" "${'$'}TARGET_KS_DIR"
+      echo "--- Keystore locations ---"
+      ls -la "${'$'}HOME/$KEYSTORE_VISIBLE_SUBFOLDER" "${'$'}HOME/.archivewatcher/shared-debug.keystore" "${'$'}HOME/.android/debug.keystore" 2>/dev/null || true
+      if command -v keytool >/dev/null 2>&1 && [ -f "${'$'}HOME/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore" ]; then
+        keytool -list -v -keystore "${'$'}HOME/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore" -storepass android -alias androiddebugkey 2>/dev/null | grep -E 'SHA256:' | head -n1 || true
+      fi
+    """.trimIndent()
+  }
+
+  private fun buildSyncKeystoreFunction(): String {
+    return """
+      sync_keystore() {
+        local sroot="${'$'}{1:-}"
+        local mirror_dir="${'$'}{2:-}"
+        local shared_ks="${'$'}HOME/.archivewatcher/shared-debug.keystore"
+        local visible_dir="${'$'}HOME/$KEYSTORE_VISIBLE_SUBFOLDER"
+        local visible_ks="${'$'}visible_dir/debug.keystore"
+        mkdir -p "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}visible_dir"
+        if [ -n "${'$'}sroot" ] && [ -f "${'$'}sroot/debug.keystore.base64" ] && [ ! -f "${'$'}sroot/debug.keystore" ]; then
+          tr -d '[:space:]' < "${'$'}sroot/debug.keystore.base64" | base64 -d > "${'$'}sroot/debug.keystore" 2>/dev/null || rm -f "${'$'}sroot/debug.keystore"
+        fi
+        local chosen=""
+        for ks in \
+          "${'$'}{sroot:+${'$'}sroot/debug.keystore}" \
+          "${'$'}shared_ks" \
+          "${'$'}visible_ks" \
+          "${'$'}HOME/.android/debug.keystore" \
+          "${'$'}HOME/debug.keystore" \
+          "${'$'}HOME/shared-debug.keystore" \
+          "${'$'}{mirror_dir:+${'$'}mirror_dir/debug.keystore}" \
+          "/storage/emulated/0/Download/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore" \
+          "/storage/emulated/0/Download/ai-studio/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore" \
+          "/storage/emulated/0/Download/debug.keystore"; do
+          if [ -n "${'$'}ks" ] && [ -f "${'$'}ks" ] && [ -s "${'$'}ks" ]; then
+            chosen="${'$'}ks"
+            break
+          fi
+        done
+        if [ -z "${'$'}chosen" ]; then
+          if command -v keytool >/dev/null 2>&1; then
+            if keytool -genkeypair -noprompt -keystore "${'$'}shared_ks" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"; then
+              chosen="${'$'}shared_ks"
+            else
+              echo "[ArchiveWatcher] Failed to generate keystore at ${'$'}shared_ks" >&2
+            fi
+          else
+            echo "[ArchiveWatcher] keytool not found — run: pkg install -y openjdk-17" >&2
+          fi
+        fi
+        if [ -n "${'$'}chosen" ]; then
+          [ "${'$'}chosen" != "${'$'}shared_ks" ] && cp -f "${'$'}chosen" "${'$'}shared_ks" 2>/dev/null || true
+          [ "${'$'}chosen" != "${'$'}HOME/.android/debug.keystore" ] && cp -f "${'$'}chosen" "${'$'}HOME/.android/debug.keystore" 2>/dev/null || true
+          [ "${'$'}chosen" != "${'$'}visible_ks" ] && cp -f "${'$'}chosen" "${'$'}visible_ks" 2>/dev/null || true
+          if [ -n "${'$'}mirror_dir" ]; then
+            mkdir -p "${'$'}mirror_dir" 2>/dev/null || true
+            [ "${'$'}chosen" != "${'$'}mirror_dir/debug.keystore" ] && cp -f "${'$'}chosen" "${'$'}mirror_dir/debug.keystore" 2>/dev/null || true
+          fi
+        fi
+      }
+    """.trimIndent()
   }
 
   fun buildDownloadsAutoPipelineCommand(
@@ -335,21 +415,7 @@ object TermuxApkBuilder {
           break
         fi
       done
-      sync_keystore() {
-        local sroot="${'$'}{1:-}"
-        local shared_ks="${'$'}HOME/.archivewatcher/shared-debug.keystore"
-        [ -n "${'$'}sroot" ] && [ -f "${'$'}sroot/debug.keystore.base64" ] && tr -d '[:space:]' < "${'$'}sroot/debug.keystore.base64" | base64 -d > "${'$'}sroot/debug.keystore" 2>/dev/null || true
-        if [ -n "${'$'}sroot" ] && [ -f "${'$'}sroot/debug.keystore" ]; then
-          cp -f "${'$'}sroot/debug.keystore" "${'$'}HOME/.android/debug.keystore"
-        elif [ -f "${'$'}shared_ks" ]; then
-          cp -f "${'$'}shared_ks" "${'$'}HOME/.android/debug.keystore"
-        elif [ -f "${'$'}HOME/.android/debug.keystore" ]; then
-          cp -f "${'$'}HOME/.android/debug.keystore" "${'$'}shared_ks"
-        elif command -v keytool >/dev/null 2>&1; then
-          keytool -genkeypair -noprompt -keystore "${'$'}shared_ks" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
-          [ -f "${'$'}shared_ks" ] && cp -f "${'$'}shared_ks" "${'$'}HOME/.android/debug.keystore"
-        fi
-      }
+      ${buildSyncKeystoreFunction()}
       bump_project_version() {
         local sroot="${'$'}{1:-}"
         local slug="${'$'}{2:-app}"
@@ -446,7 +512,7 @@ object TermuxApkBuilder {
                 local top_items="${'$'}(find "${'$'}work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
                 local src_root="${'$'}work_dir"
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
-                sync_keystore "${'$'}src_root"
+                sync_keystore "${'$'}src_root" "${'$'}TARGET_DIR/$KEYSTORE_VISIBLE_SUBFOLDER"
                 NEXT_SEQ=2
                 NEXT_VC=1000000
                 bump_project_version "${'$'}src_root" "${'$'}stem"
@@ -487,7 +553,7 @@ object TermuxApkBuilder {
           am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
         fi
       }
-      sync_keystore ""
+      sync_keystore "" "${'$'}TARGET_DIR/$KEYSTORE_VISIBLE_SUBFOLDER"
       $watchBlock
     """.trimIndent()
   }
@@ -579,18 +645,8 @@ object TermuxApkBuilder {
       else
         SRC_ROOT="${'$'}WORK_DIR"
       fi
-      SHARED_KS="${'$'}HOME/.archivewatcher/shared-debug.keystore"
-      [ -f "${'$'}SRC_ROOT/debug.keystore.base64" ] && tr -d '[:space:]' < "${'$'}SRC_ROOT/debug.keystore.base64" | base64 -d > "${'$'}SRC_ROOT/debug.keystore" 2>/dev/null || true
-      if [ -f "${'$'}SRC_ROOT/debug.keystore" ]; then
-        cp -f "${'$'}SRC_ROOT/debug.keystore" "${'$'}HOME/.android/debug.keystore"
-      elif [ -f "${'$'}SHARED_KS" ]; then
-        cp -f "${'$'}SHARED_KS" "${'$'}HOME/.android/debug.keystore"
-      elif [ -f "${'$'}HOME/.android/debug.keystore" ]; then
-        cp -f "${'$'}HOME/.android/debug.keystore" "${'$'}SHARED_KS"
-      elif command -v keytool >/dev/null 2>&1; then
-        keytool -genkeypair -noprompt -keystore "${'$'}SHARED_KS" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
-        [ -f "${'$'}SHARED_KS" ] && cp -f "${'$'}SHARED_KS" "${'$'}HOME/.android/debug.keystore"
-      fi
+      ${buildSyncKeystoreFunction()}
+      sync_keystore "${'$'}SRC_ROOT" "$(dirname "${'$'}OUT_DIR")/$KEYSTORE_VISIBLE_SUBFOLDER"
       GF=""
       for cand in "${'$'}SRC_ROOT/app/build.gradle.kts" "${'$'}SRC_ROOT/app/build.gradle"; do
         if [ -f "${'$'}cand" ]; then

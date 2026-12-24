@@ -552,6 +552,22 @@ fun SettingsTab(
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
+          if (termuxCfg.isTermuxInstalled) {
+            OutlinedButton(
+              onClick = {
+                val targetDir = TermuxApkBuilder.resolveExportTargetDir(state.exportFolderConfig.treeUri)
+                val cmd = TermuxApkBuilder.buildKeystoreCheckCommand(targetDir)
+                val mgr = context.getSystemService(android.content.ClipboardManager::class.java)
+                mgr?.setPrimaryClip(android.content.ClipData.newPlainText("Termux keystore check", cmd))
+                onMessage("Copied Termux keystore check command (mirrors to ~/ArchiveWatcher_Keystore)")
+              },
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("copy_termux_keystore_cmd_button"),
+            ) {
+              Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Copy Termux Keystore Check", maxLines = 1)
+            }
+          }
         }
       }
     }
