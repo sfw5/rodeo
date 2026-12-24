@@ -2062,4 +2062,147 @@ class ZipExtractionEngineTest {
     assertEquals(8, confirmInfo.apkSha256Prefix.length)
     tmpApk.delete()
   }
+
+  @Test
+  fun exportBuildPipelineQueuesSequentiallyStagesApksAndHardensTermuxScript() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+
+    val outDir = File(context.cacheDir, "pipeline_out_${System.currentTimeMillis()}").apply { mkdirs() }
+    val launchedNames = mutableListOf<String>()
+    val fakeLauncher: (Context, com.example.engine.QueuedTermuxBuild) -> com.example.engine.TermuxLaunchResult =
+      { ctx, build ->
+        launchedNames.add(build.projectName)
+        val jobId = "${com.example.engine.TermuxApkBuilder.sanitizeProjectSlug(build.projectName)}_${launchedNames.size}"
+        val job =
+          com.example.engine.TermuxBuildJob(
+            id = jobId,
+            projectName = build.projectName,
+            zipName = build.zipName,
+            extractedSourceDir = build.extractedSourceDir,
+            sharedInputPath = build.sharedInputPath,
+            sharedOutputDir = build.sharedOutputDir,
+            variant = build.variant,
+            statusText = "Starting background build in Termux…",
+            triggeredAtMs = System.currentTimeMillis(),
+          )
+        com.example.engine.TermuxApkBuilder.recordJob(ctx, job)
+        com.example.engine.TermuxLaunchResult.Started(job, "echo ok")
+      }
+
+    // 1. Enqueue 2 source zips: only the 1st launches immediately; 2nd waits in FIFO queue
+    val first =
+      com.example.engine.QueuedTermuxBuild(
+        projectName = "FirstApp",
+        zipName = "first_app.zip",
+        extractedSourceDir = "/tmp/first",
+        sharedInputPath = "/storage/emulated/0/Download/first_app.zip",
+        sharedOutputDir = outDir.absolutePath,
+      )
+    val second =
+      com.example.engine.QueuedTermuxBuild(
+        projectName = "SecondApp",
+        zipName = "second_app.zip",
+        extractedSourceDir = "/tmp/second",
+        sharedInputPath = "/storage/emulated/0/Download/second_app.zip",
+        sharedOutputDir = outDir.absolutePath,
+      )
+    val summary =
+      com.example.engine.ExportBuildPipeline.enqueueSourceBuilds(
+        context = context,
+        builds = listOf(first, second),
+        launcher = fakeLauncher,
+      )
+    assertEquals(2, summary.enqueuedCount)
+    assertEquals(listOf("FirstApp"), launchedNames)
+    assertEquals(1, summary.queuedRemaining)
+    val active1 = com.example.engine.ExportBuildPipeline.loadActiveBuild(context)
+    assertNotNull(active1)
+    assertEquals("FirstApp", active1!!.projectName)
+
+    // 2. Complete FirstApp: APK is copied into app-internal staging, job records builtApkPath,
+    //    background notification fires, and SecondApp launches automatically
+    val builtApk = File(outDir, "FirstApp-v2-debug.apk").apply { writeText("fake-apk-bytes") }
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    val staged =
+      com.example.engine.ExportBuildPipeline.onTermuxBuildCompleted(
+        context = context,
+        jobId = active1.jobId,
+        projectName = "FirstApp",
+        outputDir = outDir.absolutePath,
+        success = true,
+        doneApkPath = builtApk.absolutePath,
+        launcher = fakeLauncher,
+      )
+    assertNotNull(staged)
+    val centralDir = ZipExtractionEngine(context).getCentralOutputDir()
+    assertTrue(staged!!.apkFile.canonicalPath.startsWith(centralDir.canonicalPath))
+    assertTrue(staged.apkFile.exists())
+    val recordedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).first { it.id == active1.jobId }
+    assertEquals(staged.apkFile.absolutePath, recordedJob.builtApkPath)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+
+    // Duplicate callback for same jobId is ignored (no second notification)
+    val dup =
+      com.example.engine.ExportBuildPipeline.onTermuxBuildCompleted(
+        context = context,
+        jobId = active1.jobId,
+        projectName = "FirstApp",
+        outputDir = outDir.absolutePath,
+        success = true,
+        doneApkPath = builtApk.absolutePath,
+        launcher = fakeLauncher,
+      )
+    assertEquals(null, dup)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+
+    // SecondApp was automatically dequeued and started
+    assertEquals(listOf("FirstApp", "SecondApp"), launchedNames)
+    assertEquals(0, com.example.engine.ExportBuildPipeline.getQueuedCount(context))
+    val active2 = com.example.engine.ExportBuildPipeline.loadActiveBuild(context)
+    assertNotNull(active2)
+    assertEquals("SecondApp", active2!!.projectName)
+
+    // 3. Hardened Termux script checks + per-job status file + bash -n syntax validation
+    val jobId = "SecondApp_99"
+    val jobStatusFile = File(outDir, com.example.engine.TermuxApkBuilder.jobStatusFileName(jobId))
+    jobStatusFile.writeText("BUILDING|SecondApp|Compiling v2…|${System.currentTimeMillis() / 1000L}\n")
+    val parsedJobStatus = com.example.engine.TermuxApkBuilder.readLiveBuildStatus(outDir.absolutePath, jobId)
+    assertNotNull(parsedJobStatus)
+    assertEquals("BUILDING", parsedJobStatus!!.state)
+    assertEquals("SecondApp", parsedJobStatus.slug)
+
+    val hardenedCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/second_app.zip",
+        outputDir = outDir.absolutePath,
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "SecondApp",
+        jobId = jobId,
+      )
+    assertTrue(hardenedCmd.contains("setup_termux_toolchain_env"))
+    assertTrue(hardenedCmd.contains("JAVA_HOME"))
+    assertTrue(hardenedCmd.contains("JOB_STATUS_FILE"))
+    assertTrue(hardenedCmd.contains(com.example.engine.TermuxApkBuilder.jobStatusFileName(jobId)))
+    assertTrue(hardenedCmd.contains("sed -i 's/\\r\$//' ./gradlew"))
+
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      val proc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+      proc.outputStream.bufferedWriter().use { it.write(hardenedCmd) }
+      val stderr = proc.errorStream.bufferedReader().readText()
+      assertEquals("bash -n failed for hardened Termux script: $stderr", 0, proc.waitFor())
+    }
+
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    staged.apkFile.delete()
+    outDir.deleteRecursively()
+  }
 }

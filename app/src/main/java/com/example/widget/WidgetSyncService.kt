@@ -8,9 +8,16 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Environment
+import android.os.FileObserver
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import com.example.engine.ExportBuildPipeline
+import com.example.engine.ExportFolderWatcher
+import com.example.engine.TermuxApkBuilder
+import com.example.engine.TermuxStatusEvent
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +34,8 @@ import kotlinx.coroutines.launch
 class WidgetSyncService : Service() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var monitorJob: Job? = null
+  private var fileObserverDebounceJob: Job? = null
+  private val exportFileObservers = mutableListOf<FileObserver>()
   private val activeWatchJobs = ConcurrentHashMap<String, Job>()
   private var activeOneShotTasks = 0
   private var packageReceiverRegistered = false
@@ -72,7 +81,7 @@ class WidgetSyncService : Service() {
       ACTION_START_MONITOR -> {
         WidgetSyncEngine.saveAutoWatchEnabled(applicationContext, true)
         WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
-        startForegroundCompat("Monitoring GitHub builds…", isMonitorMode = true)
+        startForegroundCompat("Watching GitHub builds & export .zips…", isMonitorMode = true)
         startMonitorLoop()
         return START_STICKY
       }
@@ -82,7 +91,7 @@ class WidgetSyncService : Service() {
         val projectName = intent?.getStringExtra(EXTRA_TERMUX_PROJECT_NAME).orEmpty().ifBlank { "Export" }
         val outputDir = intent?.getStringExtra(EXTRA_TERMUX_OUTPUT_DIR).orEmpty()
         val startedAtMs = intent?.getLongExtra(EXTRA_TERMUX_STARTED_AT_MS, System.currentTimeMillis()) ?: System.currentTimeMillis()
-        val watchKey = outputDir.ifBlank { jobId.ifBlank { projectName } }
+        val watchKey = jobId.ifBlank { outputDir.ifBlank { projectName } }
         startForegroundCompat("Building $projectName in Termux…", isMonitorMode = _isMonitorRunning.value)
         synchronized(this) { activeOneShotTasks++ }
         val previous = activeWatchJobs[watchKey]
@@ -112,7 +121,7 @@ class WidgetSyncService : Service() {
           when (action) {
             ACTION_DOWNLOAD_ALL -> "Downloading ready builds…"
             ACTION_DOWNLOAD_REPO -> "Downloading build artifact…"
-            ACTION_RUN_AUTO_PIPELINE -> "Running Download auto-pipeline…"
+            ACTION_RUN_AUTO_PIPELINE -> "Running export auto-pipeline…"
             else -> "Syncing GitHub builds…"
           }
         val runningMonitor = _isMonitorRunning.value
@@ -159,176 +168,18 @@ class WidgetSyncService : Service() {
               }
 
               ACTION_RUN_AUTO_PIPELINE -> {
-                val exportCfg = com.example.engine.ExportFolderWatcher.loadConfig(applicationContext)
-                if (exportCfg.isPipelineReady) {
-                  val scanResult =
-                    com.example.engine.ExportFolderWatcher.scanExportFolder(
-                      applicationContext,
-                      ignoreProcessed = false,
-                    )
-                  val validSources =
-                    scanResult.sourceProjectsToBuild.filter { it.sharedZipPath.isNotBlank() }
-                  if (validSources.isNotEmpty()) {
-                    val variant = com.example.engine.TermuxApkBuilder.loadConfig(applicationContext).buildVariant
-                    var startedAny = false
-                    var lastFailureMsg: String? = null
-                    for (src in validSources) {
-                      val launchRes =
-                        com.example.engine.TermuxApkBuilder.launchBuild(
-                          context = applicationContext,
-                          projectName = src.projectName,
-                          zipName = src.zipName,
-                          extractedSourceDir = src.extractedProjectDir,
-                          sharedInputPath = src.sharedZipPath,
-                          sharedOutputDir = src.sharedOutputDir,
-                          variant = variant,
-                          background = true,
-                          minVersionCode = if (src.installedVersionCode > 0L) src.installedVersionCode + 1L else 0L,
-                        )
-                      when (launchRes) {
-                        is com.example.engine.TermuxLaunchResult.Started -> startedAny = true
-                        is com.example.engine.TermuxLaunchResult.TermuxNotInstalled ->
-                          lastFailureMsg = "Termux is not installed — install Termux to build ${src.projectName}."
-                        is com.example.engine.TermuxLaunchResult.PermissionRequired ->
-                          lastFailureMsg = "Allow Termux RUN_COMMAND permission in Archive Watcher to build ${src.projectName}."
-                        is com.example.engine.TermuxLaunchResult.LaunchFailed ->
-                          lastFailureMsg = launchRes.reason
-                      }
-                    }
-                    if (startedAny) {
-                      AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                        applicationContext,
-                        AutoPipelineStatus.RUNNING,
-                        if (validSources.size == 1) validSources.first().projectName else "${validSources.size} apps",
-                      )
-                    } else {
-                      val errMsg = lastFailureMsg ?: "Could not start Termux build."
-                      AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                        applicationContext,
-                        AutoPipelineStatus.SETUP,
-                        "Termux setup",
-                      )
-                      WidgetNotificationHelper.showInstallErrorNotification(
-                        context = applicationContext,
-                        title = "Termux Build Needed",
-                        message = errMsg,
-                        uniqueKey = "termux_launch_error",
-                      )
-                    }
-                  } else if (scanResult.readyToInstall.isNotEmpty()) {
-                    val widgetCfg = WidgetSyncEngine.loadConfig(applicationContext)
-                    val inForeground = WidgetNotificationHelper.isAppInForeground()
-                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                      applicationContext,
-                      AutoPipelineStatus.DONE,
-                      "${scanResult.readyToInstall.size} APK",
-                    )
-                    if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(applicationContext)) {
-                      for (candidate in scanResult.readyToInstall) {
-                        val confirmInfo =
-                          com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
-                            context = applicationContext,
-                            apkFile = candidate.apkFile,
-                            displayLabel = candidate.zipName,
-                          )
-                        val compat =
-                          com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
-                            context = applicationContext,
-                            apkFile = candidate.apkFile,
-                          )
-                        WidgetNotificationHelper.showInstallConfirmationNotification(
-                          context = applicationContext,
-                          apkFile = candidate.apkFile,
-                          displayLabel = confirmInfo.displayLabel,
-                          isUpdate = confirmInfo.isUpdate,
-                          packageName = confirmInfo.packageName,
-                          versionName = confirmInfo.newVersionName,
-                          fileSizeBytes = confirmInfo.fileSizeBytes,
-                          hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
-                          hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
-                        )
-                      }
-                    } else {
-                      val firstApk = scanResult.readyToInstall.first()
-                      val confirmInfo =
-                        com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
-                          context = applicationContext,
-                          apkFile = firstApk.apkFile,
-                          displayLabel = firstApk.zipName,
-                        )
-                      val compat =
-                        com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
-                          context = applicationContext,
-                          apkFile = firstApk.apkFile,
-                        )
-                      val isMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch
-                      if (widgetCfg.confirmBeforeInstall || isMismatch) {
-                        runCatching {
-                          startActivity(
-                            Intent(applicationContext, com.example.MainActivity::class.java).apply {
-                              addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                  Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                  Intent.FLAG_ACTIVITY_CLEAR_TOP,
-                              )
-                              if (isMismatch) {
-                                putExtra(
-                                  WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH,
-                                  firstApk.apkFile.absolutePath,
-                                )
-                                putExtra(
-                                  WidgetNotificationHelper.EXTRA_REPO_SLUG,
-                                  confirmInfo.displayLabel,
-                                )
-                                putExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, true)
-                              } else {
-                                putExtra(
-                                  WidgetNotificationHelper.EXTRA_CONFIRM_INSTALL_APK_PATH,
-                                  firstApk.apkFile.absolutePath,
-                                )
-                                putExtra(
-                                  WidgetNotificationHelper.EXTRA_CONFIRM_DISPLAY_LABEL,
-                                  confirmInfo.displayLabel,
-                                )
-                              }
-                            },
-                          )
-                        }
-                      } else {
-                        runCatching {
-                          startActivity(
-                            Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
-                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                              putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
-                              putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, confirmInfo.displayLabel)
-                            },
-                          )
-                        }
-                      }
-                    }
-                  } else if (!scanResult.errorMessage.isNullOrBlank()) {
-                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                      applicationContext,
-                      AutoPipelineStatus.READY,
-                    )
-                    WidgetNotificationHelper.showInstallErrorNotification(
-                      context = applicationContext,
-                      title = "Export Scan Issue",
-                      message = scanResult.errorMessage,
-                      uniqueKey = "export_scan_error",
-                    )
-                  } else {
-                    delay(1200L)
-                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                      applicationContext,
-                      AutoPipelineStatus.READY,
-                    )
-                  }
-                } else {
-                  delay(1200L)
-                  AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                    applicationContext,
-                    AutoPipelineStatus.READY,
+                val summary =
+                  ExportBuildPipeline.runFullExportSweep(
+                    context = applicationContext,
+                    ignoreProcessed = false,
+                    dispatchReadyToUiOrNotify = true,
+                  )
+                if (!summary.scanResult.errorMessage.isNullOrBlank()) {
+                  WidgetNotificationHelper.showInstallErrorNotification(
+                    context = applicationContext,
+                    title = "Export Scan Issue",
+                    message = summary.scanResult.errorMessage,
+                    uniqueKey = "export_scan_error",
                   )
                 }
               }
@@ -345,20 +196,112 @@ class WidgetSyncService : Service() {
   private fun startMonitorLoop() {
     if (monitorJob?.isActive == true) return
     _isMonitorRunning.value = true
+    startExportFileObservers()
     monitorJob =
       scope.launch {
         while (isActive) {
           val cfg = WidgetSyncEngine.loadConfig(applicationContext)
+          val exportCfg = ExportFolderWatcher.loadConfig(applicationContext)
+          var statusSummary = ""
           if (cfg.trackedRepos.isNotEmpty()) {
             val snap = WidgetSyncEngine.syncAllRepos(applicationContext, allowAutoDownload = true)
-            updateForegroundNotification(snap.summaryText)
-          } else {
-            updateForegroundNotification("Add a GitHub repo to monitor builds")
+            statusSummary = snap.summaryText
           }
+          if (exportCfg.isPipelineReady || TermuxApkBuilder.loadConfig(applicationContext).let { it.isTermuxInstalled && it.hasRunCommandPermission }) {
+            val sweep =
+              ExportBuildPipeline.runFullExportSweep(
+                context = applicationContext,
+                ignoreProcessed = false,
+                dispatchReadyToUiOrNotify = true,
+              )
+            if (statusSummary.isBlank()) {
+              statusSummary =
+                when {
+                  sweep.startedJob != null -> "Building ${sweep.startedJob.projectName} in Termux…"
+                  sweep.readyApks.isNotEmpty() -> "${sweep.readyApks.size} export APK ready to install"
+                  ExportBuildPipeline.loadActiveBuild(applicationContext) != null ->
+                    "Building ${ExportBuildPipeline.loadActiveBuild(applicationContext)?.projectName.orEmpty()} in Termux…"
+                  else -> "Watching ${exportCfg.folderLabel.ifBlank { "Download/" }} for new .zips"
+                }
+            }
+          }
+          if (statusSummary.isBlank()) {
+            statusSummary = "Watching for GitHub builds & export .zips"
+          }
+          updateForegroundNotification(statusSummary)
           val waitSec = WidgetSyncEngine.loadConfig(applicationContext).pollIntervalSeconds.coerceIn(15, 300)
           delay(waitSec * 1000L)
         }
       }
+  }
+
+  private fun startExportFileObservers() {
+    stopExportFileObservers()
+    val exportCfg = ExportFolderWatcher.loadConfig(applicationContext)
+    if (!exportCfg.hasDownloadsAccess) return
+
+    val dirsToWatch = linkedSetOf<File>()
+    @Suppress("DEPRECATION")
+    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+      ?.takeIf { it.exists() && it.isDirectory }
+      ?.let { dirsToWatch.add(it) }
+
+    val targetDir = File(TermuxApkBuilder.resolveExportTargetDir(exportCfg.treeUri))
+    if (targetDir.exists() && targetDir.isDirectory) {
+      dirsToWatch.add(targetDir)
+    }
+    val builtDir = File(targetDir, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+    if (builtDir.exists() && builtDir.isDirectory) {
+      dirsToWatch.add(builtDir)
+    }
+
+    val mask = FileObserver.CREATE or FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
+    for (dir in dirsToWatch) {
+      val observer =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          object : FileObserver(dir, mask) {
+            override fun onEvent(event: Int, path: String?) {
+              onWatchedFileEvent(path)
+            }
+          }
+        } else {
+          @Suppress("DEPRECATION")
+          object : FileObserver(dir.absolutePath, mask) {
+            override fun onEvent(event: Int, path: String?) {
+              onWatchedFileEvent(path)
+            }
+          }
+        }
+      runCatching {
+        observer.startWatching()
+        exportFileObservers.add(observer)
+      }
+    }
+  }
+
+  private fun onWatchedFileEvent(path: String?) {
+    val name = path?.lowercase(Locale.US) ?: return
+    if (!name.endsWith(".zip") && !name.endsWith(".apk")) return
+    if (name.endsWith(".tmp") || name.endsWith(".crdownload") || name.endsWith(".part")) return
+    fileObserverDebounceJob?.cancel()
+    fileObserverDebounceJob =
+      scope.launch {
+        delay(2_000L)
+        ExportBuildPipeline.runFullExportSweep(
+          context = applicationContext,
+          ignoreProcessed = false,
+          dispatchReadyToUiOrNotify = true,
+        )
+      }
+  }
+
+  private fun stopExportFileObservers() {
+    fileObserverDebounceJob?.cancel()
+    fileObserverDebounceJob = null
+    exportFileObservers.forEach { observer ->
+      runCatching { observer.stopWatching() }
+    }
+    exportFileObservers.clear()
   }
 
   private suspend fun watchTermuxBuild(
@@ -369,18 +312,18 @@ class WidgetSyncService : Service() {
   ) {
     if (outputDir.isBlank()) return
     val maxWaitMs = 15L * 60L * 1000L
-    val silentDropTimeoutMs = 15_000L
+    val silentDropTimeoutMs = 30_000L
     val deadlineMs = startedAtMs + maxWaitMs
     var lastReportedStatus = ""
     var sawAnyStatus = false
 
     while (scope.isActive && System.currentTimeMillis() < deadlineMs) {
-      if (com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) {
+      if (TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs, jobId)) {
         return
       }
 
       val liveStatus =
-        com.example.engine.TermuxApkBuilder.readLiveBuildStatus(outputDir)
+        TermuxApkBuilder.readLiveBuildStatus(outputDir, jobId)
           ?.takeIf { it.updatedAtMs >= startedAtMs - 2_000L }
 
       val freshApk =
@@ -402,7 +345,7 @@ class WidgetSyncService : Service() {
           "ERROR" -> {
             val reason =
               liveStatus.detail.ifBlank {
-                com.example.engine.TermuxApkBuilder.readLastBuildErrorLine(outputDir)
+                TermuxApkBuilder.readLastBuildErrorLine(outputDir)
                   .ifBlank { "Termux build failed — check ArchiveWatcher_Built/last_build.log" }
               }
             val needsSetup =
@@ -413,33 +356,27 @@ class WidgetSyncService : Service() {
                 reason.contains("permission", ignoreCase = true) ||
                 reason.contains("Java", ignoreCase = true) ||
                 reason.contains("unzip", ignoreCase = true)
-            com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
-            com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
-            com.example.engine.TermuxApkBuilder.emitStatusEvent(
-              com.example.engine.TermuxStatusEvent.Failed(
-                jobId = jobId,
-                projectName = projectName,
-                outputDir = outputDir,
-                message = reason,
-                needsSetup = needsSetup,
-              ),
-            )
-            AutoPipelineWidgetEngine.saveAndUpdateWidget(
-              applicationContext,
-              if (needsSetup) AutoPipelineStatus.SETUP else AutoPipelineStatus.READY,
-              if (needsSetup) "Termux setup" else "Build failed",
-            )
-            WidgetNotificationHelper.showInstallErrorNotification(
+            ExportBuildPipeline.onTermuxBuildCompleted(
               context = applicationContext,
-              title = "Build Failed · $projectName",
-              message = reason,
-              uniqueKey = "termux_build_$projectName",
+              jobId = jobId,
+              projectName = projectName,
+              outputDir = outputDir,
+              success = false,
+              errorMessage = reason,
+              needsSetup = needsSetup,
             )
             return
           }
 
           "DONE" -> {
-            handleWatchedBuildReady(jobId, projectName, outputDir, liveStatus.detail)
+            ExportBuildPipeline.onTermuxBuildCompleted(
+              context = applicationContext,
+              jobId = jobId,
+              projectName = projectName,
+              outputDir = outputDir,
+              success = true,
+              doneApkPath = liveStatus.detail,
+            )
             return
           }
 
@@ -448,9 +385,9 @@ class WidgetSyncService : Service() {
             if (statusText != lastReportedStatus) {
               lastReportedStatus = statusText
               updateForegroundNotification("$projectName · $statusText")
-              com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, statusText)
-              com.example.engine.TermuxApkBuilder.emitStatusEvent(
-                com.example.engine.TermuxStatusEvent.Progress(
+              TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, statusText)
+              TermuxApkBuilder.emitStatusEvent(
+                TermuxStatusEvent.Progress(
                   jobId = jobId,
                   projectName = projectName,
                   statusText = statusText,
@@ -461,33 +398,27 @@ class WidgetSyncService : Service() {
         }
       } else if (freshApk != null) {
         delay(1_000L)
-        if (com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) return
-        handleWatchedBuildReady(jobId, projectName, outputDir, freshApk.absolutePath)
+        if (TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs, jobId)) return
+        ExportBuildPipeline.onTermuxBuildCompleted(
+          context = applicationContext,
+          jobId = jobId,
+          projectName = projectName,
+          outputDir = outputDir,
+          success = true,
+          doneApkPath = freshApk.absolutePath,
+        )
         return
       } else if (!sawAnyStatus && System.currentTimeMillis() - startedAtMs >= silentDropTimeoutMs) {
         val reason =
           "Termux did not start the build — enable 'allow-external-apps = true' in ~/.termux/termux.properties and disable battery optimization for Termux."
-        com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
-        com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
-        com.example.engine.TermuxApkBuilder.emitStatusEvent(
-          com.example.engine.TermuxStatusEvent.Failed(
-            jobId = jobId,
-            projectName = projectName,
-            outputDir = outputDir,
-            message = reason,
-            needsSetup = true,
-          ),
-        )
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(
-          applicationContext,
-          AutoPipelineStatus.SETUP,
-          "Termux setup",
-        )
-        WidgetNotificationHelper.showInstallErrorNotification(
+        ExportBuildPipeline.onTermuxBuildCompleted(
           context = applicationContext,
-          title = "Termux Didn't Start · $projectName",
-          message = reason,
-          uniqueKey = "termux_silent_drop_$projectName",
+          jobId = jobId,
+          projectName = projectName,
+          outputDir = outputDir,
+          success = false,
+          errorMessage = reason,
+          needsSetup = true,
         )
         return
       }
@@ -496,137 +427,22 @@ class WidgetSyncService : Service() {
       delay(if (elapsedMs < 30_000L) 3_000L else 5_000L)
     }
 
-    if (!com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) {
+    if (!TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs, jobId)) {
       val reason = "Timed out waiting for Termux build — check ArchiveWatcher_Built/last_build.log in Termux."
-      com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
-      com.example.engine.TermuxApkBuilder.emitStatusEvent(
-        com.example.engine.TermuxStatusEvent.Failed(
-          jobId = jobId,
-          projectName = projectName,
-          outputDir = outputDir,
-          message = reason,
-          needsSetup = false,
-        ),
-      )
-      AutoPipelineWidgetEngine.saveAndUpdateWidget(applicationContext, AutoPipelineStatus.READY)
-      WidgetNotificationHelper.showInstallErrorNotification(
+      ExportBuildPipeline.onTermuxBuildCompleted(
         context = applicationContext,
-        title = "Build Timed Out · $projectName",
-        message = reason,
-        uniqueKey = "termux_timeout_$projectName",
+        jobId = jobId,
+        projectName = projectName,
+        outputDir = outputDir,
+        success = false,
+        errorMessage = reason,
+        needsSetup = false,
       )
-    }
-  }
-
-  private suspend fun handleWatchedBuildReady(
-    jobId: String,
-    projectName: String,
-    outputDir: String,
-    doneDetailPath: String,
-  ) {
-    com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
-    val scanResult =
-      com.example.engine.ExportFolderWatcher.scanExportFolder(
-        applicationContext,
-        ignoreProcessed = false,
-      )
-    if (scanResult.readyToInstall.isNotEmpty()) {
-      val first = scanResult.readyToInstall.first()
-      com.example.engine.TermuxApkBuilder.updateJobStatus(
-        applicationContext,
-        jobId,
-        projectName,
-        "APK ready — confirm to install (${first.zipName})",
-      )
-      AutoPipelineWidgetEngine.saveAndUpdateWidget(
-        applicationContext,
-        AutoPipelineStatus.DONE,
-        "${scanResult.readyToInstall.size} APK",
-      )
-      if (!WidgetNotificationHelper.isAppInForeground()) {
-        scanResult.readyToInstall.forEach { candidate ->
-          val info =
-            com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
-              context = applicationContext,
-              apkFile = candidate.apkFile,
-              displayLabel = candidate.zipName,
-            )
-          val compat =
-            com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
-              context = applicationContext,
-              apkFile = candidate.apkFile,
-            )
-          WidgetNotificationHelper.showInstallConfirmationNotification(
-            context = applicationContext,
-            apkFile = candidate.apkFile,
-            displayLabel = info.displayLabel,
-            isUpdate = info.isUpdate,
-            packageName = info.packageName,
-            versionName = info.newVersionName,
-            fileSizeBytes = info.fileSizeBytes,
-            hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
-            hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
-          )
-        }
-      }
-      scanResult.readyToInstall.forEach { candidate ->
-        com.example.engine.TermuxApkBuilder.emitStatusEvent(
-          com.example.engine.TermuxStatusEvent.ApkReady(
-            jobId = jobId,
-            projectName = candidate.zipName,
-            apkPath = candidate.apkFile.absolutePath,
-            displayLabel = candidate.zipName,
-          ),
-        )
-      }
-    } else {
-      val fallbackApk =
-        doneDetailPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
-      if (fallbackApk != null) {
-        com.example.engine.TermuxApkBuilder.updateJobStatus(
-          applicationContext,
-          jobId,
-          projectName,
-          "APK ready — ${fallbackApk.name}",
-        )
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(applicationContext, AutoPipelineStatus.DONE, "1 APK")
-        if (!WidgetNotificationHelper.isAppInForeground()) {
-          val info =
-            com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
-              context = applicationContext,
-              apkFile = fallbackApk,
-              displayLabel = fallbackApk.name,
-            )
-          val compat =
-            com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
-              context = applicationContext,
-              apkFile = fallbackApk,
-            )
-          WidgetNotificationHelper.showInstallConfirmationNotification(
-            context = applicationContext,
-            apkFile = fallbackApk,
-            displayLabel = info.displayLabel,
-            isUpdate = info.isUpdate,
-            packageName = info.packageName,
-            versionName = info.newVersionName,
-            fileSizeBytes = info.fileSizeBytes,
-            hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
-            hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
-          )
-        }
-        com.example.engine.TermuxApkBuilder.emitStatusEvent(
-          com.example.engine.TermuxStatusEvent.ApkReady(
-            jobId = jobId,
-            projectName = projectName,
-            apkPath = fallbackApk.absolutePath,
-            displayLabel = fallbackApk.name,
-          ),
-        )
-      }
     }
   }
 
   private fun stopMonitorLoop() {
+    stopExportFileObservers()
     monitorJob?.cancel()
     monitorJob = null
     _isMonitorRunning.value = false

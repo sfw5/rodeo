@@ -6,6 +6,8 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import com.example.engine.ExportBuildPipeline
+import com.example.engine.ExportFolderWatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,14 +17,16 @@ import kotlinx.coroutines.launch
 
 /**
  * Lightweight background JobService that periodically checks tracked GitHub repos
- * and auto-downloads updated artifacts without requiring a persistent foreground notification.
+ * and sweeps export `.zip` folders so new exports build automatically via Termux.
  */
 class WidgetPeriodicSyncJobService : JobService() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var activeJob: Job? = null
 
   override fun onStartJob(params: JobParameters?): Boolean {
-    if (!WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
+    val cfg = WidgetSyncEngine.loadConfig(applicationContext)
+    val exportReady = ExportFolderWatcher.loadConfig(applicationContext).isPipelineReady
+    if (!cfg.autoWatchEnabled && !exportReady) {
       jobFinished(params, false)
       return false
     }
@@ -30,7 +34,16 @@ class WidgetPeriodicSyncJobService : JobService() {
     activeJob =
       scope.launch {
         try {
-          WidgetSyncEngine.syncIfStale(applicationContext, minIntervalMs = 60_000L)
+          if (cfg.autoWatchEnabled && cfg.trackedRepos.isNotEmpty()) {
+            WidgetSyncEngine.syncIfStale(applicationContext, minIntervalMs = 60_000L)
+          }
+          if (exportReady) {
+            ExportBuildPipeline.runFullExportSweep(
+              context = applicationContext,
+              ignoreProcessed = false,
+              dispatchReadyToUiOrNotify = true,
+            )
+          }
         } finally {
           jobFinished(params, false)
         }
@@ -55,8 +68,10 @@ class WidgetPeriodicSyncJobService : JobService() {
     fun ensureScheduled(context: Context) {
       val appCtx = context.applicationContext
       val cfg = WidgetSyncEngine.loadConfig(appCtx)
+      val exportReady = ExportFolderWatcher.loadConfig(appCtx).isPipelineReady
       val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-      if (!cfg.autoWatchEnabled || cfg.trackedRepos.isEmpty()) {
+      val shouldWatchGitHub = cfg.autoWatchEnabled && cfg.trackedRepos.isNotEmpty()
+      if (!shouldWatchGitHub && !exportReady) {
         scheduler.cancel(JOB_ID)
         return
       }
@@ -64,7 +79,7 @@ class WidgetPeriodicSyncJobService : JobService() {
       val component = ComponentName(appCtx, WidgetPeriodicSyncJobService::class.java)
       val info =
         JobInfo.Builder(JOB_ID, component)
-          .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+          .setRequiredNetworkType(if (shouldWatchGitHub) JobInfo.NETWORK_TYPE_ANY else JobInfo.NETWORK_TYPE_NONE)
           .setPeriodic(INTERVAL_MS)
           .build()
       runCatching { scheduler.schedule(info) }

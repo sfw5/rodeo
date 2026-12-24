@@ -37,6 +37,7 @@ data class TermuxBuildJob(
   val statusText: String,
   val triggeredAtMs: Long,
   val command: String = "",
+  val builtApkPath: String = "",
 )
 
 data class TermuxLiveBuildStatus(
@@ -166,6 +167,7 @@ object TermuxApkBuilder {
               statusText = o.optString("statusText"),
               triggeredAtMs = o.optLong("triggeredAtMs", 0L),
               command = o.optString("command", ""),
+              builtApkPath = o.optString("builtApkPath", ""),
             ),
           )
         }
@@ -190,6 +192,7 @@ object TermuxApkBuilder {
           put("statusText", item.statusText)
           put("triggeredAtMs", item.triggeredAtMs)
           if (item.command.isNotBlank()) put("command", item.command)
+          if (item.builtApkPath.isNotBlank()) put("builtApkPath", item.builtApkPath)
         },
       )
     }
@@ -208,15 +211,28 @@ object TermuxApkBuilder {
     _statusEvents.tryEmit(event)
   }
 
-  fun markWatchFinished(outputDir: String) {
+  fun markWatchFinished(outputDir: String, jobId: String = "") {
+    val now = System.currentTimeMillis()
     if (outputDir.isNotBlank()) {
-      finishedWatchDirs[outputDir] = System.currentTimeMillis()
+      finishedWatchDirs[outputDir] = now
+    }
+    if (jobId.isNotBlank()) {
+      finishedWatchDirs["job:$jobId"] = now
     }
   }
 
-  fun isWatchFinishedSince(outputDir: String, startedAtMs: Long): Boolean {
+  fun isWatchFinishedSince(outputDir: String, startedAtMs: Long, jobId: String = ""): Boolean {
+    if (jobId.isNotBlank()) {
+      val jobFinishedAt = finishedWatchDirs["job:$jobId"]
+      if (jobFinishedAt != null && jobFinishedAt >= startedAtMs) return true
+    }
     val finishedAt = finishedWatchDirs[outputDir] ?: return false
     return finishedAt >= startedAtMs
+  }
+
+  fun jobStatusFileName(jobId: String): String {
+    val clean = jobId.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_').take(48)
+    return if (clean.isNotBlank()) "${BUILD_STATUS_FILENAME}_$clean" else BUILD_STATUS_FILENAME
   }
 
   fun updateJobStatus(
@@ -224,6 +240,7 @@ object TermuxApkBuilder {
     jobId: String,
     projectName: String,
     statusText: String,
+    builtApkPath: String? = null,
   ): List<TermuxBuildJob> {
     val appCtx = context.applicationContext
     val jobs = loadRecentJobs(appCtx)
@@ -236,7 +253,10 @@ object TermuxApkBuilder {
             (!matched && jobId.isBlank() && projectName.isNotBlank() && item.projectName.equals(projectName, ignoreCase = true))
         if (isMatch) {
           matched = true
-          item.copy(statusText = statusText)
+          item.copy(
+            statusText = statusText,
+            builtApkPath = builtApkPath ?: item.builtApkPath,
+          )
         } else {
           item
         }
@@ -256,6 +276,7 @@ object TermuxApkBuilder {
           put("statusText", item.statusText)
           put("triggeredAtMs", item.triggeredAtMs)
           if (item.command.isNotBlank()) put("command", item.command)
+          if (item.builtApkPath.isNotBlank()) put("builtApkPath", item.builtApkPath)
         },
       )
     }
@@ -278,15 +299,24 @@ object TermuxApkBuilder {
     return TermuxLiveBuildStatus(state = state, slug = slug, detail = detail, updatedAtMs = tsMs)
   }
 
-  fun readLiveBuildStatus(outputDir: String): TermuxLiveBuildStatus? {
+  fun readLiveBuildStatus(outputDir: String, jobId: String = ""): TermuxLiveBuildStatus? {
     if (outputDir.isBlank()) return null
-    val statusFile = File(outputDir, BUILD_STATUS_FILENAME)
-    return runCatching {
-      if (!statusFile.exists() || !statusFile.isFile) return@runCatching null
-      val line = statusFile.readText(Charsets.UTF_8)
-      val parsed = parseBuildStatusLine(line) ?: return@runCatching null
-      if (parsed.updatedAtMs > 0L) parsed else parsed.copy(updatedAtMs = statusFile.lastModified())
-    }.getOrNull()
+    val candidates =
+      buildList {
+        if (jobId.isNotBlank()) add(File(outputDir, jobStatusFileName(jobId)))
+        add(File(outputDir, BUILD_STATUS_FILENAME))
+      }
+    for (statusFile in candidates) {
+      val parsed =
+        runCatching {
+          if (!statusFile.exists() || !statusFile.isFile) return@runCatching null
+          val line = statusFile.readText(Charsets.UTF_8)
+          val status = parseBuildStatusLine(line) ?: return@runCatching null
+          if (status.updatedAtMs > 0L) status else status.copy(updatedAtMs = statusFile.lastModified())
+        }.getOrNull()
+      if (parsed != null) return parsed
+    }
+    return null
   }
 
   fun readLastBuildErrorLine(outputDir: String): String {
@@ -316,8 +346,12 @@ object TermuxApkBuilder {
         local dt="${'$'}{3:-}"
         dt="${'$'}(printf '%s' "${'$'}dt" | tr '\r\n|' '   ' | cut -c1-180)"
         local ts="${'$'}(date +%s 2>/dev/null || echo 0)"
+        local payload="${'$'}st|${'$'}sl|${'$'}dt|${'$'}ts"
+        if [ -n "${'$'}{JOB_STATUS_FILE:-}" ]; then
+          printf '%s\n' "${'$'}payload" > "${'$'}JOB_STATUS_FILE.tmp" 2>/dev/null && mv -f "${'$'}JOB_STATUS_FILE.tmp" "${'$'}JOB_STATUS_FILE" 2>/dev/null || true
+        fi
         if [ -n "${'$'}{STATUS_FILE:-}" ]; then
-          printf '%s|%s|%s|%s\n' "${'$'}st" "${'$'}sl" "${'$'}dt" "${'$'}ts" > "${'$'}STATUS_FILE.tmp" 2>/dev/null && mv -f "${'$'}STATUS_FILE.tmp" "${'$'}STATUS_FILE" 2>/dev/null || true
+          printf '%s\n' "${'$'}payload" > "${'$'}STATUS_FILE.tmp" 2>/dev/null && mv -f "${'$'}STATUS_FILE.tmp" "${'$'}STATUS_FILE" 2>/dev/null || true
         fi
       }
       extract_short_err() {
@@ -325,6 +359,30 @@ object TermuxApkBuilder {
         if [ -n "${'$'}lf" ] && [ -f "${'$'}lf" ]; then
           grep -E '(\[ERROR\]|FAILURE:|What went wrong|SDK location not found|Permission denied|command not found|Could not find)' "${'$'}lf" | tail -n1 | tr '\r\n|' '   ' | cut -c1-160 || true
         fi
+      }
+      setup_termux_toolchain_env() {
+        export PREFIX="${'$'}{PREFIX:-/data/data/com.termux/files/usr}"
+        export PATH="${'$'}PREFIX/bin:${'$'}HOME/.local/bin:${'$'}PATH"
+        if [ -z "${'$'}{JAVA_HOME:-}" ] || [ ! -x "${'$'}{JAVA_HOME}/bin/java" ]; then
+          for jcand in "${'$'}PREFIX/lib/jvm/java-17-openjdk" "${'$'}PREFIX/lib/jvm/java-21-openjdk" "${'$'}PREFIX/opt/openjdk" "${'$'}PREFIX/share/jdk"; do
+            if [ -x "${'$'}jcand/bin/java" ]; then
+              export JAVA_HOME="${'$'}jcand"
+              export PATH="${'$'}JAVA_HOME/bin:${'$'}PATH"
+              break
+            fi
+          done
+          if [ -z "${'$'}{JAVA_HOME:-}" ] && command -v java >/dev/null 2>&1; then
+            local jbin="${'$'}(readlink -f "${'$'}(command -v java)" 2>/dev/null || command -v java)"
+            export JAVA_HOME="${'$'}(dirname "${'$'}(dirname "${'$'}jbin")")"
+          fi
+        fi
+        for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}PREFIX/opt/android-sdk" "${'$'}PREFIX/share/android-sdk"; do
+          if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
+            export ANDROID_HOME="${'$'}cand"
+            export ANDROID_SDK_ROOT="${'$'}cand"
+            break
+          fi
+        done
       }
     """.trimIndent()
   }
@@ -662,6 +720,7 @@ object TermuxApkBuilder {
       STATUS_FILE="${'$'}BUILT_DIR/$BUILD_STATUS_FILENAME"
       mkdir -p "${'$'}TARGET_DIR" "${'$'}PROCESSED_DIR" "${'$'}BUILT_DIR" "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android"
       ${buildStatusHelperFunction()}
+      setup_termux_toolchain_env
       LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
       if [ -d "${'$'}LOCK_DIR" ]; then
         OLD_PID="${'$'}(cat "${'$'}LOCK_DIR/pid" 2>/dev/null || true)"
@@ -678,13 +737,6 @@ object TermuxApkBuilder {
       command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
       command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt2 >/dev/null 2>&1 || true
       AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
-      for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
-        if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
-          export ANDROID_HOME="${'$'}cand"
-          export ANDROID_SDK_ROOT="${'$'}cand"
-          break
-        fi
-      done
       ${buildSyncKeystoreFunction()}
       ${buildBumpVersionFunction()}
       sweep_once() {
@@ -738,13 +790,14 @@ object TermuxApkBuilder {
                 NEXT_SEQ=2
                 NEXT_VC=2
                 bump_project_version "${'$'}src_root" "${'$'}stem" 0 >>"${'$'}log_file" 2>&1 || true
-                [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}src_root/local.properties" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
+                [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
                 local aapt_arg=""
                 [ -n "${'$'}AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
                 write_status BUILDING "${'$'}stem" "Compiling v${'$'}NEXT_SEQ (debug APK)…"
                 (
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
+                    sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
                     chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
                   elif command -v gradle >/dev/null 2>&1; then
                     gradle assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
@@ -830,6 +883,7 @@ object TermuxApkBuilder {
     returnPackageName: String,
     projectSlug: String = "",
     minVersionCode: Long = 0L,
+    jobId: String = "",
   ): String {
     val normVariant = if (variant.trim().lowercase(Locale.US) == "release") "release" else "debug"
     val task = if (normVariant == "release") "assembleRelease" else "assembleDebug"
@@ -841,6 +895,8 @@ object TermuxApkBuilder {
     val qTask = shellSingleQuote(task)
     val qPkg = shellSingleQuote(returnPackageName)
     val floorVc = minVersionCode.coerceAtLeast(0L)
+    val jobStatusName = if (jobId.isNotBlank()) jobStatusFileName(jobId) else ""
+    val qJobStatusName = shellSingleQuote(jobStatusName)
 
     return """
       set -e
@@ -852,10 +908,14 @@ object TermuxApkBuilder {
       RETURN_PKG=$qPkg
       FLOOR_VC=$floorVc
       STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
+      JOB_STATUS_NAME=$qJobStatusName
+      JOB_STATUS_FILE=""
+      [ -n "${'$'}JOB_STATUS_NAME" ] && JOB_STATUS_FILE="${'$'}OUT_DIR/${'$'}JOB_STATUS_NAME"
       LOG_FILE="${'$'}OUT_DIR/$BUILD_LOG_FILENAME"
       WORK_DIR="${'$'}HOME/aw_builds/${'$'}{SLUG}_${'$'}${'$'}"
       BUILD_FINISHED=0
       ${buildStatusHelperFunction()}
+      setup_termux_toolchain_env
       mkdir -p "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}OUT_DIR"
       on_exit() {
         local rc=${'$'}?
@@ -884,7 +944,7 @@ object TermuxApkBuilder {
         write_status QUEUED "${'$'}SLUG" "Waiting for previous Termux build…"
         sleep 1
         WAITED=${'$'}((WAITED + 1))
-        if [ "${'$'}WAITED" -ge 120 ]; then
+        if [ "${'$'}WAITED" -ge 180 ]; then
           echo "[ERROR] Timed out waiting for another ArchiveWatcher Termux build" >&2
           write_status ERROR "${'$'}SLUG" "Timed out waiting for another Termux build"
           exit 1
@@ -892,13 +952,6 @@ object TermuxApkBuilder {
       done
       printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
       echo "[ArchiveWatcher] Building ${'$'}SLUG (${'$'}VARIANT) from ${'$'}IN_PATH..."
-      for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
-        if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
-          export ANDROID_HOME="${'$'}cand"
-          export ANDROID_SDK_ROOT="${'$'}cand"
-          break
-        fi
-      done
       : > "${'$'}LOG_FILE"
       echo "[ArchiveWatcher] Input: ${'$'}IN_PATH" >>"${'$'}LOG_FILE"
       write_status UNZIPPING "${'$'}SLUG" "Extracting source project…"
@@ -934,7 +987,7 @@ object TermuxApkBuilder {
         write_status ERROR "${'$'}SLUG" "Android SDK missing in Termux (set ANDROID_SDK_ROOT)"
         exit 1
       fi
-      if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}SRC_ROOT/local.properties" ]; then
+      if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ]; then
         printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}SRC_ROOT/local.properties"
       fi
       command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt2 >/dev/null 2>&1 || true
@@ -947,6 +1000,7 @@ object TermuxApkBuilder {
       (
         cd "${'$'}SRC_ROOT"
         if [ -f "./gradlew" ]; then
+          sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
           chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
         elif command -v gradle >/dev/null 2>&1; then
           gradle "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
@@ -993,6 +1047,7 @@ object TermuxApkBuilder {
   ): TermuxLaunchResult {
     val appCtx = context.applicationContext
     val slug = sanitizeProjectSlug(projectName.ifBlank { zipName })
+    val jobId = "${slug}_${System.currentTimeMillis()}"
     val cmd =
       buildTermuxBuildCommand(
         inputPath = sharedInputPath,
@@ -1001,6 +1056,7 @@ object TermuxApkBuilder {
         returnPackageName = appCtx.packageName,
         projectSlug = slug,
         minVersionCode = minVersionCode,
+        jobId = jobId,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)
@@ -1009,7 +1065,6 @@ object TermuxApkBuilder {
       return TermuxLaunchResult.PermissionRequired(cmd)
     }
 
-    val jobId = "${slug}_${System.currentTimeMillis()}"
     val resultPi =
       createTermuxResultPendingIntent(
         context = appCtx,

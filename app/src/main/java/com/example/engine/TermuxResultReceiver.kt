@@ -3,18 +3,14 @@ package com.example.engine
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.example.widget.AutoPipelineStatus
-import com.example.widget.AutoPipelineWidgetEngine
-import com.example.widget.WidgetNotificationHelper
-import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
  * Receives direct execution results from Termux `RunCommandService` via
- * `com.termux.RUN_COMMAND_PENDING_INTENT` so background APK builds trigger
- * automatic staging/install dialogs or error alerts without relying on `am start`.
+ * `com.termux.RUN_COMMAND_PENDING_INTENT` and forwards them to [ExportBuildPipeline]
+ * for once-only APK staging, install prompt/notification handoff, and queue advancement.
  */
 class TermuxResultReceiver : BroadcastReceiver() {
 
@@ -34,7 +30,7 @@ class TermuxResultReceiver : BroadcastReceiver() {
     CoroutineScope(Dispatchers.IO).launch {
       try {
         if (errCode != 0 || exitCode != 0) {
-          val liveStatus = outputDir.takeIf { it.isNotBlank() }?.let { TermuxApkBuilder.readLiveBuildStatus(it) }
+          val liveStatus = outputDir.takeIf { it.isNotBlank() }?.let { TermuxApkBuilder.readLiveBuildStatus(it, jobId) }
           val reason =
             when {
               errMsg.isNotBlank() -> errMsg
@@ -51,103 +47,28 @@ class TermuxResultReceiver : BroadcastReceiver() {
               reason.contains("not installed", ignoreCase = true) ||
               reason.contains("SDK", ignoreCase = true) ||
               reason.contains("storage", ignoreCase = true) ||
-              reason.contains("permission", ignoreCase = true)
-          TermuxApkBuilder.markWatchFinished(outputDir)
-          TermuxApkBuilder.updateJobStatus(appCtx, jobId, projectName, "Failed: $reason")
-          TermuxApkBuilder.emitStatusEvent(
-            TermuxStatusEvent.Failed(
-              jobId = jobId,
-              projectName = projectName,
-              outputDir = outputDir,
-              message = reason,
-              needsSetup = needsSetup,
-            ),
-          )
-          AutoPipelineWidgetEngine.saveAndUpdateWidget(
-            appCtx,
-            if (needsSetup) AutoPipelineStatus.SETUP else AutoPipelineStatus.READY,
-            if (needsSetup) "Termux setup" else "Build failed",
-          )
-          WidgetNotificationHelper.showInstallErrorNotification(
+              reason.contains("permission", ignoreCase = true) ||
+              reason.contains("Java", ignoreCase = true) ||
+              reason.contains("unzip", ignoreCase = true)
+          ExportBuildPipeline.onTermuxBuildCompleted(
             context = appCtx,
-            title = "Build Failed · $projectName",
-            message = reason,
-            uniqueKey = "termux_build_$projectName",
+            jobId = jobId,
+            projectName = projectName,
+            outputDir = outputDir,
+            success = false,
+            errorMessage = reason,
+            needsSetup = needsSetup,
           )
           return@launch
         }
 
-        // exitCode == 0: scan immediately for newly built APK(s) and trigger install/confirm flow
-        TermuxApkBuilder.markWatchFinished(outputDir)
-        val scanResult = ExportFolderWatcher.scanExportFolder(appCtx, ignoreProcessed = false)
-        if (scanResult.readyToInstall.isNotEmpty()) {
-          val first = scanResult.readyToInstall.first()
-          TermuxApkBuilder.updateJobStatus(
-            appCtx,
-            jobId,
-            projectName,
-            "APK ready — confirm to install (${first.zipName})",
-          )
-          AutoPipelineWidgetEngine.saveAndUpdateWidget(
-            appCtx,
-            AutoPipelineStatus.DONE,
-            "${scanResult.readyToInstall.size} APK",
-          )
-          val inForeground = WidgetNotificationHelper.isAppInForeground()
-          if (!inForeground) {
-            scanResult.readyToInstall.forEach { candidate ->
-              val info =
-                ApkPackageInstaller.inspectInstallConfirmation(
-                  context = appCtx,
-                  apkFile = candidate.apkFile,
-                  displayLabel = candidate.zipName,
-                )
-              val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, candidate.apkFile)
-              WidgetNotificationHelper.showInstallConfirmationNotification(
-                context = appCtx,
-                apkFile = candidate.apkFile,
-                displayLabel = info.displayLabel,
-                isUpdate = info.isUpdate,
-                packageName = info.packageName,
-                versionName = info.newVersionName,
-                fileSizeBytes = info.fileSizeBytes,
-                hasSignatureMismatch = compat is InstallCompatibility.SignatureMismatch,
-                hasVersionDowngrade = compat is InstallCompatibility.VersionDowngrade,
-              )
-            }
-          }
-          scanResult.readyToInstall.forEach { candidate ->
-            TermuxApkBuilder.emitStatusEvent(
-              TermuxStatusEvent.ApkReady(
-                jobId = jobId,
-                projectName = candidate.zipName,
-                apkPath = candidate.apkFile.absolutePath,
-                displayLabel = candidate.zipName,
-              ),
-            )
-          }
-        } else {
-          val liveStatus = outputDir.takeIf { it.isNotBlank() }?.let { TermuxApkBuilder.readLiveBuildStatus(it) }
-          val doneApk =
-            liveStatus?.takeIf { it.state == "DONE" && it.detail.isNotBlank() }?.detail
-              ?.let(::File)
-              ?.takeIf { it.exists() && it.isFile }
-          if (doneApk != null) {
-            TermuxApkBuilder.updateJobStatus(appCtx, jobId, projectName, "APK ready — ${doneApk.name}")
-            AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.DONE, "1 APK")
-            TermuxApkBuilder.emitStatusEvent(
-              TermuxStatusEvent.ApkReady(
-                jobId = jobId,
-                projectName = projectName,
-                apkPath = doneApk.absolutePath,
-                displayLabel = doneApk.name,
-              ),
-            )
-          } else {
-            TermuxApkBuilder.updateJobStatus(appCtx, jobId, projectName, "Finished — no new APK found")
-            AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.READY)
-          }
-        }
+        ExportBuildPipeline.onTermuxBuildCompleted(
+          context = appCtx,
+          jobId = jobId,
+          projectName = projectName,
+          outputDir = outputDir,
+          success = true,
+        )
       } finally {
         pendingResult?.finish()
       }

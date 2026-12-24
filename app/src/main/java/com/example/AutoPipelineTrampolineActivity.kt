@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.widget.Toast
 import com.example.engine.ExportFolderWatcher
 import com.example.engine.TermuxApkBuilder
-import com.example.engine.TermuxLaunchResult
 import com.example.widget.AutoPipelineStatus
 import com.example.widget.AutoPipelineWidgetEngine
 import com.example.widget.WidgetSyncService
@@ -66,24 +65,6 @@ class AutoPipelineTrampolineActivity : Activity() {
 
     CoroutineScope(Dispatchers.IO).launch {
       AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.RUNNING, "Running…")
-    }
-
-    if (!exportCfg.hasDownloadsAccess && termuxCfg.isTermuxInstalled && termuxCfg.hasRunCommandPermission) {
-      val launchResult =
-        TermuxApkBuilder.launchDownloadsAutoPipeline(
-          context = appCtx,
-          exportTreeUri = exportCfg.treeUri,
-          background = true,
-          continuousWatch = false,
-        )
-      if (launchResult is TermuxLaunchResult.LaunchFailed) {
-        CoroutineScope(Dispatchers.IO).launch {
-          AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Termux setup needed")
-        }
-        Toast.makeText(appCtx, launchResult.reason, Toast.LENGTH_LONG).show()
-        finishSilently()
-        return
-      }
     }
 
     Toast.makeText(appCtx, "Running Auto Pipeline…", Toast.LENGTH_SHORT).show()

@@ -431,8 +431,11 @@ fun BuildsTab(
               modifier = Modifier.size(20.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              val queueSuffix =
+                if (state.queuedTermuxBuildCount > 0) " (+${state.queuedTermuxBuildCount} queued)"
+                else ""
               Text(
-                text = "Termux · ${latestJob.projectName}",
+                text = "Termux · ${latestJob.projectName}$queueSuffix",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
@@ -449,7 +452,20 @@ fun BuildsTab(
                 overflow = TextOverflow.Ellipsis,
               )
             }
-            if (!state.exportFolderConfig.isPipelineReady) {
+            val builtApkFile =
+              remember(latestJob.builtApkPath) {
+                latestJob.builtApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+              }
+            if (builtApkFile != null) {
+              Button(
+                onClick = { onInstallApk(builtApkFile) },
+                modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+              ) {
+                Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Install", maxLines = 1)
+              }
+            } else if (!state.exportFolderConfig.isPipelineReady) {
               FilledTonalButton(
                 onClick = {
                   pickApkLauncher.launch(arrayOf("*/*"))

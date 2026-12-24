@@ -120,6 +120,7 @@ object ExportFolderWatcher {
       .asSequence()
       .filter { file ->
         file.isFile &&
+          file.length() > 0L &&
           file.name.lowercase(Locale.US).endsWith(".zip") &&
           "${file.name.lowercase(Locale.US)}.crdownload" !in namesLower &&
           "${file.name.lowercase(Locale.US)}.part" !in namesLower &&
@@ -127,6 +128,15 @@ object ExportFolderWatcher {
       }
       .sortedByDescending { it.lastModified() }
       .toList()
+  }
+
+  private suspend fun isFileSizeStable(file: File): Boolean {
+    val firstSize = file.length()
+    if (firstSize <= 0L) return false
+    val ageMs = System.currentTimeMillis() - file.lastModified()
+    if (ageMs >= 2_000L) return true
+    kotlinx.coroutines.delay(350L)
+    return file.exists() && file.length() == firstSize
   }
 
   fun loadConfig(context: Context): ExportFolderConfig {
@@ -484,7 +494,9 @@ object ExportFolderWatcher {
           // Ensure ArchiveWatcher_Built subfolder exists in export folder so Termux can write output APK
           resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
           val sharedZipPath =
-            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri).orEmpty()
+            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri)
+              ?.takeIf { it.isNotBlank() }
+              ?: copyZipToSharedSourcesForTermux(appCtx, sourceUri, entry.displayName).orEmpty()
           val sharedOutDir = TermuxApkBuilder.resolveOutputBuiltApkDir(cfg.treeUri)
           val installedVc =
             srcExtracted.applicationId.takeIf { it.isNotBlank() }?.let {
@@ -687,6 +699,7 @@ object ExportFolderWatcher {
       }.take(MAX_NEW_ZIPS_PER_SCAN)
 
     for (zipFile in pendingZips) {
+      if (!isFileSizeStable(zipFile)) continue
       val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
       val hasApk =
         runCatching { zipFile.inputStream().use { zipStreamContainsApk(it) } }.getOrDefault(false)
