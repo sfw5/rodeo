@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
@@ -26,7 +27,11 @@ data class ExportFolderConfig(
   val moveZipsBeforeInstall: Boolean = true,
   val moveDestTreeUri: String = "",
   val moveDestFolderLabel: String = "",
-)
+  val hasDownloadsAccess: Boolean = false,
+) {
+  val isPipelineReady: Boolean
+    get() = treeUri.isNotBlank() || hasDownloadsAccess
+}
 
 data class ExportedApkCandidate(
   val zipName: String,
@@ -87,13 +92,53 @@ object ExportFolderWatcher {
     val parentDocUri: Uri,
   )
 
+  fun hasDownloadsFileAccess(): Boolean {
+    return runCatching {
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+    }.getOrDefault(false)
+  }
+
+  fun buildAllFilesAccessIntent(context: Context): Intent {
+    val pkgUri = Uri.parse("package:${context.packageName}")
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val appSpecific = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, pkgUri)
+      if (context.packageManager.resolveActivity(appSpecific, 0) != null) {
+        appSpecific
+      } else {
+        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+      }
+    } else {
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
+    }
+  }
+
+  fun filterRootDownloadZipFiles(files: Array<File>?): List<File> {
+    if (files == null || files.isEmpty()) return emptyList()
+    val namesLower = files.map { it.name.lowercase(Locale.US) }.toSet()
+    return files
+      .asSequence()
+      .filter { file ->
+        file.isFile &&
+          file.name.lowercase(Locale.US).endsWith(".zip") &&
+          "${file.name.lowercase(Locale.US)}.crdownload" !in namesLower &&
+          "${file.name.lowercase(Locale.US)}.part" !in namesLower &&
+          "${file.name.lowercase(Locale.US)}.tmp" !in namesLower
+      }
+      .sortedByDescending { it.lastModified() }
+      .toList()
+  }
+
   fun loadConfig(context: Context): ExportFolderConfig {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val rawUri = prefs.getString(KEY_TREE_URI, "").orEmpty()
     val savedLabel = prefs.getString(KEY_FOLDER_LABEL, "").orEmpty()
-    val label = savedLabel.ifBlank { formatTreeUriLabel(rawUri) }
+    val downloadsAccess = hasDownloadsFileAccess()
+    val label =
+      savedLabel.ifBlank { formatTreeUriLabel(rawUri) }.ifBlank {
+        if (downloadsAccess) "Download/" else ""
+      }
     val destLabel =
-      if (label.isNotBlank()) "$label/$DEFAULT_PROCESSED_SUBFOLDER"
+      if (label.isNotBlank()) "${label.trimEnd('/')}/$DEFAULT_PROCESSED_SUBFOLDER"
       else DEFAULT_PROCESSED_SUBFOLDER
     return ExportFolderConfig(
       treeUri = rawUri,
@@ -102,6 +147,7 @@ object ExportFolderWatcher {
       moveZipsBeforeInstall = true,
       moveDestTreeUri = "",
       moveDestFolderLabel = destLabel,
+      hasDownloadsAccess = downloadsAccess,
     )
   }
 
@@ -246,15 +292,28 @@ object ExportFolderWatcher {
     scanMutex.withLock {
       val appCtx = context.applicationContext
       val cfg = loadConfig(appCtx)
+      val extractionEngine = ZipExtractionEngine(appCtx)
+      val directResult =
+        if (cfg.hasDownloadsAccess) {
+          scanDirectDownloadRoot(
+            context = appCtx,
+            cfg = cfg,
+            extractionEngine = extractionEngine,
+            ignoreProcessed = ignoreProcessed,
+          )
+        } else {
+          null
+        }
+
       if (cfg.treeUri.isBlank()) {
-        return@withLock ExportFolderScanResult()
+        return@withLock directResult ?: ExportFolderScanResult()
       }
       val treeUri = runCatching { Uri.parse(cfg.treeUri) }.getOrNull()
-        ?: return@withLock ExportFolderScanResult(errorMessage = "Invalid export folder URI")
+        ?: return@withLock directResult ?: ExportFolderScanResult(errorMessage = "Invalid export folder URI")
 
       val rootDocId =
         runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
-          ?: return@withLock ExportFolderScanResult(errorMessage = "Cannot access export folder — please re-select it")
+          ?: return@withLock directResult ?: ExportFolderScanResult(errorMessage = "Cannot access export folder — please re-select it")
 
       // Always check ArchiveWatcher_Built subfolder first (where Termux deposits built/extracted APKs)
       val builtApks = collectBuiltApksFromSubfolder(appCtx, treeUri, rootDocId, ignoreProcessed = ignoreProcessed)
@@ -278,8 +337,16 @@ object ExportFolderWatcher {
           }
           .take(MAX_NEW_ZIPS_PER_SCAN)
 
+      val readyList = directResult?.readyToInstall?.toMutableList() ?: mutableListOf()
+      val sourceProjectsList = directResult?.sourceProjectsToBuild?.toMutableList() ?: mutableListOf()
+      var alreadyInstalledCount = directResult?.alreadyInstalledCount ?: 0
+      var skippedNoApkCount = directResult?.skippedNoApkCount ?: 0
+      var movedZipCount = directResult?.movedZipCount ?: 0
+      val directScannedZipCount = directResult?.scannedZipCount ?: 0
+      var moveWarning: String? = null
+
       if (candidatesToProcess.isEmpty() && builtApks.isEmpty()) {
-        return@withLock ExportFolderScanResult(
+        return@withLock directResult ?: ExportFolderScanResult(
           scannedZipCount = zipEntries.size,
           moveDestLabel = cfg.moveDestFolderLabel,
         )
@@ -295,14 +362,6 @@ object ExportFolderWatcher {
         } else {
           null
         }
-
-      val extractionEngine = ZipExtractionEngine(appCtx)
-      val readyList = mutableListOf<ExportedApkCandidate>()
-      val sourceProjectsList = mutableListOf<ExportedSourceProjectCandidate>()
-      var alreadyInstalledCount = 0
-      var skippedNoApkCount = 0
-      var movedZipCount = 0
-      var moveWarning: String? = null
 
       for (builtEntry in builtApks) {
         val builtFp = buildZipEntryFingerprint(builtEntry.docId, builtEntry.lastModified, builtEntry.sizeBytes)
@@ -494,32 +553,247 @@ object ExportFolderWatcher {
         }
       }
 
+      val seenReadyPaths = readyList.map { it.apkFile.absolutePath }.toMutableSet()
+      val seenProjectDirs = sourceProjectsList.map { it.extractedProjectDir }.toMutableSet()
+      val totalScannedZips = zipEntries.size + directScannedZipCount
+
       ExportFolderScanResult(
-        scannedZipCount = zipEntries.size,
-        readyToInstall = readyList,
-        sourceProjectsToBuild = sourceProjectsList,
+        scannedZipCount = totalScannedZips,
+        readyToInstall = readyList.distinctBy { it.apkFile.absolutePath },
+        sourceProjectsToBuild = sourceProjectsList.distinctBy { it.extractedProjectDir },
         movedZipCount = movedZipCount,
         moveDestLabel = cfg.moveDestFolderLabel,
         alreadyInstalledCount = alreadyInstalledCount,
         skippedNoApkCount = skippedNoApkCount,
-        errorMessage = if (readyList.isEmpty() && sourceProjectsList.isEmpty() && movedZipCount == 0) moveWarning else null,
+        errorMessage = if (readyList.isEmpty() && sourceProjectsList.isEmpty() && movedZipCount == 0 && seenReadyPaths.isEmpty() && seenProjectDirs.isEmpty()) moveWarning else null,
       )
     }
   }
 
+  private suspend fun scanDirectDownloadRoot(
+    context: Context,
+    cfg: ExportFolderConfig,
+    extractionEngine: ZipExtractionEngine,
+    ignoreProcessed: Boolean,
+  ): ExportFolderScanResult {
+    val downloadRoot =
+      @Suppress("DEPRECATION")
+      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    val rootZips = filterRootDownloadZipFiles(downloadRoot?.listFiles())
+    val targetBaseDir = File(TermuxApkBuilder.resolveExportTargetDir(cfg.treeUri))
+    val processedDir = File(targetBaseDir, DEFAULT_PROCESSED_SUBFOLDER).apply { mkdirs() }
+    val builtDir = File(targetBaseDir, TermuxApkBuilder.BUILT_APK_SUBFOLDER).apply { mkdirs() }
+
+    val readyList = mutableListOf<ExportedApkCandidate>()
+    val sourceProjectsList = mutableListOf<ExportedSourceProjectCandidate>()
+    var alreadyInstalledCount = 0
+    var skippedNoApkCount = 0
+    var movedZipCount = 0
+
+    // 1. Collect any built APKs deposited in ArchiveWatcher_Built
+    val builtApks =
+      builtDir.listFiles()
+        ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") }
+        ?.sortedByDescending { it.lastModified() }
+        .orEmpty()
+    for (apkFile in builtApks) {
+      val fp = buildZipEntryFingerprint("dl_built:${apkFile.absolutePath}", apkFile.lastModified(), apkFile.length())
+      if (!ignoreProcessed && isZipProcessed(context, fp)) continue
+      val safeName = apkFile.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+      val stagedApk = File(extractionEngine.getCentralOutputDir(), "termux_$safeName")
+      val copied =
+        runCatching {
+          apkFile.copyTo(stagedApk, overwrite = true)
+          stagedApk.exists() && stagedApk.length() > 0L
+        }.getOrDefault(false)
+      markZipProcessed(context, fp)
+      if (!copied) continue
+      val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, stagedApk) ?: continue
+      val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
+      val alreadyInstalled =
+        ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+          context = context,
+          packageName = pkgInfo.packageName,
+          requiredVersionCode = pkgInfo.versionCode,
+          requiredVersionName = pkgInfo.versionName,
+          stagedApkSha256 = apkSha,
+          stagedApkFile = stagedApk,
+        )
+      if (alreadyInstalled) {
+        alreadyInstalledCount++
+      } else {
+        val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName) != null
+        readyList.add(
+          ExportedApkCandidate(
+            zipName = apkFile.name,
+            apkFile = stagedApk,
+            packageName = pkgInfo.packageName,
+            versionName = pkgInfo.versionName,
+            versionCode = pkgInfo.versionCode,
+            isUpdate = installedOnDevice,
+            movedToDest = false,
+          ),
+        )
+      }
+    }
+
+    // 2. Sweep .zip files directly in /storage/emulated/0/Download
+    val pendingZips =
+      rootZips.filter { zipFile ->
+        val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
+        ignoreProcessed || !isZipProcessed(context, fp)
+      }.take(MAX_NEW_ZIPS_PER_SCAN)
+
+    for (zipFile in pendingZips) {
+      val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
+      val hasApk =
+        runCatching { zipFile.inputStream().use { zipStreamContainsApk(it) } }.getOrDefault(false)
+      val hasGradle =
+        if (!hasApk) {
+          runCatching { zipFile.inputStream().use { ZipExtractionEngine.zipStreamContainsGradleProject(it) } }.getOrDefault(false)
+        } else {
+          false
+        }
+      if (!hasApk && !hasGradle) {
+        markZipProcessed(context, fp)
+        skippedNoApkCount++
+        continue
+      }
+
+      val destCandidate =
+        File(processedDir, zipFile.name).let { base ->
+          if (!base.exists()) base else File(processedDir, "${System.currentTimeMillis()}_${zipFile.name}")
+        }
+      val movedFile =
+        runCatching {
+          if (zipFile.renameTo(destCandidate)) {
+            destCandidate
+          } else {
+            zipFile.copyTo(destCandidate, overwrite = true)
+            if (destCandidate.exists() && destCandidate.length() == zipFile.length()) {
+              zipFile.delete()
+              destCandidate
+            } else {
+              destCandidate.delete()
+              null
+            }
+          }
+        }.getOrNull()
+      val activeZipFile = movedFile ?: zipFile
+      if (movedFile != null) {
+        movedZipCount++
+      }
+      val activeUri = Uri.fromFile(activeZipFile)
+
+      if (hasGradle && !hasApk) {
+        val stem = TermuxApkBuilder.sanitizeProjectSlug(activeZipFile.name)
+        val srcExtracted =
+          runCatching {
+            extractionEngine.extractSourceProject(
+              sourceUri = activeUri,
+              zipFileName = activeZipFile.name,
+              projectStem = stem,
+              maxExtractSizeMb = MAX_EXTRACT_MB,
+              keepZipInTempFolder = false,
+            )
+          }.getOrNull()
+        markZipProcessed(context, fp)
+        if (srcExtracted == null || !srcExtracted.hasGradleBuild) {
+          skippedNoApkCount++
+          continue
+        }
+        sourceProjectsList.add(
+          ExportedSourceProjectCandidate(
+            zipName = activeZipFile.name,
+            projectName = srcExtracted.projectName,
+            extractedProjectDir = srcExtracted.extractedProjectDir,
+            sharedZipPath = activeZipFile.absolutePath,
+            sharedOutputDir = builtDir.absolutePath,
+            movedToDest = movedFile != null,
+          ),
+        )
+        continue
+      }
+
+      val stem = TermuxApkBuilder.sanitizeProjectSlug(activeZipFile.name).take(32).ifBlank { "export" }
+      val extracted =
+        runCatching {
+          extractionEngine.extractArchive(
+            sourceUri = activeUri,
+            zipFileName = activeZipFile.name,
+            maxExtractSizeMb = MAX_EXTRACT_MB,
+            safOutputTreeUri = null,
+            namePrefix = "export_$stem",
+            keepZipInTempFolder = movedFile == null,
+          )
+        }.getOrNull()
+      if (extracted == null || extracted.extractedApkPaths.isEmpty()) {
+        markZipProcessed(context, fp)
+        skippedNoApkCount++
+        continue
+      }
+      val bestApk = ApkPackageInstaller.pickBestApkFromFiles(extracted.extractedApkPaths.map(::File))
+      val pkgInfo = bestApk?.let { ApkPackageInstaller.inspectApkPackage(context, it) }
+      markZipProcessed(context, fp)
+      if (bestApk == null || pkgInfo == null) {
+        skippedNoApkCount++
+        continue
+      }
+      val apkSha = ApkPackageInstaller.computeFileSha256(bestApk).orEmpty()
+      val alreadyInstalled =
+        ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+          context = context,
+          packageName = pkgInfo.packageName,
+          requiredVersionCode = pkgInfo.versionCode,
+          requiredVersionName = pkgInfo.versionName,
+          stagedApkSha256 = apkSha,
+          stagedApkFile = bestApk,
+        )
+      if (alreadyInstalled) {
+        alreadyInstalledCount++
+      } else {
+        val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName) != null
+        readyList.add(
+          ExportedApkCandidate(
+            zipName = activeZipFile.name,
+            apkFile = bestApk,
+            packageName = pkgInfo.packageName,
+            versionName = pkgInfo.versionName,
+            versionCode = pkgInfo.versionCode,
+            isUpdate = installedOnDevice,
+            movedToDest = movedFile != null,
+          ),
+        )
+      }
+    }
+
+    return ExportFolderScanResult(
+      scannedZipCount = rootZips.size,
+      readyToInstall = readyList,
+      sourceProjectsToBuild = sourceProjectsList,
+      movedZipCount = movedZipCount,
+      moveDestLabel = cfg.moveDestFolderLabel,
+      alreadyInstalledCount = alreadyInstalledCount,
+      skippedNoApkCount = skippedNoApkCount,
+    )
+  }
+
   /**
-   * Copies a user-picked `.zip` into `Download/ArchiveWatcher_Sources` (via SAF export folder when
-   * configured, or zero-permission [MediaStore.Downloads] on Android 10+) so Termux always has a
-   * readable `/storage/emulated/0/...` path even when Android blocks picking the root Downloads folder.
+   * Copies a user-picked `.zip` into `Download/ArchiveWatcher_Sources` (via direct file access, SAF
+   * export folder when configured, or zero-permission [MediaStore.Downloads] on Android 10+) so
+   * Termux always has a readable `/storage/emulated/0/...` path.
    */
   suspend fun copyZipToSharedSourcesForTermux(
     context: Context,
     sourceUri: Uri,
     zipName: String,
+    cachedLocalZip: File? = null,
   ): String? = withContext(Dispatchers.IO) {
     val appCtx = context.applicationContext
     val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri)
-    if (!directPath.isNullOrBlank()) return@withContext directPath
+    if (!directPath.isNullOrBlank() && directPath.startsWith("/storage/")) {
+      return@withContext directPath
+    }
 
     val safeName =
       zipName
@@ -527,6 +801,32 @@ object ExportFolderWatcher {
         .trim('_')
         .let { base -> if (base.lowercase(Locale.US).endsWith(".zip")) base else "$base.zip" }
         .ifBlank { "archive_${System.currentTimeMillis()}.zip" }
+
+    val openSourceStream: () -> InputStream? = {
+      if (cachedLocalZip != null && cachedLocalZip.exists() && cachedLocalZip.length() > 0L) {
+        cachedLocalZip.inputStream()
+      } else {
+        appCtx.contentResolver.openInputStream(sourceUri)
+      }
+    }
+
+    // 0. If All-Files access is granted, copy directly into /storage/emulated/0/Download/ArchiveWatcher_Sources
+    if (hasDownloadsFileAccess()) {
+      @Suppress("DEPRECATION")
+      val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+      val sharedDir = File(dlDir, TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER).apply { mkdirs() }
+      val destFile = File(sharedDir, "${System.currentTimeMillis()}_$safeName")
+      val copiedDirect =
+        runCatching {
+          openSourceStream()?.use { input ->
+            destFile.outputStream().use { out -> input.copyTo(out, bufferSize = 32 * 1024) > 0L }
+          } ?: false
+        }.getOrDefault(false)
+      if (copiedDirect && destFile.exists() && destFile.length() > 0L) {
+        return@withContext destFile.absolutePath
+      }
+      destFile.delete()
+    }
 
     val cfg = loadConfig(appCtx)
     val treeUri = cfg.treeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
@@ -546,7 +846,7 @@ object ExportFolderWatcher {
         if (created != null) {
           val copiedOk =
             runCatching {
-              appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+              openSourceStream()?.use { input ->
                 appCtx.contentResolver.openOutputStream(created, "w")?.use { output ->
                   input.copyTo(output, bufferSize = 32 * 1024) > 0L
                 }
@@ -580,7 +880,7 @@ object ExportFolderWatcher {
       if (itemUri != null) {
         val copied =
           runCatching {
-            resolver.openInputStream(sourceUri)?.use { input ->
+            openSourceStream()?.use { input ->
               resolver.openOutputStream(itemUri, "w")?.use { output ->
                 input.copyTo(output, bufferSize = 32 * 1024) > 0L
               }

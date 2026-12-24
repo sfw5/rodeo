@@ -96,6 +96,7 @@ fun SettingsTab(
   onSetRepoVariant: (String, String) -> Unit,
   onSelectExportFolder: (Uri) -> Unit,
   onClearExportFolder: () -> Unit,
+  onOpenDownloadsAccess: () -> Unit,
   onTermuxPermissionResult: (Boolean) -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
@@ -449,9 +450,10 @@ fun SettingsTab(
       }
     }
 
-    // Export Subfolder (Only the Android-required SAF folder & pending Termux permission)
+    // Downloads & Auto Pipeline (Root /Download All-Files access + optional SAF subfolder)
     item {
       val hasExportFolder = state.exportFolderConfig.treeUri.isNotBlank()
+      val hasDownloadsAccess = state.exportFolderConfig.hasDownloadsAccess
       val termuxCfg = state.termuxConfig
       Surface(
         modifier = Modifier.fillMaxWidth().testTag("export_folder_settings_card"),
@@ -472,20 +474,47 @@ fun SettingsTab(
             )
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Export Subfolder",
+                text = "Downloads & Auto Pipeline",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
                 text =
-                  if (hasExportFolder) {
-                    "${state.exportFolderConfig.folderLabel} · Auto-moves, builds & installs Download .zips"
-                  } else {
-                    "Required once by Android: pick or create a subfolder inside Downloads (e.g. 'ai-studio'). New .zips in Download are moved, built, and installed automatically."
+                  when {
+                    hasDownloadsAccess && hasExportFolder ->
+                      "Root /Download access granted + ${state.exportFolderConfig.folderLabel} · Catching Download/*.zip & subfolder .zips automatically"
+                    hasDownloadsAccess ->
+                      "Root /Download access granted · Catching Download/*.zip directly"
+                    hasExportFolder ->
+                      "${state.exportFolderConfig.folderLabel} · Grant All-Files access below to also catch .zips saved directly in Download/"
+                    else ->
+                      "Grant All-Files access to catch .zips saved directly in Download/, or choose an export subfolder (e.g. 'ai-studio')."
                   },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
+            }
+          }
+
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (!hasDownloadsAccess) {
+              Button(
+                onClick = onOpenDownloadsAccess,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("grant_downloads_access_button"),
+              ) {
+                Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Allow Root /Download Access", maxLines = 1)
+              }
+            } else {
+              OutlinedButton(
+                onClick = onOpenDownloadsAccess,
+                modifier = Modifier.fillMaxWidth().height(48.dp).testTag("grant_downloads_access_button"),
+              ) {
+                Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Root /Download Access Granted", maxLines = 1)
+              }
             }
           }
 

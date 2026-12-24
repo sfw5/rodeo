@@ -35,12 +35,14 @@ mkdir -p "$TARGET_DIR" "$PROCESSED_DIR" "$BUILT_DIR" "$HOME/aw_builds" "$HOME/.a
 
 LOCK_DIR="$HOME/.archivewatcher/pipeline.lock"
 if [ -d "$LOCK_DIR" ]; then
-  if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null || true)" ]; then
-    rmdir "$LOCK_DIR" 2>/dev/null || true
+  OLD_PID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  if [ -z "$OLD_PID" ] || ! kill -0 "$OLD_PID" 2>/dev/null; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
   fi
 fi
 mkdir "$LOCK_DIR" 2>/dev/null || exit 0
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+printf '%s' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
 
 SEEN_FILE="$HOME/.archivewatcher/seen_downloads.txt"
 touch "$SEEN_FILE"
@@ -48,6 +50,10 @@ touch "$SEEN_FILE"
 if ! command -v unzip >/dev/null 2>&1; then
   pkg install -y unzip >/dev/null 2>&1 || true
 fi
+if ! command -v aapt2 >/dev/null 2>&1; then
+  pkg install -y aapt2 >/dev/null 2>&1 || true
+fi
+AAPT2_BIN="$(command -v aapt2 2>/dev/null || true)"
 
 for cand in \
   "${ANDROID_SDK_ROOT:-}" \
@@ -127,18 +133,21 @@ process_gradle_zip() {
     printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > "$src_root/local.properties"
   fi
 
+  local aapt_arg=""
+  [ -n "$AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN"
+  local log_file="$BUILT_DIR/last_build.log"
   (
     cd "$src_root"
     if [ -f "./gradlew" ]; then
       chmod +x ./gradlew
-      ./gradlew assembleDebug --no-daemon --stacktrace
+      ./gradlew assembleDebug $aapt_arg --no-daemon --stacktrace
     elif command -v gradle >/dev/null 2>&1; then
-      gradle assembleDebug --no-daemon --stacktrace
+      gradle assembleDebug $aapt_arg --no-daemon --stacktrace
     else
       echo "[ERROR] No ./gradlew or gradle found in $src_root" >&2
       exit 1
     fi
-  ) || return 1
+  ) >"$log_file" 2>&1 || return 1
 
   local built_apk
   built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"

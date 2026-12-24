@@ -24,13 +24,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
-import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
@@ -76,6 +76,8 @@ fun BuildsTab(
   onInstallPickedApk: (Uri) -> Unit,
   onTermuxPermissionResult: (Boolean) -> Unit,
   onOpenTermux: () -> Unit,
+  onOpenDownloadsAccess: () -> Unit,
+  onShowTermuxCommand: (com.example.engine.TermuxBuildJob) -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
@@ -179,9 +181,7 @@ fun BuildsTab(
         ) {
           OutlinedButton(
             onClick = {
-              pickZipLauncher.launch(
-                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*"),
-              )
+              pickZipLauncher.launch(arrayOf("*/*"))
             },
             enabled = !state.isExtractingPickedZip,
             modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
@@ -330,11 +330,16 @@ fun BuildsTab(
       }
     }
 
-    // Slim Automated Export Pipeline Strip (only shown when Export Subfolder is configured)
-    if (state.exportFolderConfig.treeUri.isNotBlank()) {
+    // Automated Export & /Download Pipeline Strip
+    val showDownloadsBanner =
+      state.exportFolderConfig.isPipelineReady ||
+        (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess)
+    if (showDownloadsBanner) {
       item {
         val termuxNeedsPerm =
           state.termuxConfig.isTermuxInstalled && !state.termuxConfig.hasRunCommandPermission
+        val needsDownloadsAccess =
+          android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess
         Surface(
           modifier = Modifier.fillMaxWidth().testTag("builds_export_folder_card"),
           shape = MaterialTheme.shapes.large,
@@ -353,8 +358,12 @@ fun BuildsTab(
               modifier = Modifier.size(20.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              val label =
+                state.exportFolderConfig.folderLabel.ifBlank {
+                  if (state.exportFolderConfig.hasDownloadsAccess) "Download/" else "Download/*.zip"
+                }
               Text(
-                text = "Auto Pipeline · ${state.exportFolderConfig.folderLabel}",
+                text = "Auto Pipeline · $label",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
@@ -362,15 +371,26 @@ fun BuildsTab(
               )
               Text(
                 text =
-                  state.lastExportScanStatus
-                    ?: "Auto-moving, building & installing Download .zips",
+                  when {
+                    needsDownloadsAccess ->
+                      "Grant All-Files access to catch .zips saved directly in Download/"
+                    else ->
+                      state.lastExportScanStatus ?: "Auto-moving, building & installing Download .zips"
+                  },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
               )
             }
-            if (termuxNeedsPerm) {
+            if (needsDownloadsAccess) {
+              FilledTonalButton(
+                onClick = onOpenDownloadsAccess,
+                modifier = Modifier.height(48.dp).testTag("builds_allow_downloads_button"),
+              ) {
+                Text("Allow", maxLines = 1)
+              }
+            } else if (termuxNeedsPerm) {
               FilledTonalButton(
                 onClick = { termuxPermissionLauncher.launch(com.example.engine.TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
                 modifier = Modifier.height(48.dp).testTag("builds_allow_termux_button"),
@@ -395,7 +415,7 @@ fun BuildsTab(
           Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Icon(
               imageVector = Icons.Outlined.Terminal,
@@ -422,10 +442,16 @@ fun BuildsTab(
                 overflow = TextOverflow.Ellipsis,
               )
             }
-            if (state.exportFolderConfig.treeUri.isBlank()) {
+            OutlinedButton(
+              onClick = { onShowTermuxCommand(latestJob) },
+              modifier = Modifier.height(48.dp).testTag("builds_termux_cmd_button"),
+            ) {
+              Text("Cmd", maxLines = 1)
+            }
+            if (!state.exportFolderConfig.isPipelineReady) {
               FilledTonalButton(
                 onClick = {
-                  pickApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
+                  pickApkLauncher.launch(arrayOf("*/*"))
                 },
                 modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
               ) {
@@ -576,7 +602,7 @@ private fun InstallSuccessBanner(
         onClick = onOpenApp,
         modifier = Modifier.height(48.dp).testTag("install_success_open_button"),
       ) {
-        Icon(Icons.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
         Spacer(modifier = Modifier.width(4.dp))
         Text("Open", maxLines = 1)
       }

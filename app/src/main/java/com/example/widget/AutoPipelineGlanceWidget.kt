@@ -84,7 +84,7 @@ object AutoPipelineWidgetEngine {
     val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
     val needsSetup =
       (termuxCfg.isTermuxInstalled && !termuxCfg.hasRunCommandPermission) ||
-        (!termuxCfg.isTermuxInstalled && exportCfg.treeUri.isBlank())
+        (!termuxCfg.isTermuxInstalled && !exportCfg.isPipelineReady)
     if (needsSetup && status == AutoPipelineStatus.READY) {
       status = AutoPipelineStatus.SETUP
     } else if (!needsSetup && status == AutoPipelineStatus.SETUP) {

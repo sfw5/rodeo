@@ -343,7 +343,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           val expCfg = _uiState.value.exportFolderConfig
           if (!isInstallerSessionOpen && _uiState.value.pendingSignatureMismatch == null) {
             triggerDownloadsAutoPipelineIfReady(force = false)
-            if (expCfg.treeUri.isNotBlank()) {
+            if (expCfg.isPipelineReady) {
               scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
             }
           }
@@ -478,7 +478,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           _uiState.value.pendingSignatureMismatch == null
         ) {
           triggerDownloadsAutoPipelineIfReady(force = false)
-          if (loadedExportCfg.treeUri.isNotBlank()) {
+          if (loadedExportCfg.isPipelineReady) {
             scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
           }
         }
@@ -883,13 +883,25 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun scanExportFolderNow(forceRescan: Boolean = true) {
-    if (_uiState.value.exportFolderConfig.treeUri.isBlank()) {
-      emitMessage("Choose your export subfolder in Settings first")
+    if (!_uiState.value.exportFolderConfig.isPipelineReady) {
+      emitMessage("Allow /Download access or choose an export subfolder in Settings first")
       return
     }
     triggerDownloadsAutoPipelineIfReady(force = true)
     viewModelScope.launch {
       scanExportFolderInternal(fromAutoTrigger = false, forceRescan = forceRescan)
+    }
+  }
+
+  fun openDownloadsAllFilesAccess() {
+    runCatching {
+      val intent =
+        ExportFolderWatcher.buildAllFilesAccessIntent(appContext).apply {
+          addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      appContext.startActivity(intent)
+    }.onFailure {
+      emitMessage("Open Android Settings → Apps → Archive Watcher → Permissions → Files")
     }
   }
 
@@ -941,17 +953,63 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun showTermuxJobCommand(job: TermuxBuildJob) {
+    val cmd =
+      job.command.ifBlank {
+        TermuxApkBuilder.buildTermuxBuildCommand(
+          inputPath = job.sharedInputPath,
+          outputDir = job.sharedOutputDir,
+          variant = job.variant,
+          returnPackageName = appContext.packageName,
+          projectSlug = job.projectName,
+        )
+      }
+    _uiState.update {
+      it.copy(
+        pendingTermuxPrompt =
+          TermuxFallbackPrompt(
+            title = "Termux Build Command · ${job.projectName}",
+            message = "Archive Watcher ran this command in Termux. Tap Copy Setup if Termux tools aren't installed yet, or Copy Cmd to run manually in Termux.",
+            command = cmd,
+            needsPermissionRequest =
+              !TermuxApkBuilder.hasRunCommandPermission(appContext) &&
+                TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
+          ),
+      )
+    }
+  }
+
+  fun onTermuxBuildErrorFromTermux(errorMessage: String) {
+    viewModelScope.launch {
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
+    }
+    val latestCmd =
+      TermuxApkBuilder.loadRecentJobs(appContext).firstOrNull()?.command?.takeIf { it.isNotBlank() }
+        ?: TermuxApkBuilder.buildSetupCommand()
+    _uiState.update {
+      it.copy(
+        lastExportScanStatus = errorMessage,
+        pendingTermuxPrompt =
+          TermuxFallbackPrompt(
+            title = "Termux Build Error",
+            message = "$errorMessage\n\nMake sure one-time Termux setup (openjdk-17, unzip, aapt2, and an Android SDK) is completed.",
+            command = latestCmd,
+          ),
+      )
+    }
+  }
+
   fun onTriggeredExportScanFromTermux() {
     refreshLocalStorage()
-    if (_uiState.value.exportFolderConfig.treeUri.isNotBlank()) {
+    if (_uiState.value.exportFolderConfig.isPipelineReady) {
       viewModelScope.launch {
         scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
       }
     } else {
       viewModelScope.launch {
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Pick subfolder")
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Allow Download")
       }
-      emitMessage("APK ready in Download/ai-studio — pick that subfolder in Settings to auto-install")
+      emitMessage("APK ready in Download/ai-studio — allow /Download access or pick that subfolder in Settings to auto-install")
     }
   }
 
@@ -1013,20 +1071,33 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     if (_uiState.value.isExtractingPickedZip) return
     viewModelScope.launch {
       _uiState.update { it.copy(isExtractingPickedZip = true) }
+      val tempZip = File(appContext.cacheDir, "picked_import_${System.currentTimeMillis()}.zip")
       try {
         val displayName = resolveDocumentDisplayName(uri).ifBlank { "archive_${System.currentTimeMillis()}.zip" }
+        val cachedOk =
+          withContext(Dispatchers.IO) {
+            runCatching {
+              appContext.contentResolver.openInputStream(uri)?.use { input ->
+                tempZip.outputStream().use { output -> input.copyTo(output, bufferSize = 32 * 1024) > 0L }
+              } ?: false
+            }.getOrDefault(false) && tempZip.exists() && tempZip.length() > 0L
+          }
+        if (!cachedOk) {
+          emitMessage("Could not read $displayName — make sure it finished downloading and try again")
+          return@launch
+        }
+
+        val tempUri = Uri.fromFile(tempZip)
         val containsApk =
           withContext(Dispatchers.IO) {
-            appContext.contentResolver.openInputStream(uri)?.use { stream ->
-              ExportFolderWatcher.zipStreamContainsApk(stream)
-            } ?: false
+            tempZip.inputStream().use { stream -> ExportFolderWatcher.zipStreamContainsApk(stream) }
           }
 
         if (containsApk) {
           val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
           val extracted =
             engine.extractArchive(
-              sourceUri = uri,
+              sourceUri = tempUri,
               zipFileName = displayName,
               maxExtractSizeMb = 512,
               safOutputTreeUri = null,
@@ -1045,9 +1116,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
         val containsGradle =
           withContext(Dispatchers.IO) {
-            appContext.contentResolver.openInputStream(uri)?.use { stream ->
-              ZipExtractionEngine.zipStreamContainsGradleProject(stream)
-            } ?: false
+            tempZip.inputStream().use { stream -> ZipExtractionEngine.zipStreamContainsGradleProject(stream) }
           }
         if (!containsGradle) {
           emitMessage("$displayName contains neither an APK nor an Android Gradle project")
@@ -1057,15 +1126,19 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
         val extractedSrc =
           engine.extractSourceProject(
-            sourceUri = uri,
+            sourceUri = tempUri,
             zipFileName = displayName,
             projectStem = stem,
             maxExtractSizeMb = 512,
             keepZipInTempFolder = false,
           )
         val sharedZipPath =
-          ExportFolderWatcher.copyZipToSharedSourcesForTermux(appContext, uri, displayName)
-            .orEmpty()
+          ExportFolderWatcher.copyZipToSharedSourcesForTermux(
+            context = appContext,
+            sourceUri = uri,
+            zipName = displayName,
+            cachedLocalZip = tempZip,
+          ).orEmpty()
         val exportUri = _uiState.value.exportFolderConfig.treeUri
         val outputDir = TermuxApkBuilder.resolveOutputBuiltApkDir(exportUri)
         if (sharedZipPath.isBlank()) {
@@ -1082,7 +1155,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               pendingTermuxPrompt =
                 TermuxFallbackPrompt(
                   title = "Extracted ${extractedSrc.projectName}",
-                  message = "Extracted ${extractedSrc.extractedFileCount} source files. Pick your AI Studio Export folder (e.g. Download/ai-studio) in Settings so Termux can read .zip files automatically, or run this command in Termux:",
+                  message = "Extracted ${extractedSrc.extractedFileCount} source files. Allow /Download access in Settings or copy this build command into Termux:",
                   command = cmd,
                 ),
             )
@@ -1101,6 +1174,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       } catch (err: Throwable) {
         emitMessage("Failed to extract .zip: ${err.message ?: "unknown error"}")
       } finally {
+        runCatching { tempZip.delete() }
         _uiState.update { it.copy(isExtractingPickedZip = false) }
       }
     }
@@ -1137,7 +1211,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         sharedInputPath = sharedInputPath,
         sharedOutputDir = sharedOutputDir,
         variant = variant,
-        background = false,
+        background = true,
       )
     _uiState.update {
       it.copy(
@@ -1289,11 +1363,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun refreshBuilds() {
     val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
-    val hasExportFolder = _uiState.value.exportFolderConfig.treeUri.isNotBlank()
+    val hasExportFolder = _uiState.value.exportFolderConfig.isPipelineReady
     val hasTermuxReady =
       _uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission
     if (!hasRepos && !hasExportFolder && !hasTermuxReady) {
-      emitMessage("Import repos.conf, add a repo, or pick an export subfolder in Settings")
+      emitMessage("Allow /Download access, import repos.conf, or add a repo in Settings")
       return
     }
     triggerDownloadsAutoPipelineIfReady(force = true)

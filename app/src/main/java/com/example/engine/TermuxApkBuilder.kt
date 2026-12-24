@@ -31,6 +31,7 @@ data class TermuxBuildJob(
   val variant: String,
   val statusText: String,
   val triggeredAtMs: Long,
+  val command: String = "",
 )
 
 sealed interface TermuxLaunchResult {
@@ -124,6 +125,7 @@ object TermuxApkBuilder {
               variant = o.optString("variant", "debug"),
               statusText = o.optString("statusText"),
               triggeredAtMs = o.optLong("triggeredAtMs", 0L),
+              command = o.optString("command", ""),
             ),
           )
         }
@@ -147,6 +149,7 @@ object TermuxApkBuilder {
           put("variant", item.variant)
           put("statusText", item.statusText)
           put("triggeredAtMs", item.triggeredAtMs)
+          if (item.command.isNotBlank()) put("command", item.command)
         },
       )
     }
@@ -280,7 +283,7 @@ object TermuxApkBuilder {
     return "termux-setup-storage && mkdir -p ~/.termux ~/.archivewatcher && " +
       "(grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || " +
       "echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
-      "pkg update -y && pkg install -y openjdk-17 unzip"
+      "pkg update -y && pkg install -y openjdk-17 unzip aapt2"
   }
 
   fun buildDownloadsAutoPipelineCommand(
@@ -311,12 +314,20 @@ object TermuxApkBuilder {
       DL_DIR="/storage/emulated/0/Download"
       mkdir -p "${'$'}TARGET_DIR" "${'$'}PROCESSED_DIR" "${'$'}BUILT_DIR" "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android"
       LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
-      [ -d "${'$'}LOCK_DIR" ] && [ -n "${'$'}(find "${'$'}LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null || true)" ] && rmdir "${'$'}LOCK_DIR" 2>/dev/null || true
+      if [ -d "${'$'}LOCK_DIR" ]; then
+        OLD_PID="${'$'}(cat "${'$'}LOCK_DIR/pid" 2>/dev/null || true)"
+        if [ -z "${'$'}OLD_PID" ] || ! kill -0 "${'$'}OLD_PID" 2>/dev/null; then
+          rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true
+        fi
+      fi
       mkdir "${'$'}LOCK_DIR" 2>/dev/null || exit 0
-      trap 'rmdir "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
+      printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
+      trap 'rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
       SEEN_FILE="${'$'}HOME/.archivewatcher/seen_downloads.txt"
       touch "${'$'}SEEN_FILE"
       command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
+      command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt2 >/dev/null 2>&1 || true
+      AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
       for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
         if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
           export ANDROID_HOME="${'$'}cand"
@@ -363,7 +374,6 @@ object TermuxApkBuilder {
           local dest="${'$'}PROCESSED_DIR/${'$'}base"
           [ -e "${'$'}dest" ] && dest="${'$'}PROCESSED_DIR/${'$'}(date +%s)_${'$'}base"
           if mv -f "${'$'}z" "${'$'}dest"; then
-            printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
             echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
             if printf '%s\n' "${'$'}entries" | grep -qiE '\.apk${'$'}'; then
               local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}stem"
@@ -373,6 +383,7 @@ object TermuxApkBuilder {
               [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
               if [ -n "${'$'}best_apk" ] && [ -f "${'$'}best_apk" ]; then
                 cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk"
+                printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
                 produced=${'$'}((produced + 1))
               fi
               rm -rf "${'$'}tmp_apk"
@@ -385,23 +396,32 @@ object TermuxApkBuilder {
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
                 sync_keystore "${'$'}src_root"
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}src_root/local.properties" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
+                local log_file="${'$'}BUILT_DIR/last_build.log"
+                local aapt_arg=""
+                [ -n "${'$'}AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
                 (
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
-                    chmod +x ./gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
                   elif command -v gradle >/dev/null 2>&1; then
-                    gradle assembleDebug --no-daemon --stacktrace
+                    gradle assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
                   else
+                    echo "Neither ./gradlew nor gradle is available in Termux"
                     exit 1
                   fi
-                ) && {
+                ) >"${'$'}log_file" 2>&1 && {
                   local built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
                     cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk"
+                    printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
                     produced=${'$'}((produced + 1))
                   fi
-                } || true
+                } || {
+                  if command -v am >/dev/null 2>&1; then
+                    am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}base — check ArchiveWatcher_Built/last_build.log" >/dev/null 2>&1 || true
+                  fi
+                }
               fi
             fi
           fi
@@ -518,18 +538,35 @@ object TermuxApkBuilder {
       if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}SRC_ROOT/local.properties" ]; then
         printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}SRC_ROOT/local.properties"
       fi
-      cd "${'$'}SRC_ROOT"
-      if [ -f "./gradlew" ]; then
-        chmod +x ./gradlew && ./gradlew "${'$'}TASK" --no-daemon --stacktrace
-      elif command -v gradle >/dev/null 2>&1; then
-        gradle "${'$'}TASK" --no-daemon --stacktrace
-      else
-        echo "[ERROR] No ./gradlew or gradle found" >&2; exit 1
+      mkdir -p "${'$'}OUT_DIR"
+      LOG_FILE="${'$'}OUT_DIR/last_build.log"
+      command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt2 >/dev/null 2>&1 || true
+      AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
+      AAPT_ARG=""
+      [ -n "${'$'}AAPT2_BIN" ] && AAPT_ARG="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
+      BUILD_OK=0
+      (
+        cd "${'$'}SRC_ROOT"
+        if [ -f "./gradlew" ]; then
+          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
+        elif command -v gradle >/dev/null 2>&1; then
+          gradle "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
+        else
+          echo "[ERROR] No ./gradlew or gradle found"
+          exit 1
+        fi
+      ) >"${'$'}LOG_FILE" 2>&1 && BUILD_OK=1 || BUILD_OK=0
+      if [ "${'$'}BUILD_OK" -ne 1 ]; then
+        echo "[ERROR] Termux Gradle build failed (see ${'$'}LOG_FILE)" >&2
+        am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}SLUG — see ArchiveWatcher_Built/last_build.log" >/dev/null 2>&1 || true
+        exit 1
       fi
       BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
       [ -z "${'$'}BUILT_APK" ] && BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
-      [ -n "${'$'}BUILT_APK" ] && [ -f "${'$'}BUILT_APK" ] || { echo "[ERROR] APK output not found" >&2; exit 1; }
-      mkdir -p "${'$'}OUT_DIR"
+      if [ -z "${'$'}BUILT_APK" ] || [ ! -f "${'$'}BUILT_APK" ]; then
+        am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Build finished for ${'$'}SLUG but no APK output was found" >/dev/null 2>&1 || true
+        exit 1
+      fi
       DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk"
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK"
       echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
@@ -545,7 +582,7 @@ object TermuxApkBuilder {
     sharedInputPath: String,
     sharedOutputDir: String,
     variant: String,
-    background: Boolean = false,
+    background: Boolean = true,
   ): TermuxLaunchResult {
     val appCtx = context.applicationContext
     val slug = sanitizeProjectSlug(projectName.ifBlank { zipName })
@@ -603,6 +640,7 @@ object TermuxApkBuilder {
             variant = variant,
             statusText = "Building $variant APK in Termux…",
             triggeredAtMs = System.currentTimeMillis(),
+            command = cmd,
           )
         recordJob(appCtx, job)
         TermuxLaunchResult.Started(job, cmd)

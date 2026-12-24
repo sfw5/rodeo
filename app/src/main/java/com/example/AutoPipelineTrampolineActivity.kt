@@ -49,11 +49,11 @@ class AutoPipelineTrampolineActivity : Activity() {
       return
     }
 
-    if (!termuxCfg.isTermuxInstalled && exportCfg.treeUri.isBlank()) {
+    if (!termuxCfg.isTermuxInstalled && !exportCfg.isPipelineReady) {
       CoroutineScope(Dispatchers.IO).launch {
-        AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Pick subfolder")
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Allow Download")
       }
-      Toast.makeText(appCtx, "Choose an Export Subfolder in Settings first", Toast.LENGTH_LONG).show()
+      Toast.makeText(appCtx, "Allow /Download access or choose an Export Subfolder in Settings", Toast.LENGTH_LONG).show()
       startActivity(
         Intent(appCtx, MainActivity::class.java).apply {
           flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP

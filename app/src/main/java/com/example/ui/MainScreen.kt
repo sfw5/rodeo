@@ -153,6 +153,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onInstallPickedApk = viewModel::installPickedApkUri,
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onOpenTermux = viewModel::openTermuxApp,
+            onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
+            onShowTermuxCommand = viewModel::showTermuxJobCommand,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
           )
@@ -170,6 +172,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetRepoVariant = viewModel::setRepoVariantPreference,
             onSelectExportFolder = viewModel::selectExportFolder,
             onClearExportFolder = viewModel::clearExportFolder,
+            onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,

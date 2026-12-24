@@ -127,7 +127,7 @@ class WidgetSyncService : Service() {
 
               ACTION_RUN_AUTO_PIPELINE -> {
                 val exportCfg = com.example.engine.ExportFolderWatcher.loadConfig(applicationContext)
-                if (exportCfg.treeUri.isNotBlank()) {
+                if (exportCfg.isPipelineReady) {
                   val scanResult =
                     com.example.engine.ExportFolderWatcher.scanExportFolder(
                       applicationContext,

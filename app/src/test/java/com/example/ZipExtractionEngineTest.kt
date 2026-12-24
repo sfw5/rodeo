@@ -1450,6 +1450,75 @@ class ZipExtractionEngineTest {
       "AutoPipelineTrampolineActivity",
       pm.getActivityInfo(activityCn, 0).name.substringAfterLast('.'),
     )
-    assertTrue(context.resources.getXml(R.xml.auto_pipeline_widget_info) != null)
+    assertTrue(
+      runCatching { context.resources.getXml(R.xml.auto_pipeline_widget_info).eventType >= 0 }.getOrDefault(false),
+    )
+  }
+
+  @Test
+  fun rootDownloadZipFilteringAapt2OverrideAndCommandPersistenceWorkCorrectly() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testDir = File(context.cacheDir, "dl_filter_test_${System.currentTimeMillis()}").apply { mkdirs() }
+    File(testDir, "export-one.zip").apply { writeText("zip1") }
+    File(testDir, "EXPORT-TWO.ZIP").apply { writeText("zip2") }
+    File(testDir, "partial.zip").apply { writeText("part") }
+    File(testDir, "partial.zip.crdownload").apply { writeText("dl") }
+    File(testDir, "partial2.zip").apply { writeText("part2") }
+    File(testDir, "partial2.zip.tmp").apply { writeText("tmp") }
+    File(testDir, "folder.zip").apply { mkdirs() }
+    File(testDir, "notes.apk").apply { writeText("apk") }
+
+    val filtered =
+      com.example.engine.ExportFolderWatcher.filterRootDownloadZipFiles(
+        testDir.listFiles(),
+      )
+    assertEquals(setOf("export-one.zip", "EXPORT-TWO.ZIP"), filtered.map { it.name }.toSet())
+    testDir.deleteRecursively()
+
+    // ExportFolderConfig.isPipelineReady supports root Download access even with no SAF treeUri
+    assertFalse(com.example.engine.ExportFolderConfig(treeUri = "", hasDownloadsAccess = false).isPipelineReady)
+    assertTrue(com.example.engine.ExportFolderConfig(treeUri = "", hasDownloadsAccess = true).isPipelineReady)
+    assertTrue(com.example.engine.ExportFolderConfig(treeUri = "content://tree/abc", hasDownloadsAccess = false).isPipelineReady)
+
+    // Termux commands inject ARM64 aapt2 override, build log, and error reporting
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/ArchiveWatcher_Sources/demo.zip",
+        outputDir = "/storage/emulated/0/Download/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "DemoApp",
+      )
+    assertTrue(singleCmd.contains("aapt2FromMavenOverride"))
+    assertTrue(singleCmd.contains("last_build.log"))
+    assertTrue(singleCmd.contains("termux_build_error"))
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("aapt2FromMavenOverride"))
+    assertTrue(dlCmd.contains("last_build.log"))
+    assertTrue(dlCmd.contains("termux_build_error"))
+
+    // TermuxBuildJob persists command across loadRecentJobs
+    val job =
+      com.example.engine.TermuxBuildJob(
+        id = "test_job_cmd",
+        projectName = "DemoApp",
+        zipName = "demo.zip",
+        extractedSourceDir = "/tmp/demo",
+        sharedInputPath = "/storage/emulated/0/Download/demo.zip",
+        sharedOutputDir = "/storage/emulated/0/Download/ArchiveWatcher_Built",
+        variant = "debug",
+        statusText = "Building debug APK in Termux…",
+        triggeredAtMs = 1234567L,
+        command = singleCmd,
+      )
+    val saved = com.example.engine.TermuxApkBuilder.recordJob(context, job)
+    assertEquals(singleCmd, saved.first { it.id == "test_job_cmd" }.command)
+    val reloaded = com.example.engine.TermuxApkBuilder.loadRecentJobs(context)
+    assertEquals(singleCmd, reloaded.first { it.id == "test_job_cmd" }.command)
   }
 }
