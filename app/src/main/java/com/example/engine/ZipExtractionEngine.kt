@@ -45,6 +45,16 @@ data class UsedZipEntry(
   val lastModified: Long,
 )
 
+data class SourceExtractionResult(
+  val sha256: String,
+  val extractedProjectDir: String,
+  val extractedFileCount: Int,
+  val totalExtractedBytes: Long,
+  val hasGradleBuild: Boolean,
+  val projectName: String,
+  val usedZipPath: String?,
+)
+
 class ZipExtractionEngine(private val context: Context) {
 
   /** Accessible temporary folder storing processed .zip archives until the user clears them. */
@@ -57,6 +67,13 @@ class ZipExtractionEngine(private val context: Context) {
   /** Flat directory holding extracted .apk files directly (no extra per-zip subfolders). */
   fun getCentralOutputDir(): File {
     val base = context.getExternalFilesDir("apks") ?: File(context.filesDir, "apks")
+    if (!base.exists()) base.mkdirs()
+    return base
+  }
+
+  /** Workspace directory holding safely extracted Android Gradle source projects. */
+  fun getTermuxProjectsDir(): File {
+    val base = context.getExternalFilesDir("termux_projects") ?: File(context.filesDir, "termux_projects")
     if (!base.exists()) base.mkdirs()
     return base
   }
@@ -204,6 +221,162 @@ class ZipExtractionEngine(private val context: Context) {
       usedZipPath = usedZipFile?.absolutePath,
       mirroredToSaf = mirroredToSaf,
     )
+  }
+
+  /**
+   * Safely extracts a complete Android Gradle source `.zip` into [getTermuxProjectsDir]
+   * so source trees are verified and inspected before triggering Termux APK compilation.
+   */
+  suspend fun extractSourceProject(
+    sourceUri: Uri,
+    zipFileName: String,
+    projectStem: String = "",
+    maxExtractSizeMb: Int = 512,
+    keepZipInTempFolder: Boolean = false,
+  ): SourceExtractionResult = withContext(Dispatchers.IO) {
+    val maxBytes = maxExtractSizeMb.toLong() * 1024L * 1024L
+    val safeZipName = sanitizeZipFileName(zipFileName)
+    val cleanStem =
+      projectStem
+        .ifBlank { safeZipName.substringBeforeLast('.') }
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .trim('_')
+        .take(48)
+        .ifBlank { "project_${System.currentTimeMillis()}" }
+
+    val projectRoot = File(getTermuxProjectsDir(), cleanStem).canonicalFile
+    if (projectRoot.exists()) {
+      projectRoot.deleteRecursively()
+    }
+    projectRoot.mkdirs()
+
+    val usedZipFile: File? =
+      if (keepZipInTempFolder) {
+        val targetZip = File(getUsedZipsDir(), safeZipName)
+        openInputStream(sourceUri).use { input ->
+          FileOutputStream(targetZip).use { output -> input.copyTo(output) }
+        }
+        targetZip
+      } else {
+        null
+      }
+
+    val readUri = usedZipFile?.let { Uri.fromFile(it) } ?: sourceUri
+    val shaDigest = MessageDigest.getInstance("SHA-256")
+    var entryCount = 0
+    var totalBytes = 0L
+
+    openInputStream(readUri).use { rawStream ->
+      val hashingStream = HashingInputStream(BufferedInputStream(rawStream, DEFAULT_BUFFER), shaDigest)
+      val nonClosingStream =
+        object : InputStream() {
+          override fun read(): Int = hashingStream.read()
+          override fun read(b: ByteArray, off: Int, len: Int): Int = hashingStream.read(b, off, len)
+          override fun close() = Unit
+        }
+      ZipInputStream(nonClosingStream).use { zis ->
+        val buffer = ByteArray(DEFAULT_BUFFER)
+        while (true) {
+          val entry = zis.nextEntry ?: break
+          val rawName = entry.name.replace('\\', '/').trimStart('/')
+          if (rawName.isBlank() || rawName.startsWith("__MACOSX/")) {
+            zis.closeEntry()
+            continue
+          }
+
+          val outFile = File(projectRoot, rawName).canonicalFile
+          if (
+            outFile.path != projectRoot.path &&
+            !outFile.path.startsWith(projectRoot.path + File.separator)
+          ) {
+            throw SecurityException("Blocked unsafe archive entry path: $rawName")
+          }
+
+          if (entry.isDirectory) {
+            outFile.mkdirs()
+            zis.closeEntry()
+            continue
+          }
+
+          entryCount++
+          if (entryCount > MAX_SOURCE_ENTRY_COUNT) {
+            throw IllegalStateException("Source archive exceeds safety limit of $MAX_SOURCE_ENTRY_COUNT files")
+          }
+
+          outFile.parentFile?.mkdirs()
+          FileOutputStream(outFile).use { fos ->
+            while (true) {
+              val read = zis.read(buffer)
+              if (read <= 0) break
+              totalBytes += read
+              if (totalBytes > maxBytes) {
+                projectRoot.deleteRecursively()
+                throw IllegalStateException("Extracted source exceeds limit (${maxExtractSizeMb} MB)")
+              }
+              fos.write(buffer, 0, read)
+            }
+          }
+          zis.closeEntry()
+        }
+      }
+      val drain = ByteArray(DEFAULT_BUFFER)
+      while (hashingStream.read(drain) > 0) {
+        // drain remainder
+      }
+    }
+
+    val topEntries =
+      projectRoot.listFiles()
+        ?.filter { it.name != "__MACOSX" }
+        .orEmpty()
+    val unwrappedRoot =
+      if (topEntries.size == 1 && topEntries.first().isDirectory) {
+        topEntries.first()
+      } else {
+        projectRoot
+      }
+
+    val hasGradle =
+      File(unwrappedRoot, "gradlew").exists() ||
+        File(unwrappedRoot, "build.gradle").exists() ||
+        File(unwrappedRoot, "build.gradle.kts").exists() ||
+        File(unwrappedRoot, "settings.gradle").exists() ||
+        File(unwrappedRoot, "settings.gradle.kts").exists() ||
+        File(unwrappedRoot, "app/build.gradle").exists() ||
+        File(unwrappedRoot, "app/build.gradle.kts").exists()
+
+    val detectedName = detectProjectDisplayName(unwrappedRoot, cleanStem)
+
+    SourceExtractionResult(
+      sha256 = shaDigest.digest().toHexString(),
+      extractedProjectDir = unwrappedRoot.absolutePath,
+      extractedFileCount = entryCount,
+      totalExtractedBytes = totalBytes,
+      hasGradleBuild = hasGradle,
+      projectName = detectedName,
+      usedZipPath = usedZipFile?.absolutePath,
+    )
+  }
+
+  private fun detectProjectDisplayName(root: File, fallback: String): String {
+    val metaFile = File(root, "metadata.json")
+    if (metaFile.exists() && metaFile.isFile) {
+      val name =
+        runCatching { org.json.JSONObject(metaFile.readText(Charsets.UTF_8)).optString("name") }
+          .getOrDefault("")
+          .trim()
+      if (name.isNotBlank()) return name
+    }
+    listOf("settings.gradle.kts", "settings.gradle").forEach { fileName ->
+      val sf = File(root, fileName)
+      if (sf.exists() && sf.isFile) {
+        val text = runCatching { sf.readText(Charsets.UTF_8) }.getOrDefault("")
+        val match = Regex("""rootProject\.name\s*=\s*["']([^"']+)["']""").find(text)
+        val parsed = match?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (parsed.isNotBlank()) return parsed
+      }
+    }
+    return fallback
   }
 
   suspend fun listExtractedApks(): List<ExtractedApkEntry> = withContext(Dispatchers.IO) {
@@ -389,5 +562,34 @@ class ZipExtractionEngine(private val context: Context) {
   companion object {
     private const val DEFAULT_BUFFER = 16 * 1024
     private const val MAX_ENTRY_COUNT = 2_000
+    private const val MAX_SOURCE_ENTRY_COUNT = 20_000
+
+    fun isGradleProjectEntryName(entryName: String): Boolean {
+      val clean = entryName.replace('\\', '/').trim('/').lowercase(Locale.US)
+      if (clean.isEmpty()) return false
+      val base = clean.substringAfterLast('/')
+      return base == "build.gradle" ||
+        base == "build.gradle.kts" ||
+        base == "settings.gradle" ||
+        base == "settings.gradle.kts" ||
+        base == "gradlew"
+    }
+
+    fun zipStreamContainsGradleProject(input: InputStream): Boolean {
+      return runCatching {
+        ZipInputStream(BufferedInputStream(input, 16 * 1024)).use { zis ->
+          var checked = 0
+          while (checked < 4_000) {
+            val entry = zis.nextEntry ?: break
+            checked++
+            if (!entry.isDirectory && isGradleProjectEntryName(entry.name)) {
+              return@use true
+            }
+            zis.closeEntry()
+          }
+          false
+        }
+      }.getOrDefault(false)
+    }
   }
 }

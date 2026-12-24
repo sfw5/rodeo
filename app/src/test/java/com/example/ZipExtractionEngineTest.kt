@@ -1235,4 +1235,112 @@ class ZipExtractionEngineTest {
     apkZip.delete()
     sourceOnlyZip.delete()
   }
+
+  @Test
+  fun signingCompatibilityHandlesRotationMultiSignerAndTermuxSourceBuildHelpers() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    // Signing digest compatibility: identical, multi-signer mismatch/match, v3 key rotation, missing certs
+    val sigA = "11".repeat(32)
+    val sigB = "22".repeat(32)
+    val sigC = "33".repeat(32)
+    assertTrue(
+      ApkPackageInstaller.areSigningDigestSetsCompatible(
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA)),
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA)),
+      ),
+    )
+    assertFalse(
+      ApkPackageInstaller.areSigningDigestSetsCompatible(
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA)),
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigB)),
+      ),
+    )
+    assertFalse(
+      ApkPackageInstaller.areSigningDigestSetsCompatible(
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA, sigB)),
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA)),
+      ),
+    )
+    assertTrue(
+      ApkPackageInstaller.areSigningDigestSetsCompatible(
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigA)),
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigB), history = setOf(sigA, sigB)),
+      ),
+    )
+    assertTrue(
+      ApkPackageInstaller.areSigningDigestSetsCompatible(
+        ApkPackageInstaller.SigningDigestSet(current = setOf(sigC)),
+        ApkPackageInstaller.SigningDigestSet(current = emptySet()),
+      ),
+    )
+
+    // ExportFolderWatcher skips Termux built & sources subfolders when scanning for incoming .zips
+    assertTrue(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = com.example.engine.TermuxApkBuilder.BUILT_APK_SUBFOLDER,
+        dirDocId = "primary:Download/ai-studio/ArchiveWatcher_Built",
+      ),
+    )
+    assertTrue(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = com.example.engine.TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER,
+        dirDocId = "primary:Download/ai-studio/ArchiveWatcher_Sources",
+      ),
+    )
+
+    // TermuxApkBuilder path conversion, quoting, and persistent keystore command generation
+    assertEquals(
+      "/storage/emulated/0/Download/ai-studio",
+      com.example.engine.TermuxApkBuilder.resolveSharedStoragePathFromDocId("primary:Download/ai-studio"),
+    )
+    assertEquals(
+      "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+      com.example.engine.TermuxApkBuilder.resolveOutputBuiltApkDir(
+        "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio",
+      ),
+    )
+    assertEquals("'it'\"'\"'s.zip'", com.example.engine.TermuxApkBuilder.shellSingleQuote("it's.zip"))
+    val buildCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/ai-studio/my-app.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "release",
+        returnPackageName = context.packageName,
+        projectSlug = "My Cool App",
+      )
+    assertTrue(buildCmd.contains("assembleRelease"))
+    assertTrue(buildCmd.contains("shared-debug.keystore"))
+    assertTrue(buildCmd.contains("ArchiveWatcher_Built"))
+
+    // ZipExtractionEngine detects Gradle source .zips, unwraps single top folder, and reads metadata.json name
+    val sourceZip = File(context.cacheDir, "aistudio_sample_src.zip")
+    ZipOutputStream(FileOutputStream(sourceZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("my-project/metadata.json"))
+      zos.write("""{"name":"Pulse Deck"}""".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("my-project/settings.gradle.kts"))
+      zos.write("""rootProject.name = "IgnoredName"""".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("my-project/app/build.gradle.kts"))
+      zos.write("plugins {}".toByteArray())
+      zos.closeEntry()
+    }
+    assertTrue(sourceZip.inputStream().use { ZipExtractionEngine.zipStreamContainsGradleProject(it) })
+
+    val engine = ZipExtractionEngine(context)
+    val extractedSource =
+      engine.extractSourceProject(
+        sourceUri = Uri.fromFile(sourceZip),
+        zipFileName = sourceZip.name,
+        projectStem = "pulse_deck",
+        maxExtractSizeMb = 50,
+      )
+    assertTrue(extractedSource.hasGradleBuild)
+    assertEquals("Pulse Deck", extractedSource.projectName)
+    assertEquals(3, extractedSource.extractedFileCount)
+    assertTrue(File(extractedSource.extractedProjectDir, "app/build.gradle.kts").exists())
+
+    sourceZip.delete()
+  }
 }

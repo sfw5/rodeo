@@ -34,9 +34,19 @@ data class ExportedApkCandidate(
   val movedToDest: Boolean = false,
 )
 
+data class ExportedSourceProjectCandidate(
+  val zipName: String,
+  val projectName: String,
+  val extractedProjectDir: String,
+  val sharedZipPath: String,
+  val sharedOutputDir: String,
+  val movedToDest: Boolean = false,
+)
+
 data class ExportFolderScanResult(
   val scannedZipCount: Int = 0,
   val readyToInstall: List<ExportedApkCandidate> = emptyList(),
+  val sourceProjectsToBuild: List<ExportedSourceProjectCandidate> = emptyList(),
   val movedZipCount: Int = 0,
   val moveDestLabel: String = "",
   val alreadyInstalledCount: Int = 0,
@@ -45,14 +55,11 @@ data class ExportFolderScanResult(
 )
 
 /**
- * Watches a user-selected SAF folder (such as AI Studio's export folder) for new `.zip`
- * archives containing `.apk` builds, automatically moves each installable `.zip` into a
- * dedicated folder (`ArchiveWatcher_Processed` subfolder by default, or a user-selected
- * destination folder) BEFORE extracting and launching installation, and skips APKs already
- * installed on the device.
- *
- * Uses Android Storage Access Framework (`OpenDocumentTree`) with persisted URI permissions
- * so no broad storage permissions are ever requested.
+ * Watches a user-selected SAF folder (such as AI Studio's export folder) for:
+ * 1) new `.zip` archives containing `.apk` builds -> moves, extracts, installs;
+ * 2) new `.zip` archives containing Android Gradle source projects -> moves, safely extracts,
+ *    and triggers Termux APK compilation into `ArchiveWatcher_Built`;
+ * 3) new `.apk` files output inside `ArchiveWatcher_Built` -> stages and installs automatically.
  */
 object ExportFolderWatcher {
   private const val PREFS_NAME = "export_folder_watcher_prefs"
@@ -225,6 +232,8 @@ object ExportFolderWatcher {
     excludedDestDocId: String? = null,
   ): Boolean {
     if (dirName.equals(DEFAULT_PROCESSED_SUBFOLDER, ignoreCase = true)) return true
+    if (dirName.equals(TermuxApkBuilder.BUILT_APK_SUBFOLDER, ignoreCase = true)) return true
+    if (dirName.equals(TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER, ignoreCase = true)) return true
     if (!excludedDestDocId.isNullOrBlank() && dirDocId == excludedDestDocId) return true
     return false
   }
@@ -361,10 +370,56 @@ object ExportFolderWatcher {
 
       val extractionEngine = ZipExtractionEngine(appCtx)
       val readyList = mutableListOf<ExportedApkCandidate>()
+      val sourceProjectsList = mutableListOf<ExportedSourceProjectCandidate>()
       var alreadyInstalledCount = 0
       var skippedNoApkCount = 0
       var movedZipCount = 0
       var moveWarning: String? = null
+      val autoBuildTermux = TermuxApkBuilder.loadConfig(appCtx).autoBuildSourceZipsEnabled
+
+      // First scan ArchiveWatcher_Built subfolder (where Termux deposits newly built APKs)
+      val builtApks = collectBuiltApksFromSubfolder(appCtx, treeUri, rootDocId, ignoreProcessed = ignoreProcessed)
+      for (builtEntry in builtApks) {
+        val builtFp = buildZipEntryFingerprint(builtEntry.docId, builtEntry.lastModified, builtEntry.sizeBytes)
+        val safeName = builtEntry.displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val stagedApk = File(extractionEngine.getCentralOutputDir(), "termux_$safeName")
+        val copied =
+          runCatching {
+            appCtx.contentResolver.openInputStream(builtEntry.docUri)?.use { input ->
+              stagedApk.outputStream().use { out -> input.copyTo(out) }
+            }
+            stagedApk.exists() && stagedApk.length() > 0L
+          }.getOrDefault(false)
+        markZipProcessed(appCtx, builtFp)
+        if (!copied) continue
+        val pkgInfo = ApkPackageInstaller.inspectApkPackage(appCtx, stagedApk) ?: continue
+        val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
+        val alreadyInstalled =
+          ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+            context = appCtx,
+            packageName = pkgInfo.packageName,
+            requiredVersionCode = pkgInfo.versionCode,
+            requiredVersionName = pkgInfo.versionName,
+            stagedApkSha256 = apkSha,
+            stagedApkFile = stagedApk,
+          )
+        if (alreadyInstalled) {
+          alreadyInstalledCount++
+        } else {
+          val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName) != null
+          readyList.add(
+            ExportedApkCandidate(
+              zipName = builtEntry.displayName,
+              apkFile = stagedApk,
+              packageName = pkgInfo.packageName,
+              versionName = pkgInfo.versionName,
+              versionCode = pkgInfo.versionCode,
+              isUpdate = installedOnDevice,
+              movedToDest = false,
+            ),
+          )
+        }
+      }
 
       for (entry in candidatesToProcess) {
         val fingerprint = buildZipEntryFingerprint(entry.docId, entry.lastModified, entry.sizeBytes)
@@ -376,8 +431,68 @@ object ExportFolderWatcher {
           }.getOrDefault(false)
 
         if (!hasApk) {
+          val isGradleProject =
+            autoBuildTermux &&
+              runCatching {
+                appCtx.contentResolver.openInputStream(entry.docUri)?.use { stream ->
+                  ZipExtractionEngine.zipStreamContainsGradleProject(stream)
+                } ?: false
+              }.getOrDefault(false)
+
+          if (!isGradleProject) {
+            markZipProcessed(appCtx, fingerprint)
+            skippedNoApkCount++
+            continue
+          }
+
+          var movedZipUri: Uri? = null
+          if (cfg.moveZipsBeforeInstall) {
+            if (destFolderUri != null) {
+              movedZipUri = moveSafZipToFolder(appCtx, entry, destFolderUri)
+              if (movedZipUri != null) {
+                movedZipCount++
+              } else if (moveWarning == null) {
+                moveWarning = "Could not move ${entry.displayName} (re-pick export folder to grant write permission)"
+              }
+            } else if (moveWarning == null) {
+              moveWarning = "Could not create $DEFAULT_PROCESSED_SUBFOLDER (re-pick export folder to grant write permission)"
+            }
+          }
+
+          val sourceUri = movedZipUri ?: entry.docUri
+          val stem = TermuxApkBuilder.sanitizeProjectSlug(entry.displayName)
+          val srcExtracted =
+            runCatching {
+              extractionEngine.extractSourceProject(
+                sourceUri = sourceUri,
+                zipFileName = entry.displayName,
+                projectStem = stem,
+                maxExtractSizeMb = MAX_EXTRACT_MB,
+                keepZipInTempFolder = false,
+              )
+            }.getOrNull()
           markZipProcessed(appCtx, fingerprint)
-          skippedNoApkCount++
+
+          if (srcExtracted == null || !srcExtracted.hasGradleBuild) {
+            skippedNoApkCount++
+            continue
+          }
+
+          // Ensure ArchiveWatcher_Built subfolder exists in export folder so Termux can write output APK
+          resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+          val sharedZipPath =
+            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(sourceUri).orEmpty()
+          val sharedOutDir = TermuxApkBuilder.resolveOutputBuiltApkDir(cfg.treeUri)
+          sourceProjectsList.add(
+            ExportedSourceProjectCandidate(
+              zipName = entry.displayName,
+              projectName = srcExtracted.projectName,
+              extractedProjectDir = srcExtracted.extractedProjectDir,
+              sharedZipPath = sharedZipPath,
+              sharedOutputDir = sharedOutDir,
+              movedToDest = movedZipUri != null,
+            ),
+          )
           continue
         }
 
@@ -462,13 +577,176 @@ object ExportFolderWatcher {
       ExportFolderScanResult(
         scannedZipCount = zipEntries.size,
         readyToInstall = readyList,
+        sourceProjectsToBuild = sourceProjectsList,
         movedZipCount = movedZipCount,
         moveDestLabel = cfg.moveDestFolderLabel,
         alreadyInstalledCount = alreadyInstalledCount,
         skippedNoApkCount = skippedNoApkCount,
-        errorMessage = if (readyList.isEmpty() && movedZipCount == 0) moveWarning else null,
+        errorMessage = if (readyList.isEmpty() && sourceProjectsList.isEmpty() && movedZipCount == 0) moveWarning else null,
       )
     }
+  }
+
+  /**
+   * Copies a user-picked `.zip` into the export folder's `ArchiveWatcher_Sources` subfolder when
+   * needed so Termux has a `/storage/emulated/0/...` file path it can read directly.
+   */
+  suspend fun copyZipToSharedSourcesForTermux(
+    context: Context,
+    sourceUri: Uri,
+    zipName: String,
+  ): String? = withContext(Dispatchers.IO) {
+    val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(sourceUri)
+    if (!directPath.isNullOrBlank()) return@withContext directPath
+
+    val appCtx = context.applicationContext
+    val cfg = loadConfig(appCtx)
+    val treeUri = cfg.treeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+      ?: return@withContext null
+    val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull() ?: return@withContext null
+    val sourcesDirUri =
+      resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.SHARED_SOURCES_SUBFOLDER)
+        ?: return@withContext null
+    val safeName =
+      if (zipName.lowercase(Locale.US).endsWith(".zip")) zipName else "$zipName.zip"
+    val created =
+      runCatching {
+        DocumentsContract.createDocument(appCtx.contentResolver, sourcesDirUri, "application/zip", safeName)
+      }.getOrNull() ?: return@withContext null
+    val copiedOk =
+      runCatching {
+        appCtx.contentResolver.openInputStream(sourceUri)?.use { input ->
+          appCtx.contentResolver.openOutputStream(created, "w")?.use { output ->
+            input.copyTo(output, bufferSize = 32 * 1024) > 0L
+          }
+        } ?: false
+      }.getOrDefault(false)
+    if (!copiedOk) {
+      runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, created) }
+      return@withContext null
+    }
+    TermuxApkBuilder.resolveSharedStoragePathFromDocUri(created)
+  }
+
+  private fun resolveOrCreateSubdir(
+    context: Context,
+    exportTreeUri: Uri,
+    exportRootDocId: String,
+    dirName: String,
+  ): Uri? {
+    val resolver = context.contentResolver
+    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(exportTreeUri, exportRootDocId)
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(exportTreeUri, exportRootDocId)
+    val projection =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+      )
+    val existingSubdirId =
+      runCatching {
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+          val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+          val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+          val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+          while (cursor.moveToNext()) {
+            val id = if (idxId >= 0) cursor.getString(idxId).orEmpty() else ""
+            val name = if (idxName >= 0) cursor.getString(idxName).orEmpty() else ""
+            val mime = if (idxMime >= 0) cursor.getString(idxMime).orEmpty() else ""
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR &&
+              name.equals(dirName, ignoreCase = true) &&
+              id.isNotBlank()
+            ) {
+              return@use id
+            }
+          }
+          null
+        }
+      }.getOrNull()
+
+    if (!existingSubdirId.isNullOrBlank()) {
+      return DocumentsContract.buildDocumentUriUsingTree(exportTreeUri, existingSubdirId)
+    }
+
+    return runCatching {
+      DocumentsContract.createDocument(
+        resolver,
+        parentDocUri,
+        DocumentsContract.Document.MIME_TYPE_DIR,
+        dirName,
+      )
+    }.getOrNull()
+  }
+
+  private fun collectBuiltApksFromSubfolder(
+    context: Context,
+    treeUri: Uri,
+    rootDocId: String,
+    ignoreProcessed: Boolean,
+  ): List<ZipDocEntry> {
+    val resolver = context.contentResolver
+    val rootChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, rootDocId)
+    val projection =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        DocumentsContract.Document.COLUMN_SIZE,
+      )
+    val builtDirId =
+      runCatching {
+        resolver.query(rootChildrenUri, projection, null, null, null)?.use { cursor ->
+          val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+          val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+          val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+          while (cursor.moveToNext()) {
+            val id = if (idxId >= 0) cursor.getString(idxId).orEmpty() else ""
+            val name = if (idxName >= 0) cursor.getString(idxName).orEmpty() else ""
+            val mime = if (idxMime >= 0) cursor.getString(idxMime).orEmpty() else ""
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR &&
+              name.equals(TermuxApkBuilder.BUILT_APK_SUBFOLDER, ignoreCase = true) &&
+              id.isNotBlank()
+            ) {
+              return@use id
+            }
+          }
+          null
+        }
+      }.getOrNull() ?: return emptyList()
+
+    val builtChildrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, builtDirId)
+    val builtParentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, builtDirId)
+    val apks = mutableListOf<ZipDocEntry>()
+    runCatching {
+      resolver.query(builtChildrenUri, projection, null, null, null)?.use { cursor ->
+        val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val idxMod = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        val idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+        while (cursor.moveToNext()) {
+          val docId = if (idxId >= 0) cursor.getString(idxId).orEmpty() else ""
+          val name = if (idxName >= 0) cursor.getString(idxName).orEmpty() else ""
+          val modified = if (idxMod >= 0 && !cursor.isNull(idxMod)) cursor.getLong(idxMod) else 0L
+          val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L
+          if (docId.isBlank() || !name.lowercase(Locale.US).endsWith(".apk")) continue
+          val fp = buildZipEntryFingerprint(docId, modified, size)
+          if (!ignoreProcessed && isZipProcessed(context, fp)) continue
+          apks.add(
+            ZipDocEntry(
+              docId = docId,
+              parentDocId = builtDirId,
+              displayName = name,
+              lastModified = modified,
+              sizeBytes = size,
+              docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId),
+              parentDocUri = builtParentUri,
+            ),
+          )
+        }
+      }
+    }
+    return apks.sortedByDescending { it.lastModified }
   }
 
   private fun resolveOrCreateMoveDestDir(

@@ -1,12 +1,27 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Settings
@@ -17,11 +32,14 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,7 +53,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.engine.TermuxApkBuilder
 import com.example.widget.WidgetSyncEngine
 
 private enum class AssistantTab(val label: String) {
@@ -49,6 +70,16 @@ fun MainScreen(viewModel: ZipAppViewModel) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val snackbarHostState = remember { SnackbarHostState() }
   var currentTab by rememberSaveable { mutableStateOf(AssistantTab.BUILDS) }
+
+  val termuxPermissionLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+      if (granted) {
+        viewModel.emitMessage("Termux command permission granted")
+        viewModel.dismissTermuxPrompt()
+      } else {
+        viewModel.emitMessage("Termux permission denied — copy the command below into Termux instead")
+      }
+    }
 
   BackHandler(enabled = currentTab != AssistantTab.BUILDS) {
     currentTab = AssistantTab.BUILDS
@@ -112,6 +143,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onDismissInstallConfirmation = viewModel::dismissInstallConfirmation,
             onScanExportFolderNow = { viewModel.scanExportFolderNow(forceRescan = true) },
+            onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
+            onOpenTermux = viewModel::openTermuxApp,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
           )
@@ -134,6 +167,11 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSelectMoveDestFolder = viewModel::selectMoveDestFolder,
             onClearMoveDestFolder = viewModel::clearMoveDestFolder,
             onScanExportFolderNow = { viewModel.scanExportFolderNow(forceRescan = true) },
+            onSetAutoBuildSourceZips = viewModel::setAutoBuildSourceZips,
+            onSetTermuxBuildVariant = viewModel::setTermuxBuildVariant,
+            onOpenTermux = viewModel::openTermuxApp,
+            onShareTermuxScript = viewModel::shareTermuxBuildScript,
+            onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
@@ -148,9 +186,17 @@ fun MainScreen(viewModel: ZipAppViewModel) {
 
     state.pendingSignatureMismatch?.let { mismatch ->
       val isSelf = mismatch.packageName == context.packageName
+      val switchTargetLabel =
+        mismatch.variantSwitchTarget?.replaceFirstChar { it.uppercase() }
       val keySummary =
         if (mismatch.installedCertPrefix.isNotBlank() && mismatch.apkCertPrefix.isNotBlank()) {
           "\n\nInstalled key: ${mismatch.installedCertPrefix}\nNew APK key: ${mismatch.apkCertPrefix}"
+        } else {
+          ""
+        }
+      val retryNote =
+        if (mismatch.previousAttemptFailed) {
+          "\n\nA previous uninstall/reinstall attempt still collided (often caused by another user/Work Profile copy, or switching between Debug and Release builds). Check App Info or switch build variant."
         } else {
           ""
         }
@@ -158,20 +204,47 @@ fun MainScreen(viewModel: ZipAppViewModel) {
         if (isSelf) {
           "\n\nNote: This is Archive Watcher itself. Android stops this app and clears its data on uninstall, so copy your GitHub token first and reinstall the new APK manually."
         } else {
-          "\n\nAndroid requires uninstalling the old copy once to switch signing keys (its old app data will be cleared). Afterward, Archive Watcher will install the new APK automatically. If the new APK key keeps changing on every build, pin a fixed keystore in that repo's CI workflow."
+          "\n\nAndroid requires uninstalling the old copy once to switch signing keys (its old app data will be cleared). Afterward, Archive Watcher will install the new APK automatically."
         }
       AlertDialog(
         onDismissRequest = viewModel::dismissSignatureMismatch,
         title = { Text("Different Signing Key") },
         text = {
-          Text(
-            "${mismatch.repoSlug} (${mismatch.packageName}) is currently installed with a different signing certificate.$keySummary$selfWarning",
-          )
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              "${mismatch.repoSlug} (${mismatch.packageName}) is currently installed with a different signing certificate.$keySummary$retryNote$selfWarning",
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            if (!isSelf && (switchTargetLabel != null || mismatch.previousAttemptFailed)) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                if (switchTargetLabel != null) {
+                  OutlinedButton(
+                    onClick = viewModel::switchVariantFromMismatch,
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("signature_mismatch_switch_variant_button"),
+                  ) {
+                    Text("Switch to $switchTargetLabel", maxLines = 1)
+                  }
+                }
+                OutlinedButton(
+                  onClick = viewModel::openMismatchAppInfo,
+                  modifier = Modifier.weight(1f).height(48.dp).testTag("signature_mismatch_app_info_button"),
+                ) {
+                  Text("App Info", maxLines = 1)
+                }
+              }
+            }
+          }
         },
         dismissButton = {
           TextButton(
             onClick = viewModel::dismissSignatureMismatch,
-            modifier = Modifier.testTag("signature_mismatch_cancel_button"),
+            modifier = Modifier.height(48.dp).testTag("signature_mismatch_cancel_button"),
           ) {
             Text("Cancel")
           }
@@ -179,9 +252,85 @@ fun MainScreen(viewModel: ZipAppViewModel) {
         confirmButton = {
           Button(
             onClick = viewModel::confirmUninstallAndReinstall,
-            modifier = Modifier.testTag("signature_mismatch_uninstall_button"),
+            modifier = Modifier.height(48.dp).testTag("signature_mismatch_uninstall_button"),
           ) {
             Text(if (isSelf) "Uninstall" else "Uninstall & Reinstall")
+          }
+        },
+      )
+    }
+
+    state.pendingTermuxPrompt?.let { prompt ->
+      AlertDialog(
+        onDismissRequest = viewModel::dismissTermuxPrompt,
+        title = { Text(prompt.title) },
+        text = {
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Text(
+              text = prompt.message,
+              style = MaterialTheme.typography.bodyMedium,
+            )
+            Surface(
+              modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
+              shape = MaterialTheme.shapes.small,
+              color = MaterialTheme.colorScheme.surfaceVariant,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+              Text(
+                text = prompt.command,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier =
+                  Modifier
+                    .padding(10.dp)
+                    .horizontalScroll(rememberScrollState()),
+              )
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              OutlinedButton(
+                onClick = {
+                  val mgr = context.getSystemService(ClipboardManager::class.java)
+                  mgr?.setPrimaryClip(ClipData.newPlainText("Termux build command", prompt.command))
+                  viewModel.emitMessage("Copied Termux build command")
+                },
+                modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_copy_button"),
+              ) {
+                Text("Copy Cmd", maxLines = 1)
+              }
+              if (prompt.needsPermissionRequest) {
+                OutlinedButton(
+                  onClick = { termuxPermissionLauncher.launch(TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
+                  modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_permission_button"),
+                ) {
+                  Text("Allow", maxLines = 1)
+                }
+              }
+            }
+          }
+        },
+        dismissButton = {
+          TextButton(
+            onClick = viewModel::dismissTermuxPrompt,
+            modifier = Modifier.height(48.dp).testTag("termux_prompt_close_button"),
+          ) {
+            Text("Close")
+          }
+        },
+        confirmButton = {
+          Button(
+            onClick = {
+              viewModel.dismissTermuxPrompt()
+              viewModel.openTermuxApp()
+            },
+            modifier = Modifier.height(48.dp).testTag("termux_prompt_open_button"),
+          ) {
+            Text("Open Termux", maxLines = 1)
           }
         },
       )

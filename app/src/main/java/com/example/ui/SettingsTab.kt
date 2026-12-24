@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.appwidget.AppWidgetManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
@@ -27,6 +29,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileOpen
@@ -41,6 +44,7 @@ import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Widgets
@@ -71,6 +75,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
+import com.example.engine.TermuxApkBuilder
 import com.example.ui.theme.LocalStatusColors
 import com.example.widget.BuildProgressGlanceWidgetReceiver
 import com.example.widget.WidgetNotificationHelper
@@ -81,6 +86,7 @@ private const val GITHUB_CREATE_TOKEN_URL =
 
 private val POLL_OPTIONS = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
 private val VARIANT_OPTIONS = listOf("" to "Auto", "debug" to "Debug", "release" to "Release")
+private val TERMUX_VARIANTS = listOf("debug" to "Debug", "release" to "Release")
 
 @Composable
 fun SettingsTab(
@@ -100,6 +106,11 @@ fun SettingsTab(
   onSelectMoveDestFolder: (Uri) -> Unit,
   onClearMoveDestFolder: () -> Unit,
   onScanExportFolderNow: () -> Unit,
+  onSetAutoBuildSourceZips: (Boolean) -> Unit,
+  onSetTermuxBuildVariant: (String) -> Unit,
+  onOpenTermux: () -> Unit,
+  onShareTermuxScript: () -> Unit,
+  onExtractAndBuildZip: (Uri) -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
@@ -126,6 +137,13 @@ fun SettingsTab(
       }
     }
 
+  val pickBuildZipLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        onExtractAndBuildZip(uri)
+      }
+    }
+
   val exportFolderLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
       if (uri != null) {
@@ -141,7 +159,7 @@ fun SettingsTab(
     }
 
   val notifLauncher =
-    rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
+    rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
       hasNotifPerm = granted || WidgetNotificationHelper.hasPermission(context)
       onMessage(
         if (granted) "Notifications enabled"
@@ -586,6 +604,143 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.testTag("export_folder_scan_status"),
               )
+            }
+          }
+        }
+      }
+    }
+
+    // Termux Auto-Build (Source .zips) Card
+    item {
+      val termuxCfg = state.termuxConfig
+      val statusLine =
+        when {
+          !termuxCfg.isTermuxInstalled -> "Termux not installed · install Termux to auto-build source .zips"
+          !termuxCfg.hasRunCommandPermission -> "Termux installed · RUN_COMMAND permission pending"
+          else -> "Termux ready · reuses persistent keystore (~/.archivewatcher)"
+        }
+      Surface(
+        modifier = Modifier.fillMaxWidth().testTag("termux_settings_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Terminal,
+              contentDescription = null,
+              tint =
+                if (termuxCfg.isTermuxInstalled) MaterialTheme.colorScheme.primary
+                else statusColors.warning,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "Termux Auto-Build (Source .zips)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = statusLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "Auto-build source .zips in Termux",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.weight(1f),
+            )
+            Switch(
+              checked = termuxCfg.autoBuildSourceZipsEnabled,
+              onCheckedChange = onSetAutoBuildSourceZips,
+              modifier = Modifier.testTag("termux_auto_build_toggle"),
+            )
+          }
+
+          Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "BUILD:",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TERMUX_VARIANTS.forEach { (value, label) ->
+              FilterChip(
+                selected = termuxCfg.buildVariant == value,
+                onClick = { onSetTermuxBuildVariant(value) },
+                label = { Text(label) },
+                modifier = Modifier.testTag("termux_variant_$value"),
+              )
+            }
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(
+              onClick = {
+                pickBuildZipLauncher.launch(
+                  arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*"),
+                )
+              },
+              enabled = !state.isExtractingPickedZip,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("termux_pick_zip_button"),
+            ) {
+              if (state.isExtractingPickedZip) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Extracting…", maxLines = 1)
+              } else {
+                Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Extract & Build .zip", maxLines = 1)
+              }
+            }
+            OutlinedButton(
+              onClick = onOpenTermux,
+              modifier = Modifier.height(48.dp).testTag("open_termux_button"),
+            ) {
+              Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Termux", maxLines = 1)
+            }
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+              onClick = {
+                val setupCmd = TermuxApkBuilder.buildSetupCommand()
+                val mgr = context.getSystemService(ClipboardManager::class.java)
+                mgr?.setPrimaryClip(ClipData.newPlainText("Termux setup command", setupCmd))
+                onMessage("Copied Termux setup command — paste into Termux once")
+              },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("copy_termux_setup_button"),
+            ) {
+              Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Copy Setup Cmd", maxLines = 1)
+            }
+            OutlinedButton(
+              onClick = onShareTermuxScript,
+              modifier = Modifier.weight(1f).height(48.dp).testTag("share_termux_script_button"),
+            ) {
+              Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Share Script", maxLines = 1)
             }
           }
         }

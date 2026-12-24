@@ -2,6 +2,8 @@ package com.example.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -39,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,11 +73,20 @@ fun BuildsTab(
   onOpenInstallPermission: () -> Unit,
   onDismissInstallConfirmation: () -> Unit,
   onScanExportFolderNow: () -> Unit,
+  onExtractAndBuildZip: (Uri) -> Unit,
+  onOpenTermux: () -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
+
+  val pickZipLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+      if (uri != null) {
+        onExtractAndBuildZip(uri)
+      }
+    }
 
   val trackedSet =
     remember(state.widgetConfig.trackedRepos) {
@@ -147,18 +160,41 @@ fun BuildsTab(
           )
         }
 
-        FilledTonalButton(
-          onClick = onSyncNow,
-          enabled = !state.widgetSnapshot.isSyncing,
-          modifier = Modifier.height(48.dp).testTag("sync_builds_button"),
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          if (state.widgetSnapshot.isSyncing) {
-            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-          } else {
-            Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+          OutlinedButton(
+            onClick = {
+              pickZipLauncher.launch(
+                arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*"),
+              )
+            },
+            enabled = !state.isExtractingPickedZip,
+            modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
+          ) {
+            if (state.isExtractingPickedZip) {
+              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+              Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Build .zip", maxLines = 1)
           }
-          Spacer(modifier = Modifier.width(6.dp))
-          Text("Sync", maxLines = 1)
+
+          FilledTonalButton(
+            onClick = onSyncNow,
+            enabled = !state.widgetSnapshot.isSyncing,
+            modifier = Modifier.height(48.dp).testTag("sync_builds_button"),
+          ) {
+            if (state.widgetSnapshot.isSyncing) {
+              CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+            } else {
+              Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Sync", maxLines = 1)
+          }
         }
       }
     }
@@ -333,6 +369,56 @@ fun BuildsTab(
               } else {
                 Text("Scan .zip", maxLines = 1)
               }
+            }
+          }
+        }
+      }
+    }
+
+    // Recent Termux Build Status Card (when at least one Termux build has been triggered)
+    state.termuxRecentJobs.firstOrNull()?.let { latestJob ->
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth().testTag("builds_termux_job_card"),
+          shape = MaterialTheme.shapes.large,
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Terminal,
+              contentDescription = null,
+              tint = statusColors.active,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "Termux · ${latestJob.projectName} (${latestJob.variant})",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              val whenText =
+                if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
+                else ""
+              Text(
+                text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            OutlinedButton(
+              onClick = onOpenTermux,
+              modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+            ) {
+              Text("Termux", maxLines = 1)
             }
           }
         }

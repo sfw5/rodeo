@@ -292,23 +292,31 @@ object ApkPackageInstaller {
     }
   }
 
-  private fun extractSigningCertDigests(info: PackageInfo?): Set<String> {
-    if (info == null) return emptySet()
-    val sigs = mutableListOf<android.content.pm.Signature>()
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      val signingInfo = info.signingInfo
-      if (signingInfo != null) {
-        signingInfo.apkContentsSigners?.let { sigs.addAll(it) }
-        if (!signingInfo.hasMultipleSigners()) {
-          signingInfo.signingCertificateHistory?.let { sigs.addAll(it) }
-        }
-      }
+  internal data class SigningDigestSet(
+    val current: Set<String>,
+    val history: Set<String> = emptySet(),
+  ) {
+    val all: Set<String> get() = current + history
+  }
+
+  internal fun areSigningDigestSetsCompatible(
+    installed: SigningDigestSet,
+    archive: SigningDigestSet,
+  ): Boolean {
+    if (installed.current.isEmpty() || archive.current.isEmpty()) return true
+    if (installed.current == archive.current) return true
+    if (installed.current.size == archive.current.size && installed.current.intersect(archive.current).isNotEmpty()) {
+      return true
     }
-    if (sigs.isEmpty()) {
-      @Suppress("DEPRECATION")
-      info.signatures?.let { sigs.addAll(it) }
+    // APK Signature Scheme v3 key rotation: installed key must appear in new APK's certificate history
+    if (installed.current.size == 1 && archive.history.containsAll(installed.current)) {
+      return true
     }
-    if (sigs.isEmpty()) return emptySet()
+    return false
+  }
+
+  private fun signaturesToDigests(sigs: Array<out android.content.pm.Signature>?): Set<String> {
+    if (sigs.isNullOrEmpty()) return emptySet()
     return sigs.mapNotNull { sig ->
       runCatching {
         val md = MessageDigest.getInstance("SHA-256")
@@ -317,7 +325,30 @@ object ApkPackageInstaller {
     }.toSet()
   }
 
-  private fun loadSigningCertDigestsForArchive(pm: PackageManager, apkFile: File): Set<String> {
+  private fun extractSigningDigestSet(info: PackageInfo?): SigningDigestSet {
+    if (info == null) return SigningDigestSet(emptySet())
+    val current = linkedSetOf<String>()
+    val history = linkedSetOf<String>()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val signingInfo = info.signingInfo
+      if (signingInfo != null) {
+        current.addAll(signaturesToDigests(signingInfo.apkContentsSigners))
+        if (!signingInfo.hasMultipleSigners()) {
+          history.addAll(signaturesToDigests(signingInfo.signingCertificateHistory))
+        }
+      }
+    }
+    if (current.isEmpty()) {
+      @Suppress("DEPRECATION")
+      current.addAll(signaturesToDigests(info.signatures))
+    }
+    if (history.isEmpty() && current.isNotEmpty()) {
+      history.addAll(current)
+    }
+    return SigningDigestSet(current = current, history = history)
+  }
+
+  private fun loadSigningDigestsForArchive(pm: PackageManager, apkFile: File): SigningDigestSet {
     val flags =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         PackageManager.GET_SIGNING_CERTIFICATES.toLong()
@@ -334,11 +365,10 @@ object ApkPackageInstaller {
           pm.getPackageArchiveInfo(apkFile.absolutePath, flags.toInt())
         }
       }.getOrNull()
-    val digests = extractSigningCertDigests(archiveInfo)
-    if (digests.isNotEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-      return digests
+    val primary = extractSigningDigestSet(archiveInfo)
+    if (primary.current.isNotEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      return primary
     }
-    // Fallback for APKs where GET_SIGNING_CERTIFICATES returns empty SigningInfo
     @Suppress("DEPRECATION")
     val legacyInfo =
       runCatching {
@@ -351,10 +381,10 @@ object ApkPackageInstaller {
           pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNATURES)
         }
       }.getOrNull()
-    return extractSigningCertDigests(legacyInfo)
+    return extractSigningDigestSet(legacyInfo)
   }
 
-  private fun loadSigningCertDigestsForInstalled(pm: PackageManager, pkgName: String): Set<String> {
+  private fun loadSigningDigestsForInstalled(pm: PackageManager, pkgName: String): SigningDigestSet {
     val flags =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         PackageManager.GET_SIGNING_CERTIFICATES.toLong()
@@ -371,9 +401,9 @@ object ApkPackageInstaller {
           pm.getPackageInfo(pkgName, flags.toInt())
         }
       }.getOrNull()
-    val digests = extractSigningCertDigests(info)
-    if (digests.isNotEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-      return digests
+    val primary = extractSigningDigestSet(info)
+    if (primary.current.isNotEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+      return primary
     }
     @Suppress("DEPRECATION")
     val legacyInfo =
@@ -387,7 +417,7 @@ object ApkPackageInstaller {
           pm.getPackageInfo(pkgName, PackageManager.GET_SIGNATURES)
         }
       }.getOrNull()
-    return extractSigningCertDigests(legacyInfo)
+    return extractSigningDigestSet(legacyInfo)
   }
 
   fun checkInstallCompatibility(context: Context, apkFile: File): InstallCompatibility {
@@ -415,11 +445,11 @@ object ApkPackageInstaller {
         }
       }.getOrNull() ?: return InstallCompatibility.Compatible
 
-    val installedSigs = loadSigningCertDigestsForInstalled(pm, pkgName)
-    val archiveSigs = loadSigningCertDigestsForArchive(pm, apkFile)
-    if (installedSigs.isNotEmpty() && archiveSigs.isNotEmpty() && installedSigs.intersect(archiveSigs).isEmpty()) {
-      val installedPrefix = shortCertFingerprint(installedSigs.firstOrNull())
-      val apkPrefix = shortCertFingerprint(archiveSigs.firstOrNull())
+    val installedSigs = loadSigningDigestsForInstalled(pm, pkgName)
+    val archiveSigs = loadSigningDigestsForArchive(pm, apkFile)
+    if (!areSigningDigestSetsCompatible(installedSigs, archiveSigs)) {
+      val installedPrefix = shortCertFingerprint(installedSigs.current.firstOrNull())
+      val apkPrefix = shortCertFingerprint(archiveSigs.current.firstOrNull())
       val fpDetail =
         if (installedPrefix.isNotBlank() && apkPrefix.isNotBlank()) {
           " (installed $installedPrefix vs APK $apkPrefix)"
@@ -662,7 +692,10 @@ object ApkPackageInstaller {
     }
 
     when (val compat = checkInstallCompatibility(context, apkFile)) {
-      is InstallCompatibility.SignatureMismatch ->
+      is InstallCompatibility.SignatureMismatch -> {
+        abandonStaleSessionsForPackage(context.applicationContext.packageManager.packageInstaller, compat.packageName)
+        lastSessionApkPath = ""
+        lastSessionCommittedAtMs = 0L
         return InstallLaunchResult.SignatureMismatch(
           packageName = compat.packageName,
           apkFile = apkFile,
@@ -671,6 +704,7 @@ object ApkPackageInstaller {
           apkCertPrefix = compat.apkCertPrefix,
           message = compat.message,
         )
+      }
       is InstallCompatibility.VersionDowngrade -> return InstallLaunchResult.Error(compat.message)
       InstallCompatibility.Compatible -> Unit
     }

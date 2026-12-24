@@ -109,7 +109,9 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
         val resolvedPkg =
           (compat as? InstallCompatibility.SignatureMismatch)?.packageName
             ?: pkgName.ifBlank { apkFile?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }.orEmpty() }
-        if (isSigConflict && apkFile != null && resolvedPkg.isNotBlank()) {
+        val stillInstalled =
+          resolvedPkg.isNotBlank() && ApkPackageInstaller.getInstalledAppInfo(appCtx, resolvedPkg) != null
+        if (isSigConflict && apkFile != null && stillInstalled) {
           WidgetSyncEngine.notifySignatureMismatch(
             repoSlug = repoLabel,
             packageName = resolvedPkg,

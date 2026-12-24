@@ -2,12 +2,17 @@ package com.example.ui
 
 import android.app.Application
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.ApkPackageInstaller
 import com.example.engine.ExportFolderConfig
 import com.example.engine.ExportFolderWatcher
 import com.example.engine.InstallLaunchResult
+import com.example.engine.TermuxApkBuilder
+import com.example.engine.TermuxBuildJob
+import com.example.engine.TermuxConfig
+import com.example.engine.TermuxLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
@@ -22,6 +27,8 @@ import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
 import com.example.widget.WidgetSyncService
 import java.io.File
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,6 +39,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SignatureMismatchPrompt(
   val repoSlug: String,
@@ -40,6 +48,15 @@ data class SignatureMismatchPrompt(
   val installedCertPrefix: String,
   val apkCertPrefix: String,
   val message: String,
+  val variantSwitchTarget: String? = null,
+  val previousAttemptFailed: Boolean = false,
+)
+
+data class TermuxFallbackPrompt(
+  val title: String,
+  val message: String,
+  val command: String,
+  val needsPermissionRequest: Boolean = false,
 )
 
 data class ZipUiState(
@@ -58,6 +75,10 @@ data class ZipUiState(
   val exportFolderConfig: ExportFolderConfig = ExportFolderConfig(),
   val isScanningExportFolder: Boolean = false,
   val lastExportScanStatus: String? = null,
+  val termuxConfig: TermuxConfig = TermuxConfig(),
+  val termuxRecentJobs: List<TermuxBuildJob> = emptyList(),
+  val isExtractingPickedZip: Boolean = false,
+  val pendingTermuxPrompt: TermuxFallbackPrompt? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -73,12 +94,35 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingInstallAfterPermission: File? = null
   private var pendingReinstallAfterUninstall: SignatureMismatchPrompt? = null
   private val pendingInstallQueue = ArrayDeque<File>()
+  private val suppressedAutoMismatchKeys = mutableSetOf<String>()
+  private val attemptedReinstallKeys = mutableSetOf<String>()
+  private var activeInstallApkPath: String = ""
   private var isInstallerSessionOpen = false
   private var pendingSyncOnOpen = true
   private var lastAutoSyncStartedAtMs = 0L
   private var isAutoRefreshInFlight = false
   private var isAppInForeground = false
   private var foregroundLiveSyncJob: Job? = null
+
+  private fun mismatchKey(packageName: String, apkFile: File): String {
+    val sha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty().ifBlank { apkFile.absolutePath }
+    return "${packageName.trim().lowercase(Locale.US)}:$sha"
+  }
+
+  private fun resolveVariantSwitchTarget(repoSlug: String, apkFile: File): String? {
+    val tracked = _uiState.value.widgetConfig.trackedRepos
+    if (tracked.none { it.equals(repoSlug, ignoreCase = true) }) return null
+    val repoItem =
+      _uiState.value.widgetSnapshot.repos.firstOrNull { it.repoSlug.equals(repoSlug, ignoreCase = true) }
+    val apkVariant =
+      WidgetSyncEngine.extractArtifactVariant(apkFile.name)
+        .ifBlank { WidgetSyncEngine.extractArtifactVariant(repoItem?.assetName.orEmpty()) }
+    return when (apkVariant) {
+      "debug" -> "release"
+      "release" -> "debug"
+      else -> null
+    }
+  }
 
   private fun savePendingReinstall(prompt: SignatureMismatchPrompt?) {
     val prefs = appContext.getSharedPreferences(PENDING_REINSTALL_PREFS, android.content.Context.MODE_PRIVATE)
@@ -151,12 +195,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           is AssistantEvent.ReadyForAutoInstall -> {
             refreshLocalStorage()
             if (event.forceInstall || _uiState.value.widgetConfig.autoInstallEnabled) {
-              enqueueOrLaunchInstall(File(event.apkPath), fromAutoTrigger = true)
+              enqueueOrLaunchInstall(File(event.apkPath), fromAutoTrigger = !event.forceInstall)
             }
           }
 
           is AssistantEvent.PackageInstalled -> {
             isInstallerSessionOpen = false
+            activeInstallApkPath = ""
             val confirmation =
               InstallConfirmation(
                 repoSlug = event.repoSlug,
@@ -179,26 +224,38 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
           is AssistantEvent.InstallNotCompleted -> {
             isInstallerSessionOpen = false
+            activeInstallApkPath = ""
             emitMessage(event.message)
             launchNextQueuedInstall(_uiState.value.widgetSnapshot)
           }
 
           is AssistantEvent.InstallSignatureMismatch -> {
             isInstallerSessionOpen = false
+            activeInstallApkPath = ""
             val file = File(event.apkPath)
             if (file.exists()) {
-              _uiState.update {
-                it.copy(
-                  pendingSignatureMismatch =
-                    SignatureMismatchPrompt(
-                      repoSlug = event.repoSlug,
-                      packageName = event.packageName,
-                      apkFile = file,
-                      installedCertPrefix = event.installedCertPrefix,
-                      apkCertPrefix = event.apkCertPrefix,
-                      message = event.message,
-                    ),
-                )
+              val key = mismatchKey(event.packageName, file)
+              if (key in suppressedAutoMismatchKeys || _uiState.value.pendingSignatureMismatch != null) {
+                emitMessage(event.message)
+              } else {
+                suppressedAutoMismatchKeys.add(key)
+                val prevFailed = key in attemptedReinstallKeys
+                val switchTarget = resolveVariantSwitchTarget(event.repoSlug, file)
+                _uiState.update {
+                  it.copy(
+                    pendingSignatureMismatch =
+                      SignatureMismatchPrompt(
+                        repoSlug = event.repoSlug,
+                        packageName = event.packageName,
+                        apkFile = file,
+                        installedCertPrefix = event.installedCertPrefix,
+                        apkCertPrefix = event.apkCertPrefix,
+                        message = event.message,
+                        variantSwitchTarget = switchTarget,
+                        previousAttemptFailed = prevFailed,
+                      ),
+                  )
+                }
               }
             } else {
               emitMessage(event.message)
@@ -216,6 +273,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
       canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
       exportFolderConfig = ExportFolderWatcher.loadConfig(appContext),
+      termuxConfig = TermuxApkBuilder.loadConfig(appContext),
+      termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
     )
   }
 
@@ -261,7 +320,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             }
           }
           val expCfg = _uiState.value.exportFolderConfig
-          if (expCfg.treeUri.isNotBlank() && expCfg.autoInstallEnabled && !isInstallerSessionOpen) {
+          if (
+            expCfg.treeUri.isNotBlank() &&
+            expCfg.autoInstallEnabled &&
+            !isInstallerSessionOpen &&
+            _uiState.value.pendingSignatureMismatch == null
+          ) {
             scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
           }
         }
@@ -271,7 +335,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun onAppResumed() {
     val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
     val returningFromInstaller = isInstallerSessionOpen
-    isInstallerSessionOpen = false
+    val pendingUninstallReinstall = consumePendingReinstall()
+    val pending = pendingInstallAfterPermission
+    val hasResumeInstallWork = pendingUninstallReinstall != null || (canInstallNow && pending != null)
+    // Keep session flag active while verifying uninstall or launching pending permission install
+    isInstallerSessionOpen = hasResumeInstallWork
+    if (!hasResumeInstallWork) {
+      activeInstallApkPath = ""
+    }
+
     val loadedExportCfg = ExportFolderWatcher.loadConfig(appContext)
     _uiState.update {
       it.copy(
@@ -280,51 +352,63 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
         canInstallPackages = canInstallNow,
         exportFolderConfig = loadedExportCfg,
+        termuxConfig = TermuxApkBuilder.loadConfig(appContext),
+        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
       )
     }
     refreshLocalStorage()
     WidgetPeriodicSyncJobService.ensureScheduled(appContext)
 
     var launchedFreshInstall = false
-    val pendingUninstallReinstall = consumePendingReinstall()
     if (pendingUninstallReinstall != null) {
       launchedFreshInstall = true
+      val key = mismatchKey(pendingUninstallReinstall.packageName, pendingUninstallReinstall.apkFile)
+      suppressedAutoMismatchKeys.add(key)
+      attemptedReinstallKeys.add(key)
       viewModelScope.launch {
-        val removed =
-          kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val compatReady =
+          withContext(Dispatchers.IO) {
             var stillInstalled =
               ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
             var attempts = 0
-            while (stillInstalled && attempts < 10) {
+            while (stillInstalled && attempts < 20) {
               delay(250L)
               stillInstalled =
                 ApkPackageInstaller.getInstalledAppInfo(appContext, pendingUninstallReinstall.packageName) != null
               attempts++
             }
-            !stillInstalled
+            if (stillInstalled) return@withContext false
+            // Allow PackageManagerService brief settle window after package removal before ACTION_VIEW
+            delay(350L)
+            ApkPackageInstaller.checkInstallCompatibility(appContext, pendingUninstallReinstall.apkFile) is
+              com.example.engine.InstallCompatibility.Compatible
           }
-        if (removed) {
+        if (compatReady) {
           if (pendingUninstallReinstall.apkFile.exists()) {
             emitMessage("Old app removed — reinstalling ${pendingUninstallReinstall.repoSlug}…")
             installApkFile(
               apkFile = pendingUninstallReinstall.apkFile,
+              fromAutoTrigger = false,
               forceViewIntent = true,
               isReinstall = true,
             )
           } else {
+            isInstallerSessionOpen = false
+            activeInstallApkPath = ""
             emitMessage("APK file missing — tap Sync to download again")
           }
         } else {
-          emitMessage("Uninstall wasn't completed for ${pendingUninstallReinstall.repoSlug} — uninstall it first, then tap Install")
+          isInstallerSessionOpen = false
+          activeInstallApkPath = ""
+          emitMessage("Uninstall wasn't completed for ${pendingUninstallReinstall.repoSlug} — uninstall old copy first, then tap Install")
         }
       }
     }
 
-    val pending = pendingInstallAfterPermission
     if (canInstallNow && pending != null) {
       pendingInstallAfterPermission = null
       launchedFreshInstall = true
-      enqueueOrLaunchInstall(pending)
+      enqueueOrLaunchInstall(pending, fromAutoTrigger = false)
     }
 
     val now = System.currentTimeMillis()
@@ -353,7 +437,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
         }
         val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(appContext)
-        if (!launchedFreshInstall) {
+        if (!launchedFreshInstall && !isInstallerSessionOpen) {
           launchNextQueuedInstall(reconciled)
         }
         if (shouldStartSync) {
@@ -373,7 +457,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           !returningFromInstaller &&
           loadedExportCfg.treeUri.isNotBlank() &&
           loadedExportCfg.autoInstallEnabled &&
-          !isInstallerSessionOpen
+          !isInstallerSessionOpen &&
+          _uiState.value.pendingSignatureMismatch == null
         ) {
           scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
         }
@@ -399,7 +484,34 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private fun enqueueOrLaunchInstall(apkFile: File, fromAutoTrigger: Boolean = false) {
     if (!apkFile.exists()) return
+    val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, apkFile)
+    if (pkgInfo != null) {
+      val apkSha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
+      val alreadyInstalled =
+        ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+          context = appContext,
+          packageName = pkgInfo.packageName,
+          requiredVersionCode = pkgInfo.versionCode,
+          requiredVersionName = pkgInfo.versionName,
+          stagedApkSha256 = apkSha,
+          stagedApkFile = apkFile,
+        )
+      if (alreadyInstalled) {
+        viewModelScope.launch { WidgetSyncEngine.reconcileWithDevicePackages(appContext) }
+        return
+      }
+      val mKey = mismatchKey(pkgInfo.packageName, apkFile)
+      if (fromAutoTrigger) {
+        if (_uiState.value.pendingSignatureMismatch != null || mKey in suppressedAutoMismatchKeys) {
+          return
+        }
+      } else {
+        suppressedAutoMismatchKeys.remove(mKey)
+      }
+    }
+
     if (isInstallerSessionOpen) {
+      if (apkFile.absolutePath == activeInstallApkPath) return
       if (pendingInstallQueue.none { it.absolutePath == apkFile.absolutePath }) {
         pendingInstallQueue.addLast(apkFile)
       }
@@ -409,7 +521,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   private fun launchNextQueuedInstall(snapshot: WidgetSnapshot) {
-    if (isInstallerSessionOpen) return
+    if (isInstallerSessionOpen || _uiState.value.pendingSignatureMismatch != null) return
     val installedStagedPaths =
       snapshot.repos
         .filter { it.isEffectivelyInstalled && it.stagedApkPath.isNotBlank() }
@@ -418,10 +530,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
     while (pendingInstallQueue.isNotEmpty()) {
       val next = pendingInstallQueue.removeFirst()
-      if (next.exists() && next.absolutePath !in installedStagedPaths) {
-        installApkFile(next)
-        return
+      if (!next.exists() || next.absolutePath in installedStagedPaths) continue
+      val pkgInfo = ApkPackageInstaller.inspectApkPackage(appContext, next)
+      if (pkgInfo != null && mismatchKey(pkgInfo.packageName, next) in suppressedAutoMismatchKeys) {
+        continue
       }
+      installApkFile(next, fromAutoTrigger = true)
+      return
     }
   }
 
@@ -431,15 +546,19 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     forceViewIntent: Boolean = false,
     isReinstall: Boolean = false,
   ) {
+    if (isInstallerSessionOpen && activeInstallApkPath == apkFile.absolutePath && !forceViewIntent) {
+      return
+    }
     val matchedRepo =
       _uiState.value.widgetSnapshot.repos.firstOrNull {
         it.stagedApkPath.isNotBlank() && File(it.stagedApkPath).absolutePath == apkFile.absolutePath
       }?.repoSlug.orEmpty()
     val useViewFallback = forceViewIntent || (!fromAutoTrigger && isInstallerSessionOpen)
     isInstallerSessionOpen = true
+    activeInstallApkPath = apkFile.absolutePath
     viewModelScope.launch {
       val result =
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        withContext(Dispatchers.IO) {
           WidgetSyncEngine.recordPendingInstall(appContext, apkFile, isReinstall = isReinstall)
           ApkPackageInstaller.launchPackageInstaller(
             context = appContext,
@@ -459,6 +578,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         InstallLaunchResult.PermissionRequired -> {
           WidgetSyncEngine.clearPendingInstall(appContext)
           isInstallerSessionOpen = false
+          activeInstallApkPath = ""
           pendingInstallAfterPermission = apkFile
           emitMessage("Allow 'Install unknown apps' to install ${apkFile.name}")
           ApkPackageInstaller.openUnknownSourcesSettings(appContext)
@@ -467,24 +587,35 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         is InstallLaunchResult.SignatureMismatch -> {
           WidgetSyncEngine.clearPendingInstall(appContext)
           isInstallerSessionOpen = false
-          _uiState.update {
-            it.copy(
-              pendingSignatureMismatch =
-                SignatureMismatchPrompt(
-                  repoSlug = result.repoLabel,
-                  packageName = result.packageName,
-                  apkFile = result.apkFile,
-                  installedCertPrefix = result.installedCertPrefix,
-                  apkCertPrefix = result.apkCertPrefix,
-                  message = result.message,
-                ),
-            )
+          activeInstallApkPath = ""
+          val key = mismatchKey(result.packageName, result.apkFile)
+          val alreadySuppressed = fromAutoTrigger && key in suppressedAutoMismatchKeys
+          if (!alreadySuppressed) {
+            val prevFailed = key in attemptedReinstallKeys
+            suppressedAutoMismatchKeys.add(key)
+            val switchTarget = resolveVariantSwitchTarget(result.repoLabel, result.apkFile)
+            _uiState.update {
+              it.copy(
+                pendingSignatureMismatch =
+                  SignatureMismatchPrompt(
+                    repoSlug = result.repoLabel,
+                    packageName = result.packageName,
+                    apkFile = result.apkFile,
+                    installedCertPrefix = result.installedCertPrefix,
+                    apkCertPrefix = result.apkCertPrefix,
+                    message = result.message,
+                    variantSwitchTarget = switchTarget,
+                    previousAttemptFailed = prevFailed,
+                  ),
+              )
+            }
           }
         }
 
         is InstallLaunchResult.Error -> {
           WidgetSyncEngine.clearPendingInstall(appContext)
           isInstallerSessionOpen = false
+          activeInstallApkPath = ""
           emitMessage(result.message)
         }
       }
@@ -492,14 +623,39 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun dismissSignatureMismatch() {
+    val prompt = _uiState.value.pendingSignatureMismatch
+    if (prompt != null) {
+      suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
+    }
     _uiState.update { it.copy(pendingSignatureMismatch = null) }
+  }
+
+  fun switchVariantFromMismatch() {
+    val prompt = _uiState.value.pendingSignatureMismatch ?: return
+    val target = prompt.variantSwitchTarget ?: return
+    suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
+    _uiState.update { it.copy(pendingSignatureMismatch = null) }
+    setRepoVariantPreference(prompt.repoSlug, target)
+  }
+
+  fun openMismatchAppInfo() {
+    val prompt = _uiState.value.pendingSignatureMismatch ?: return
+    suppressedAutoMismatchKeys.add(mismatchKey(prompt.packageName, prompt.apkFile))
+    _uiState.update { it.copy(pendingSignatureMismatch = null) }
+    runCatching {
+      appContext.startActivity(ApkPackageInstaller.buildAppDetailsIntent(prompt.packageName, addNewTaskFlag = true))
+    }.onFailure { emitMessage("Open Android Settings → Apps to uninstall ${prompt.packageName}") }
   }
 
   fun confirmUninstallAndReinstall() {
     val prompt = _uiState.value.pendingSignatureMismatch ?: return
+    val key = mismatchKey(prompt.packageName, prompt.apkFile)
+    suppressedAutoMismatchKeys.add(key)
+    attemptedReinstallKeys.add(key)
     _uiState.update { it.copy(pendingSignatureMismatch = null) }
     val isSelf = prompt.packageName == appContext.packageName
     isInstallerSessionOpen = true
+    activeInstallApkPath = prompt.apkFile.absolutePath
     if (!isSelf) {
       pendingReinstallAfterUninstall = prompt
       savePendingReinstall(prompt)
@@ -515,6 +671,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
       .onFailure { err ->
         isInstallerSessionOpen = false
+        activeInstallApkPath = ""
         pendingReinstallAfterUninstall = null
         savePendingReinstall(null)
         emitMessage(err.message ?: "Could not open Android uninstall prompt")
@@ -725,6 +882,221 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun setAutoBuildSourceZips(enabled: Boolean) {
+    val updated = TermuxApkBuilder.setAutoBuildEnabled(appContext, enabled)
+    _uiState.update { it.copy(termuxConfig = updated) }
+    emitMessage(
+      if (enabled) "Auto-build source .zips via Termux enabled"
+      else "Termux auto-build paused",
+    )
+  }
+
+  fun setTermuxBuildVariant(variant: String) {
+    val updated = TermuxApkBuilder.setBuildVariant(appContext, variant)
+    _uiState.update { it.copy(termuxConfig = updated) }
+    emitMessage("Termux APK build variant: ${updated.buildVariant.replaceFirstChar { it.uppercase() }}")
+  }
+
+  fun dismissTermuxPrompt() {
+    _uiState.update { it.copy(pendingTermuxPrompt = null) }
+  }
+
+  fun openTermuxApp() {
+    if (!TermuxApkBuilder.openTermuxApp(appContext)) {
+      emitMessage("Termux (com.termux) is not installed on this device")
+    }
+  }
+
+  fun shareTermuxBuildScript() {
+    TermuxApkBuilder.shareTermuxBuildScript(appContext)
+      .onFailure { emitMessage("Could not share Termux build script: ${it.message}") }
+  }
+
+  fun extractAndBuildPickedZip(uri: Uri) {
+    if (_uiState.value.isExtractingPickedZip) return
+    viewModelScope.launch {
+      _uiState.update { it.copy(isExtractingPickedZip = true) }
+      try {
+        val displayName = resolveDocumentDisplayName(uri).ifBlank { "archive_${System.currentTimeMillis()}.zip" }
+        val containsApk =
+          withContext(Dispatchers.IO) {
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+              ExportFolderWatcher.zipStreamContainsApk(stream)
+            } ?: false
+          }
+
+        if (containsApk) {
+          val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
+          val extracted =
+            engine.extractArchive(
+              sourceUri = uri,
+              zipFileName = displayName,
+              maxExtractSizeMb = 512,
+              safOutputTreeUri = null,
+              namePrefix = "picked_$stem",
+              keepZipInTempFolder = true,
+            )
+          val bestApk = ApkPackageInstaller.pickBestApkFromFiles(extracted.extractedApkPaths.map(::File))
+          refreshLocalStorage()
+          if (bestApk != null) {
+            enqueueOrLaunchInstall(bestApk, fromAutoTrigger = false)
+          } else {
+            emitMessage("No installable APK found inside $displayName")
+          }
+          return@launch
+        }
+
+        val containsGradle =
+          withContext(Dispatchers.IO) {
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+              ZipExtractionEngine.zipStreamContainsGradleProject(stream)
+            } ?: false
+          }
+        if (!containsGradle) {
+          emitMessage("$displayName contains neither an APK nor an Android Gradle project")
+          return@launch
+        }
+
+        val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
+        val extractedSrc =
+          engine.extractSourceProject(
+            sourceUri = uri,
+            zipFileName = displayName,
+            projectStem = stem,
+            maxExtractSizeMb = 512,
+            keepZipInTempFolder = false,
+          )
+        val sharedZipPath =
+          ExportFolderWatcher.copyZipToSharedSourcesForTermux(appContext, uri, displayName)
+            .orEmpty()
+        val exportUri = _uiState.value.exportFolderConfig.treeUri
+        val outputDir = TermuxApkBuilder.resolveOutputBuiltApkDir(exportUri)
+        if (sharedZipPath.isBlank()) {
+          val cmd =
+            TermuxApkBuilder.buildTermuxBuildCommand(
+              inputPath = "/storage/emulated/0/Download/$displayName",
+              outputDir = outputDir,
+              variant = _uiState.value.termuxConfig.buildVariant,
+              returnPackageName = appContext.packageName,
+              projectSlug = extractedSrc.projectName,
+            )
+          _uiState.update {
+            it.copy(
+              pendingTermuxPrompt =
+                TermuxFallbackPrompt(
+                  title = "Extracted ${extractedSrc.projectName}",
+                  message = "Extracted ${extractedSrc.extractedFileCount} source files. Pick your AI Studio Export folder (e.g. Download/ai-studio) in Settings so Termux can read .zip files automatically, or run this command in Termux:",
+                  command = cmd,
+                ),
+            )
+          }
+          return@launch
+        }
+
+        triggerTermuxBuildInternal(
+          projectName = extractedSrc.projectName,
+          zipName = displayName,
+          extractedSourceDir = extractedSrc.extractedProjectDir,
+          sharedInputPath = sharedZipPath,
+          sharedOutputDir = outputDir,
+          fromAutoTrigger = false,
+        )
+      } catch (err: Throwable) {
+        emitMessage("Failed to extract .zip: ${err.message ?: "unknown error"}")
+      } finally {
+        _uiState.update { it.copy(isExtractingPickedZip = false) }
+      }
+    }
+  }
+
+  private fun resolveDocumentDisplayName(uri: Uri): String {
+    if (uri.scheme == "file") return File(uri.path.orEmpty()).name
+    return runCatching {
+      appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+          val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) return@use cursor.getString(idx).orEmpty()
+        }
+        ""
+      }.orEmpty()
+    }.getOrDefault("")
+  }
+
+  private fun triggerTermuxBuildInternal(
+    projectName: String,
+    zipName: String,
+    extractedSourceDir: String,
+    sharedInputPath: String,
+    sharedOutputDir: String,
+    fromAutoTrigger: Boolean,
+  ) {
+    val variant = TermuxApkBuilder.loadConfig(appContext).buildVariant
+    val result =
+      TermuxApkBuilder.launchBuild(
+        context = appContext,
+        projectName = projectName,
+        zipName = zipName,
+        extractedSourceDir = extractedSourceDir,
+        sharedInputPath = sharedInputPath,
+        sharedOutputDir = sharedOutputDir,
+        variant = variant,
+        background = false,
+      )
+    _uiState.update {
+      it.copy(
+        termuxConfig = TermuxApkBuilder.loadConfig(appContext),
+        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
+      )
+    }
+    when (result) {
+      is TermuxLaunchResult.Started -> {
+        emitMessage("Extracted $zipName — building $variant APK in Termux…")
+      }
+      is TermuxLaunchResult.TermuxNotInstalled -> {
+        val msg = "Extracted $zipName, but Termux is not installed. Install Termux or build on GitHub/PC."
+        if (!fromAutoTrigger) {
+          _uiState.update {
+            it.copy(
+              pendingTermuxPrompt =
+                TermuxFallbackPrompt(
+                  title = "Termux Not Installed",
+                  message = msg,
+                  command = result.command,
+                ),
+            )
+          }
+        } else {
+          emitMessage(msg)
+        }
+      }
+      is TermuxLaunchResult.PermissionRequired -> {
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Allow Termux Command Permission",
+                message = "Extracted $zipName! Allow Archive Watcher to run build commands in Termux, or copy and paste the command below.",
+                command = result.command,
+                needsPermissionRequest = TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
+              ),
+          )
+        }
+      }
+      is TermuxLaunchResult.LaunchFailed -> {
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Termux Build Command Ready",
+                message = "Extracted $zipName. ${result.reason}",
+                command = result.fallbackCommand,
+              ),
+          )
+        }
+      }
+    }
+  }
+
   private suspend fun scanExportFolderInternal(
     fromAutoTrigger: Boolean,
     forceRescan: Boolean,
@@ -738,6 +1110,32 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(lastExportScanStatus = err) }
         if (!fromAutoTrigger) emitMessage(err)
         return
+      }
+
+      if (result.sourceProjectsToBuild.isNotEmpty()) {
+        val firstProject = result.sourceProjectsToBuild.first()
+        val movedNote =
+          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
+            " · moved to ${result.moveDestLabel}"
+          } else {
+            ""
+          }
+        val srcNames = result.sourceProjectsToBuild.joinToString(", ") { it.projectName }
+        _uiState.update {
+          it.copy(lastExportScanStatus = "Extracted source project(s)$movedNote · building in Termux: $srcNames")
+        }
+        if (firstProject.sharedZipPath.isNotBlank()) {
+          triggerTermuxBuildInternal(
+            projectName = firstProject.projectName,
+            zipName = firstProject.zipName,
+            extractedSourceDir = firstProject.extractedProjectDir,
+            sharedInputPath = firstProject.sharedZipPath,
+            sharedOutputDir = firstProject.sharedOutputDir,
+            fromAutoTrigger = fromAutoTrigger,
+          )
+        } else {
+          emitMessage("Extracted ${firstProject.zipName} (use a Downloads/Internal Storage folder for Termux builds)")
+        }
       }
 
       if (result.readyToInstall.isNotEmpty()) {
@@ -759,7 +1157,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         } else {
           emitMessage(statusMsg)
         }
-      } else {
+      } else if (result.sourceProjectsToBuild.isEmpty()) {
         val movedNote =
           if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
             " · moved ${result.movedZipCount} to ${result.moveDestLabel}"
