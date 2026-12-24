@@ -439,12 +439,7 @@ object TermuxApkBuilder {
   }
 
   fun resolveOutputBuiltApkDir(exportTreeUri: String): String {
-    val exportPath = resolveSharedStoragePathFromTreeUri(exportTreeUri)
-    return if (!exportPath.isNullOrBlank()) {
-      "${exportPath.trimEnd('/')}/$BUILT_APK_SUBFOLDER"
-    } else {
-      "/storage/emulated/0/Download/$BUILT_APK_SUBFOLDER"
-    }
+    return "${resolveExportTargetDir(exportTreeUri).trimEnd('/')}/$BUILT_APK_SUBFOLDER"
   }
 
   /**
@@ -694,9 +689,9 @@ object TermuxApkBuilder {
       ${buildBumpVersionFunction()}
       sweep_once() {
         local produced=0
-        shopt -s nullglob
-        for z in "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP; do
-          [ -f "${'$'}z" ] || continue
+        local zip_list="${'$'}(ls -1t "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP 2>/dev/null || true)"
+        while IFS= read -r z; do
+          [ -n "${'$'}z" ] && [ -f "${'$'}z" ] || continue
           [ -f "${'$'}{z}.crdownload" ] || [ -f "${'$'}{z}.part" ] || [ -f "${'$'}{z}.tmp" ] && continue
           local base="${'$'}(basename "${'$'}z")"
           local meta="${'$'}(stat -c '%s:%Y' "${'$'}z" 2>/dev/null || wc -c < "${'$'}z")"
@@ -718,7 +713,7 @@ object TermuxApkBuilder {
           if mv -f "${'$'}z" "${'$'}dest"; then
             echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
             if printf '%s\n' "${'$'}entries" | grep -qiE '\.apk${'$'}'; then
-              local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}stem"
+              local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}tmp_apk" && mkdir -p "${'$'}tmp_apk"
               unzip -q -o "${'$'}dest" "*.apk" "*.APK" -d "${'$'}tmp_apk" >/dev/null 2>&1 || unzip -q -o "${'$'}dest" -d "${'$'}tmp_apk" >/dev/null 2>&1 || true
               local best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
@@ -730,7 +725,7 @@ object TermuxApkBuilder {
               fi
               rm -rf "${'$'}tmp_apk"
             elif printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)'; then
-              local work_dir="${'$'}HOME/aw_builds/${'$'}stem"
+              local work_dir="${'$'}HOME/aw_builds/${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}work_dir" && mkdir -p "${'$'}work_dir"
               if unzip -q -o "${'$'}dest" -d "${'$'}work_dir"; then
                 local top_items="${'$'}(find "${'$'}work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
@@ -738,6 +733,7 @@ object TermuxApkBuilder {
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
                 local log_file="${'$'}BUILT_DIR/last_build.log"
                 : > "${'$'}log_file"
+                echo "[ArchiveWatcher] Building zip: ${'$'}dest" >>"${'$'}log_file"
                 sync_keystore "${'$'}src_root" "${'$'}TARGET_DIR/$KEYSTORE_VISIBLE_SUBFOLDER" >>"${'$'}log_file" 2>&1 || true
                 NEXT_SEQ=2
                 NEXT_VC=2
@@ -775,10 +771,10 @@ object TermuxApkBuilder {
                   fi
                 }
               fi
+              rm -rf "${'$'}work_dir" 2>/dev/null || true
             fi
           fi
-        done
-        shopt -u nullglob
+        done <<< "${'$'}zip_list"
         if [ "${'$'}produced" -gt 0 ] && command -v am >/dev/null 2>&1; then
           am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
         fi
@@ -857,12 +853,13 @@ object TermuxApkBuilder {
       FLOOR_VC=$floorVc
       STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
       LOG_FILE="${'$'}OUT_DIR/$BUILD_LOG_FILENAME"
+      WORK_DIR="${'$'}HOME/aw_builds/${'$'}{SLUG}_${'$'}${'$'}"
       BUILD_FINISHED=0
       ${buildStatusHelperFunction()}
       mkdir -p "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}OUT_DIR"
       on_exit() {
         local rc=${'$'}?
-        rm -rf "${'$'}HOME/.archivewatcher/pipeline.lock" 2>/dev/null || true
+        rm -rf "${'$'}WORK_DIR" "${'$'}HOME/.archivewatcher/pipeline.lock" 2>/dev/null || true
         if [ "${'$'}BUILD_FINISHED" -ne 1 ] && [ "${'$'}rc" -ne 0 ]; then
           local e="${'$'}(extract_short_err "${'$'}LOG_FILE")"
           [ -n "${'$'}e" ] || e="Build stopped (exit ${'$'}rc) — check ArchiveWatcher_Built/last_build.log"
@@ -894,7 +891,7 @@ object TermuxApkBuilder {
         fi
       done
       printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
-      echo "[ArchiveWatcher] Building ${'$'}SLUG (${'$'}VARIANT)..."
+      echo "[ArchiveWatcher] Building ${'$'}SLUG (${'$'}VARIANT) from ${'$'}IN_PATH..."
       for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
         if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
           export ANDROID_HOME="${'$'}cand"
@@ -903,8 +900,8 @@ object TermuxApkBuilder {
         fi
       done
       : > "${'$'}LOG_FILE"
+      echo "[ArchiveWatcher] Input: ${'$'}IN_PATH" >>"${'$'}LOG_FILE"
       write_status UNZIPPING "${'$'}SLUG" "Extracting source project…"
-      WORK_DIR="${'$'}HOME/aw_builds/${'$'}SLUG"
       rm -rf "${'$'}WORK_DIR" && mkdir -p "${'$'}WORK_DIR"
       if [ -d "${'$'}IN_PATH" ]; then
         cp -a "${'$'}IN_PATH/." "${'$'}WORK_DIR/"
@@ -1168,9 +1165,8 @@ object TermuxApkBuilder {
             triggeredAtMs = nowMs,
             command = cmd,
           )
-        if (!background) {
-          recordJob(appCtx, job)
-        } else if (!continuousWatch) {
+        recordJob(appCtx, job)
+        if (background && !continuousWatch) {
           com.example.widget.WidgetSyncService.startWatchTermuxBuild(
             context = appCtx,
             jobId = jobId,

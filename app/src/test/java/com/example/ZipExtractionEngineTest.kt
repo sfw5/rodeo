@@ -470,11 +470,12 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun `run comparison resolves installed run from versionCode and sha history and computes deltas`() {
+  fun `apk version comparison uses sha256 versionCode and timestamps across github and local exports`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val testPkg = "com.example.runcompare.app"
-    val installedApk = File(context.cacheDir, "installed_r54.apk").apply { writeText("apk-run-54-bytes") }
+    val installedApk = File(context.cacheDir, "installed_v54.apk").apply { writeText("apk-run-54-bytes") }
     val installedSha = ApkPackageInstaller.computeFileSha256(installedApk).orEmpty()
+    val otherSha = "b".repeat(64)
 
     val appInfo =
       android.content.pm.ApplicationInfo().apply {
@@ -488,16 +489,20 @@ class ZipExtractionEngineTest {
         @Suppress("DEPRECATION")
         versionCode = 54
         longVersionCode = 54L
+        lastUpdateTime = 1_735_005_000_000L
         applicationInfo = appInfo
       }
     org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
 
-    // Resolves run #54 directly from installed package versionCode
-    val statusFromVersion = WidgetSyncEngine.resolveDeviceInstalledRun(context, "owner/demo", testPkg)
-    assertTrue(statusFromVersion.isInstalled)
-    assertEquals(54, statusFromVersion.installedRunNumber)
+    // Resolves real Android versionCode, versionName, and live SHA-256 without guessing runNumber from versionCode
+    val statusFromDevice = WidgetSyncEngine.resolveDeviceInstalledRun(context, "owner/demo", testPkg)
+    assertTrue(statusFromDevice.isInstalled)
+    assertEquals(54L, statusFromDevice.versionCode)
+    assertEquals("1.0.54", statusFromDevice.versionName)
+    assertEquals(installedSha, statusFromDevice.apkSha256)
+    assertEquals(0, statusFromDevice.installedRunNumber)
 
-    // Also resolves via recorded SHA history even when versionCode == 1
+    // Resolves recorded GitHub runNumber ONLY when live device SHA-256 matches recorded SHA-256
     val legacyPkg = "com.example.runcompare.legacy"
     val legacyPkgInfo =
       android.content.pm.PackageInfo().apply {
@@ -517,69 +522,129 @@ class ZipExtractionEngineTest {
     val statusFromSha = WidgetSyncEngine.resolveDeviceInstalledRun(context, "owner/legacy", legacyPkg)
     assertTrue(statusFromSha.isInstalled)
     assertEquals(48, statusFromSha.installedRunNumber)
+    assertEquals(installedSha, statusFromSha.apkSha256)
 
-    // Comparison formatting: behind, up to date, building, not installed
+    // 1. Newer staged APK versionCode -> Update (+2)
     val behind =
       requireNotNull(
-        WidgetSyncEngine.formatRunComparison(
+        WidgetSyncEngine.formatApkVersionComparison(
           RepoWidgetItem(
             repoSlug = "owner/demo",
             runNumber = 56,
             stage = WidgetRepoStage.STAGED,
-            installedRunNumber = 54,
+            stagedApkPath = "/tmp/demo_v56.apk",
+            apkVersionName = "1.0.56",
+            apkVersionCode = 56L,
+            apkSha256 = otherSha,
+            installedVersionName = "1.0.54",
+            installedVersionCode = 54L,
+            installedApkSha256 = installedSha,
             isInstalledOnDevice = true,
           ),
         ),
       )
-    assertEquals("Installed #54 → Latest #56", behind.label)
-    assertEquals("2 behind", behind.deltaText)
+    assertEquals("Installed v1.0.54 (54) → APK v1.0.56 (56)", behind.label)
+    assertEquals("Update (+2)", behind.deltaText)
     assertTrue(behind.isBehind)
     assertFalse(behind.isUpToDate)
 
+    // 2. Same versionCode (e.g. local export vs GitHub) with DIFFERENT SHA-256 -> Diff build (never falsely Up to date)
+    val sameCodeDiffSha =
+      requireNotNull(
+        WidgetSyncEngine.formatApkVersionComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/demo",
+            runNumber = 54,
+            stage = WidgetRepoStage.STAGED,
+            stagedApkPath = "/tmp/demo_v54_ci.apk",
+            apkVersionName = "1.0.54",
+            apkVersionCode = 54L,
+            apkSha256 = otherSha,
+            installedVersionName = "1.0.54",
+            installedVersionCode = 54L,
+            installedApkSha256 = installedSha,
+            isInstalledOnDevice = true,
+          ),
+        ),
+      )
+    assertEquals("Diff build", sameCodeDiffSha.deltaText)
+    assertTrue(sameCodeDiffSha.label.contains("≠"))
+    assertTrue(sameCodeDiffSha.isBehind)
+    assertFalse(sameCodeDiffSha.isUpToDate)
+
+    // 3. Exact SHA-256 match -> Up to date
     val upToDate =
       requireNotNull(
-        WidgetSyncEngine.formatRunComparison(
+        WidgetSyncEngine.formatApkVersionComparison(
           RepoWidgetItem(
             repoSlug = "owner/demo",
             runNumber = 56,
             stage = WidgetRepoStage.INSTALLED,
-            installedRunNumber = 56,
+            apkVersionName = "1.0.56",
+            apkVersionCode = 56L,
+            apkSha256 = installedSha,
+            installedVersionName = "1.0.56",
+            installedVersionCode = 56L,
+            installedApkSha256 = installedSha,
             isInstalledOnDevice = true,
           ),
         ),
       )
-    assertEquals("Installed #56 = Latest #56", upToDate.label)
+    assertTrue(upToDate.label.startsWith("Installed v1.0.56 (56) · SHA "))
     assertEquals("Up to date", upToDate.deltaText)
     assertTrue(upToDate.isUpToDate)
 
+    // 4. Local export installed AFTER older GitHub CI build -> Installed newer (cross-method safe)
+    val localNewerThanCi =
+      requireNotNull(
+        WidgetSyncEngine.formatApkVersionComparison(
+          RepoWidgetItem(
+            repoSlug = "owner/demo",
+            runNumber = 20,
+            stage = WidgetRepoStage.READY,
+            installedVersionName = "1.0.54",
+            installedVersionCode = 54L,
+            installedApkSha256 = installedSha,
+            installedAtMs = 1_735_010_000_000L,
+            runUpdatedAtMs = 1_735_000_000_000L,
+            isInstalledOnDevice = true,
+          ),
+        ),
+      )
+    assertEquals("Installed v1.0.54 (54) · Newer than CI", localNewerThanCi.label)
+    assertEquals("Installed newer", localNewerThanCi.deltaText)
+    assertTrue(localNewerThanCi.isUpToDate)
+
+    // 5. Building state
     val building =
       requireNotNull(
-        WidgetSyncEngine.formatRunComparison(
+        WidgetSyncEngine.formatApkVersionComparison(
           RepoWidgetItem(
             repoSlug = "owner/demo",
             runNumber = 57,
             stage = WidgetRepoStage.BUILDING,
-            installedRunNumber = 56,
+            installedVersionName = "1.0.56",
+            installedVersionCode = 56L,
             isInstalledOnDevice = true,
           ),
         ),
       )
-    assertEquals("Installed #56 → Latest #57", building.label)
-    assertEquals("Building (+1)", building.deltaText)
+    assertEquals("Installed v1.0.56 (56) → CI build", building.label)
+    assertEquals("Building", building.deltaText)
 
+    // 6. Not installed
     val fresh =
       requireNotNull(
-        WidgetSyncEngine.formatRunComparison(
+        WidgetSyncEngine.formatApkVersionComparison(
           RepoWidgetItem(
             repoSlug = "owner/newapp",
             runNumber = 12,
             stage = WidgetRepoStage.READY,
-            installedRunNumber = 0,
             isInstalledOnDevice = false,
           ),
         ),
       )
-    assertEquals("Not installed → Latest #12", fresh.label)
+    assertTrue(fresh.label.startsWith("Not installed → "))
     assertEquals("New", fresh.deltaText)
 
     installedApk.delete()
@@ -975,79 +1040,101 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun sameRunNumberAsInstalledHidesNewAndInstall() {
-    val stagedSameRun =
+  fun sameApkShaAsInstalledHidesNewAndInstallButDifferentShaWithSameRunStillUpdates() {
+    val shaA = "a".repeat(64)
+    val shaB = "b".repeat(64)
+    val stagedSameSha =
       RepoWidgetItem(
         repoSlug = "owner/demo",
         runNumber = 56,
         stage = WidgetRepoStage.STAGED,
         badgeText = "NEW",
         stagedApkPath = "/tmp/demo_r56.apk",
-        installedRunNumber = 56,
+        apkVersionName = "1.0.56",
+        apkVersionCode = 56L,
+        apkSha256 = shaA,
+        installedVersionName = "1.0.56",
+        installedVersionCode = 56L,
+        installedApkSha256 = shaA,
         isInstalledOnDevice = true,
       )
-    val readySameRun =
+    val readySameSha =
       RepoWidgetItem(
         repoSlug = "owner/other",
         runNumber = 18,
         stage = WidgetRepoStage.READY,
         badgeText = "NEW",
         downloadUrl = "https://example.com/18.zip",
-        installedRunNumber = 18,
+        apkSha256 = shaA,
+        installedApkSha256 = shaA,
         isInstalledOnDevice = true,
       )
-    val newerStaged =
+    // Same runNumber=56, different SHA-256 (e.g. GitHub vs local Termux export) -> MUST NOT be treated as installed
+    val sameRunDiffSha =
       RepoWidgetItem(
-        repoSlug = "owner/newer",
-        runNumber = 57,
+        repoSlug = "owner/crossmethod",
+        runNumber = 56,
         stage = WidgetRepoStage.STAGED,
-        badgeText = "NEW",
-        stagedApkPath = "/tmp/newer_r57.apk",
+        badgeText = "UPDATE",
+        stagedApkPath = "/tmp/cross_r56.apk",
+        apkVersionName = "1.0.56",
+        apkVersionCode = 56L,
+        apkSha256 = shaB,
         installedRunNumber = 56,
+        installedVersionName = "1.0.56",
+        installedVersionCode = 56L,
+        installedApkSha256 = shaA,
         isInstalledOnDevice = true,
       )
-    val buildingSameRun =
+    val buildingSameSha =
       RepoWidgetItem(
         repoSlug = "owner/building",
         runNumber = 56,
         stage = WidgetRepoStage.BUILDING,
-        installedRunNumber = 56,
+        apkSha256 = shaA,
+        installedApkSha256 = shaA,
         isInstalledOnDevice = true,
       )
 
-    assertTrue(stagedSameRun.isSameRunAsInstalled)
-    assertTrue(stagedSameRun.isEffectivelyInstalled)
-    assertTrue(readySameRun.isSameRunAsInstalled)
-    assertTrue(readySameRun.isEffectivelyInstalled)
-    assertFalse(newerStaged.isSameRunAsInstalled)
-    assertFalse(newerStaged.isEffectivelyInstalled)
-    assertTrue(buildingSameRun.isSameRunAsInstalled)
-    assertFalse(buildingSameRun.isEffectivelyInstalled)
+    assertTrue(stagedSameSha.isSameApkAsInstalled)
+    assertTrue(stagedSameSha.isEffectivelyInstalled)
+    assertTrue(readySameSha.isSameApkAsInstalled)
+    assertTrue(readySameSha.isEffectivelyInstalled)
+    assertFalse(sameRunDiffSha.isSameApkAsInstalled)
+    assertFalse(sameRunDiffSha.isEffectivelyInstalled)
+    assertTrue(buildingSameSha.isSameApkAsInstalled)
+    assertFalse(buildingSameSha.isEffectivelyInstalled)
 
     val snap =
       com.example.widget.WidgetSnapshot(
-        repos = listOf(stagedSameRun, readySameRun, newerStaged, buildingSameRun),
+        repos = listOf(stagedSameSha, readySameSha, sameRunDiffSha, buildingSameSha),
       )
     assertEquals(1, snap.readyToInstallCount)
     assertEquals(0, snap.readyToDownloadCount)
     assertEquals(2, snap.installedCount)
 
-    val cmpSame = requireNotNull(WidgetSyncEngine.formatRunComparison(stagedSameRun))
-    assertEquals("Installed #56 = Latest #56", cmpSame.label)
+    val cmpSame = requireNotNull(WidgetSyncEngine.formatApkVersionComparison(stagedSameSha))
+    assertTrue(cmpSame.label.startsWith("Installed v1.0.56 (56) · SHA AAAAAAAA"))
     assertEquals("Up to date", cmpSame.deltaText)
     assertTrue(cmpSame.isUpToDate)
     assertFalse(cmpSame.isBehind)
 
-    val cmpBuilding = requireNotNull(WidgetSyncEngine.formatRunComparison(buildingSameRun))
+    val cmpCross = requireNotNull(WidgetSyncEngine.formatApkVersionComparison(sameRunDiffSha))
+    assertEquals("Diff build", cmpCross.deltaText)
+    assertFalse(cmpCross.isUpToDate)
+    assertTrue(cmpCross.isBehind)
+
+    val cmpBuilding = requireNotNull(WidgetSyncEngine.formatApkVersionComparison(buildingSameSha))
     assertEquals("Building", cmpBuilding.deltaText)
     assertFalse(cmpBuilding.isUpToDate)
   }
 
   @Test
-  fun reinstallReconcilesReadyToInstalledAndShowsUpdateForInstalledApps() = runTest {
+  fun reinstallReconcilesReadyToInstalledByShaAndShowsUpdateWhenShaDiffers() = runTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val testPkg = "com.aistudio.mycoolapp.abc123"
     val apkFile = File(context.cacheDir, "reinstalled_r30.apk").apply { writeText("reinstalled-apk-bytes") }
+    val apkSha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
 
     val pkgInfo =
       android.content.pm.PackageInfo().apply {
@@ -1056,6 +1143,7 @@ class ZipExtractionEngineTest {
         @Suppress("DEPRECATION")
         versionCode = 30
         longVersionCode = 30L
+        lastUpdateTime = 1_735_000_000_000L
         applicationInfo =
           android.content.pm.ApplicationInfo().apply {
             packageName = testPkg
@@ -1073,8 +1161,9 @@ class ZipExtractionEngineTest {
       ),
     )
 
-    // Reconciling a READY item whose installed run matches >= latest run transitions directly to INSTALLED (no NEW)
-    WidgetSyncEngine.saveTrackedRepos(context, listOf("sfw5/my-cool-app", "sfw5/older-installed"))
+    // Reconciling a READY item whose SHA-256 matches live installed APK transitions to INSTALLED;
+    // a READY item with a different SHA-256 stays READY/UPDATE even when runNumber <= installed versionCode!
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("sfw5/my-cool-app", "sfw5/diff-build-same-code"))
     WidgetSyncEngine.saveSnapshot(
       context,
       com.example.widget.WidgetSnapshot(
@@ -1090,34 +1179,40 @@ class ZipExtractionEngineTest {
               detailText = "NEW · #30 · app-debug.apk",
               downloadUrl = "https://example.com/30.zip",
               apkPackageName = testPkg,
+              apkSha256 = apkSha,
             ),
             RepoWidgetItem(
-              repoSlug = "sfw5/older-installed",
+              repoSlug = "sfw5/diff-build-same-code",
               runId = 7002L,
-              runNumber = 35,
+              runNumber = 25,
               stage = WidgetRepoStage.READY,
               progressPercent = 100,
               badgeText = "NEW",
-              detailText = "NEW · #35 · app-debug.apk",
-              downloadUrl = "https://example.com/35.zip",
+              detailText = "NEW · #25 · app-debug.apk",
+              downloadUrl = "https://example.com/25.zip",
               apkPackageName = testPkg,
+              artifactDigestSha256 = "f".repeat(64),
             ),
           ),
       ),
     )
 
     val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
-    val sameRunItem = reconciled.repos.first { it.repoSlug == "sfw5/my-cool-app" }
-    assertEquals(WidgetRepoStage.INSTALLED, sameRunItem.stage)
-    assertEquals("INSTALLED", sameRunItem.badgeText)
-    assertTrue(sameRunItem.isInstalledOnDevice)
-    assertTrue(sameRunItem.isEffectivelyInstalled)
+    val sameShaItem = reconciled.repos.first { it.repoSlug == "sfw5/my-cool-app" }
+    assertEquals(WidgetRepoStage.INSTALLED, sameShaItem.stage)
+    assertEquals("INSTALLED", sameShaItem.badgeText)
+    assertEquals(30L, sameShaItem.installedVersionCode)
+    assertEquals("1.0.30", sameShaItem.installedVersionName)
+    assertEquals(apkSha, sameShaItem.installedApkSha256)
+    assertTrue(sameShaItem.isInstalledOnDevice)
+    assertTrue(sameShaItem.isEffectivelyInstalled)
 
-    val olderInstalledItem = reconciled.repos.first { it.repoSlug == "sfw5/older-installed" }
-    assertEquals(WidgetRepoStage.READY, olderInstalledItem.stage)
-    assertEquals("UPDATE", olderInstalledItem.badgeText)
-    assertTrue(olderInstalledItem.detailText.startsWith("Update · "))
-    assertTrue(olderInstalledItem.isInstalledOnDevice)
+    val diffBuildItem = reconciled.repos.first { it.repoSlug == "sfw5/diff-build-same-code" }
+    assertEquals(WidgetRepoStage.READY, diffBuildItem.stage)
+    assertEquals("UPDATE", diffBuildItem.badgeText)
+    assertTrue(diffBuildItem.detailText.startsWith("Update · "))
+    assertTrue(diffBuildItem.isInstalledOnDevice)
+    assertEquals(30L, diffBuildItem.installedVersionCode)
 
     apkFile.delete()
   }
@@ -1919,5 +2014,52 @@ class ZipExtractionEngineTest {
     assertEquals(1, shadowNotifMgr.allNotifications.size)
 
     outDir.deleteRecursively()
+  }
+
+  @Test
+  fun termuxTargetsRightExportZipUnifiesBuiltDirAndParsesTimestamps() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    // Unified ArchiveWatcher_Built path matches resolveExportTargetDir even when exportTreeUri is blank
+    assertEquals(
+      "${com.example.engine.TermuxApkBuilder.resolveExportTargetDir("")}/${com.example.engine.TermuxApkBuilder.BUILT_APK_SUBFOLDER}",
+      com.example.engine.TermuxApkBuilder.resolveOutputBuiltApkDir(""),
+    )
+
+    // Downloads pipeline sorts newest-first (ls -1t) and isolates per-run work_dir so prior builds are never reused
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("ls -1t"))
+    assertTrue(dlCmd.contains("work_dir=\"\$HOME/aw_builds/\${stem}_\$\$\""))
+    assertTrue(dlCmd.contains("rm -rf \"\$work_dir\""))
+
+    // Single-zip build script isolates WORK_DIR per PID and removes it in on_exit
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Sources/my_new_app.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "MyNewApp",
+      )
+    assertTrue(singleCmd.contains("WORK_DIR=\"\$HOME/aw_builds/\${SLUG}_\$\$\""))
+    assertTrue(singleCmd.contains("rm -rf \"\$WORK_DIR\""))
+    assertTrue(singleCmd.contains("[ArchiveWatcher] Input:"))
+
+    // ISO-8601 timestamp parsing for GitHub Actions runs
+    val parsedUtc = WidgetSyncEngine.parseIsoTimestampMs("2026-06-15T12:30:00Z")
+    val parsedFrac = WidgetSyncEngine.parseIsoTimestampMs("2026-06-15T12:30:00.123Z")
+    assertTrue(parsedUtc > 0L)
+    assertEquals(parsedUtc, parsedFrac)
+    assertEquals(0L, WidgetSyncEngine.parseIsoTimestampMs("not-a-timestamp"))
+
+    // Install confirmation info includes 8-char APK SHA-256 prefix
+    val tmpApk = File(context.cacheDir, "confirm_sha_test.apk").apply { writeText("sha-test-payload") }
+    val confirmInfo = ApkPackageInstaller.inspectInstallConfirmation(context, tmpApk, "TestApp")
+    assertEquals(8, confirmInfo.apkSha256Prefix.length)
+    tmpApk.delete()
   }
 }

@@ -466,7 +466,7 @@ class WidgetSyncService : Service() {
         return
       } else if (!sawAnyStatus && System.currentTimeMillis() - startedAtMs >= silentDropTimeoutMs) {
         val reason =
-          "Termux did not start the build — enable 'allow-external-apps = true' in ~/.termux/termux.properties and disable battery optimization for Termux, or tap Cmd to run manually."
+          "Termux did not start the build — enable 'allow-external-apps = true' in ~/.termux/termux.properties and disable battery optimization for Termux."
         com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
         com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
         com.example.engine.TermuxApkBuilder.emitStatusEvent(
@@ -497,7 +497,7 @@ class WidgetSyncService : Service() {
     }
 
     if (!com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) {
-      val reason = "Timed out waiting for Termux build — check Termux or tap Cmd to view the command."
+      val reason = "Timed out waiting for Termux build — check ArchiveWatcher_Built/last_build.log in Termux."
       com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
       com.example.engine.TermuxApkBuilder.emitStatusEvent(
         com.example.engine.TermuxStatusEvent.Failed(

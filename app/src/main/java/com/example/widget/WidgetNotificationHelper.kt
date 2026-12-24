@@ -169,10 +169,14 @@ object WidgetNotificationHelper {
       )
     val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
     val prevNote =
-      if (item.installedRunNumber > 0 && item.runNumber > item.installedRunNumber) {
-        " (Installed #${item.installedRunNumber})"
-      } else {
-        ""
+      when {
+        item.installedVersionName.isNotBlank() && item.installedVersionCode > 0L ->
+          " (Installed v${item.installedVersionName} (${item.installedVersionCode}))"
+        item.installedVersionName.isNotBlank() ->
+          " (Installed v${item.installedVersionName})"
+        item.installedVersionCode > 0L ->
+          " (Installed v${item.installedVersionCode})"
+        else -> ""
       }
     val builder =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
@@ -256,10 +260,14 @@ object WidgetNotificationHelper {
     val dlPi = servicePendingIntent(context, slugHash + 1, dlIntent)
     val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
     val prevNote =
-      if (item.installedRunNumber > 0 && item.runNumber > item.installedRunNumber) {
-        " (was #${item.installedRunNumber})"
-      } else {
-        ""
+      when {
+        item.installedVersionName.isNotBlank() && item.installedVersionCode > 0L ->
+          " (was v${item.installedVersionName} (${item.installedVersionCode}))"
+        item.installedVersionName.isNotBlank() ->
+          " (was v${item.installedVersionName})"
+        item.installedVersionCode > 0L ->
+          " (was v${item.installedVersionCode})"
+        else -> ""
       }
     val confirmPopupIntent =
       Intent(context, MainActivity::class.java).apply {

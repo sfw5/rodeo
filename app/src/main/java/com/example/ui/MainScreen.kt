@@ -5,8 +5,6 @@ import android.content.ClipboardManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,7 +14,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -155,7 +152,6 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onOpenTermux = viewModel::openTermuxApp,
             onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
-            onShowTermuxCommand = viewModel::showTermuxJobCommand,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
           )
@@ -239,6 +235,21 @@ fun MainScreen(viewModel: ZipAppViewModel) {
                 text = versionLine,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
+            val shaLine =
+              when {
+                info.isUpdate && info.installedSha256Prefix.isNotBlank() && info.apkSha256Prefix.isNotBlank() ->
+                  "APK SHA-256: ${info.installedSha256Prefix} → ${info.apkSha256Prefix}"
+                info.apkSha256Prefix.isNotBlank() ->
+                  "APK SHA-256: ${info.apkSha256Prefix}"
+                else -> ""
+              }
+            if (shaLine.isNotBlank()) {
+              Text(
+                text = shaLine,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
             val metaLine = listOfNotNull(sizeLabel.takeIf { it.isNotBlank() }, info.apkFile.name).joinToString(" · ")
@@ -383,94 +394,6 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             modifier = Modifier.height(48.dp).testTag("signature_mismatch_uninstall_button"),
           ) {
             Text(if (isSelf) "Uninstall" else "Uninstall & Reinstall")
-          }
-        },
-      )
-    }
-
-    state.pendingTermuxPrompt?.let { prompt ->
-      AlertDialog(
-        onDismissRequest = viewModel::dismissTermuxPrompt,
-        title = { Text(prompt.title) },
-        text = {
-          Column(
-            modifier = Modifier.verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Text(
-              text = prompt.message,
-              style = MaterialTheme.typography.bodyMedium,
-            )
-            Surface(
-              modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
-              shape = MaterialTheme.shapes.small,
-              color = MaterialTheme.colorScheme.surfaceVariant,
-              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-              Text(
-                text = prompt.command,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier =
-                  Modifier
-                    .padding(10.dp)
-                    .horizontalScroll(rememberScrollState()),
-              )
-            }
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              OutlinedButton(
-                onClick = {
-                  val mgr = context.getSystemService(ClipboardManager::class.java)
-                  mgr?.setPrimaryClip(ClipData.newPlainText("Termux command", prompt.command))
-                  viewModel.emitMessage("Copied Termux command")
-                },
-                modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_copy_button"),
-              ) {
-                Text("Copy Cmd", maxLines = 1)
-              }
-              OutlinedButton(
-                onClick = {
-                  val mgr = context.getSystemService(ClipboardManager::class.java)
-                  mgr?.setPrimaryClip(
-                    ClipData.newPlainText("Termux setup", TermuxApkBuilder.buildSetupCommand()),
-                  )
-                  viewModel.emitMessage("Copied one-time Termux setup command")
-                },
-                modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_copy_setup_button"),
-              ) {
-                Text("Copy Setup", maxLines = 1)
-              }
-              if (prompt.needsPermissionRequest) {
-                OutlinedButton(
-                  onClick = { termuxPermissionLauncher.launch(TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
-                  modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_permission_button"),
-                ) {
-                  Text("Allow", maxLines = 1)
-                }
-              }
-            }
-          }
-        },
-        dismissButton = {
-          TextButton(
-            onClick = viewModel::dismissTermuxPrompt,
-            modifier = Modifier.height(48.dp).testTag("termux_prompt_close_button"),
-          ) {
-            Text("Close")
-          }
-        },
-        confirmButton = {
-          Button(
-            onClick = {
-              viewModel.dismissTermuxPrompt()
-              viewModel.openTermuxApp()
-            },
-            modifier = Modifier.height(48.dp).testTag("termux_prompt_open_button"),
-          ) {
-            Text("Open Termux", maxLines = 1)
           }
         },
       )

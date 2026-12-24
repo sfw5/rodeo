@@ -57,13 +57,6 @@ data class SignatureMismatchPrompt(
   val previousSeenApkCertPrefix: String = "",
 )
 
-data class TermuxFallbackPrompt(
-  val title: String,
-  val message: String,
-  val command: String,
-  val needsPermissionRequest: Boolean = false,
-)
-
 data class PendingInstallConfirmation(
   val info: InstallConfirmationInfo,
   val queuedRemainingCount: Int = 0,
@@ -89,7 +82,6 @@ data class ZipUiState(
   val termuxConfig: TermuxConfig = TermuxConfig(),
   val termuxRecentJobs: List<TermuxBuildJob> = emptyList(),
   val isExtractingPickedZip: Boolean = false,
-  val pendingTermuxPrompt: TermuxFallbackPrompt? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -119,7 +111,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var pendingSyncOnOpen = true
   private var lastAutoSyncStartedAtMs = 0L
   private var lastDownloadsPipelineStartedAtMs = 0L
-  private var hasShownAutoTermuxPrompt = false
   private var isAutoRefreshInFlight = false
   private var isAppInForeground = false
   private var foregroundLiveSyncJob: Job? = null
@@ -240,24 +231,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
           is TermuxStatusEvent.Failed -> {
             val jobs = TermuxApkBuilder.loadRecentJobs(appContext)
-            val matchingCmd =
-              jobs.firstOrNull { event.jobId.isNotBlank() && it.id == event.jobId }?.command
-                ?.takeIf { it.isNotBlank() }
-                ?: jobs.firstOrNull { it.projectName.equals(event.projectName, ignoreCase = true) }?.command
-                  ?.takeIf { it.isNotBlank() }
-                ?: jobs.firstOrNull()?.command.orEmpty()
             _uiState.update {
               it.copy(
                 termuxRecentJobs = jobs,
                 lastExportScanStatus = "Build failed (${event.projectName}): ${event.message}",
-                pendingTermuxPrompt =
-                  TermuxFallbackPrompt(
-                    title = if (event.needsSetup) "Termux Setup Needed" else "Termux Build Failed",
-                    message = event.message,
-                    command = matchingCmd,
-                  ),
               )
             }
+            emitMessage("Build failed (${event.projectName}): ${event.message}")
           }
         }
       }
@@ -1170,27 +1150,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     _openSettingsTabEvents.tryEmit(Unit)
   }
 
-  fun showTermuxSetupPromptFromWidget(reason: String, command: String) {
-    _uiState.update {
-      it.copy(
-        pendingTermuxPrompt =
-          TermuxFallbackPrompt(
-            title = "Enable Termux Auto-Pipeline",
-            message = reason,
-            command = command,
-          ),
-      )
-    }
-  }
-
-  fun dismissTermuxPrompt() {
-    _uiState.update { it.copy(pendingTermuxPrompt = null) }
-  }
-
   fun onTermuxPermissionResult(granted: Boolean) {
     _uiState.update { it.copy(termuxConfig = TermuxApkBuilder.loadConfig(appContext)) }
     if (granted) {
-      dismissTermuxPrompt()
       viewModelScope.launch {
         AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
       }
@@ -1200,7 +1162,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       viewModelScope.launch {
         AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Permission needed")
       }
-      emitMessage("Termux permission denied — copy the command below into Termux instead")
+      emitMessage("Termux permission denied — allow Termux RUN_COMMAND permission in Settings")
     }
   }
 
@@ -1210,50 +1172,17 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun showTermuxJobCommand(job: TermuxBuildJob) {
-    val cmd =
-      job.command.ifBlank {
-        TermuxApkBuilder.buildTermuxBuildCommand(
-          inputPath = job.sharedInputPath,
-          outputDir = job.sharedOutputDir,
-          variant = job.variant,
-          returnPackageName = appContext.packageName,
-          projectSlug = job.projectName,
-        )
-      }
-    _uiState.update {
-      it.copy(
-        pendingTermuxPrompt =
-          TermuxFallbackPrompt(
-            title = "Termux Build Command · ${job.projectName}",
-            message = "Archive Watcher ran this command in Termux. Tap Copy Setup if Termux tools aren't installed yet, or Copy Cmd to run manually in Termux.",
-            command = cmd,
-            needsPermissionRequest =
-              !TermuxApkBuilder.hasRunCommandPermission(appContext) &&
-                TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
-          ),
-      )
-    }
-  }
-
   fun onTermuxBuildErrorFromTermux(errorMessage: String) {
     viewModelScope.launch {
       AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
     }
-    val latestCmd =
-      TermuxApkBuilder.loadRecentJobs(appContext).firstOrNull()?.command?.takeIf { it.isNotBlank() }
-        ?: TermuxApkBuilder.buildSetupCommand()
     _uiState.update {
       it.copy(
-        lastExportScanStatus = errorMessage,
-        pendingTermuxPrompt =
-          TermuxFallbackPrompt(
-            title = "Termux Build Error",
-            message = "$errorMessage\n\nMake sure one-time Termux setup (openjdk-17, unzip, aapt2, and an Android SDK) is completed.",
-            command = latestCmd,
-          ),
+        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
+        lastExportScanStatus = "Termux build error: $errorMessage",
       )
     }
+    emitMessage("Termux build error: $errorMessage")
   }
 
   fun onTriggeredExportScanFromTermux() {
@@ -1296,18 +1225,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       viewModelScope.launch {
         AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Termux setup needed")
       }
-      if (!hasShownAutoTermuxPrompt || force) {
-        hasShownAutoTermuxPrompt = true
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Enable Termux Auto-Pipeline",
-                message = result.reason,
-                command = result.fallbackCommand,
-              ),
-          )
-        }
+      _uiState.update { it.copy(lastExportScanStatus = result.reason) }
+      if (force) {
+        emitMessage(result.reason)
       }
     }
   }
@@ -1399,24 +1319,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         val exportUri = _uiState.value.exportFolderConfig.treeUri
         val outputDir = TermuxApkBuilder.resolveOutputBuiltApkDir(exportUri)
         if (sharedZipPath.isBlank()) {
-          val cmd =
-            TermuxApkBuilder.buildTermuxBuildCommand(
-              inputPath = "/storage/emulated/0/Download/$displayName",
-              outputDir = outputDir,
-              variant = _uiState.value.termuxConfig.buildVariant,
-              returnPackageName = appContext.packageName,
-              projectSlug = extractedSrc.projectName,
-            )
-          _uiState.update {
-            it.copy(
-              pendingTermuxPrompt =
-                TermuxFallbackPrompt(
-                  title = "Extracted ${extractedSrc.projectName}",
-                  message = "Extracted ${extractedSrc.extractedFileCount} source files. Allow /Download access in Settings or copy this build command into Termux:",
-                  command = cmd,
-                ),
-            )
-          }
+          val msg = "Allow Root /Download access in Settings to build ${extractedSrc.projectName} automatically."
+          _uiState.update { it.copy(lastExportScanStatus = msg) }
+          emitMessage(msg)
           return@launch
         }
 
@@ -1489,45 +1394,21 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
       is TermuxLaunchResult.TermuxNotInstalled -> {
         val msg = "Extracted $zipName, but Termux is not installed. Install Termux or build on GitHub/PC."
-        if (!fromAutoTrigger) {
-          _uiState.update {
-            it.copy(
-              pendingTermuxPrompt =
-                TermuxFallbackPrompt(
-                  title = "Termux Not Installed",
-                  message = msg,
-                  command = result.command,
-                ),
-            )
-          }
-        } else {
-          emitMessage(msg)
-        }
+        _uiState.update { it.copy(lastExportScanStatus = msg) }
+        emitMessage(msg)
       }
       is TermuxLaunchResult.PermissionRequired -> {
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Allow Termux Command Permission",
-                message = "Extracted $zipName! Allow Archive Watcher to run build commands in Termux, or copy and paste the command below.",
-                command = result.command,
-                needsPermissionRequest = TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
-              ),
-          )
+        val msg = "Allow Termux RUN_COMMAND permission to build $zipName automatically."
+        _uiState.update { it.copy(lastExportScanStatus = msg) }
+        if (!fromAutoTrigger && TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext)) {
+          _requestTermuxPermissionEvents.tryEmit(Unit)
         }
+        emitMessage(msg)
       }
       is TermuxLaunchResult.LaunchFailed -> {
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Termux Build Command Ready",
-                message = "Extracted $zipName. ${result.reason}",
-                command = result.fallbackCommand,
-              ),
-          )
-        }
+        val msg = "Termux could not build $zipName: ${result.reason}"
+        _uiState.update { it.copy(lastExportScanStatus = msg) }
+        emitMessage(msg)
       }
     }
   }

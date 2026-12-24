@@ -617,12 +617,27 @@ object ExportFolderWatcher {
     var skippedNoApkCount = 0
     var movedZipCount = 0
 
-    // 1. Collect any built APKs deposited in ArchiveWatcher_Built
+    // 1. Collect any built APKs deposited in ArchiveWatcher_Built (and legacy Download/ArchiveWatcher_Built)
+    val builtDirsToScan =
+      buildList {
+        add(builtDir)
+        if (downloadRoot != null) {
+          val legacyBuilt = File(downloadRoot, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+          val primaryCanon = runCatching { builtDir.canonicalPath }.getOrDefault(builtDir.absolutePath)
+          val legacyCanon = runCatching { legacyBuilt.canonicalPath }.getOrDefault(legacyBuilt.absolutePath)
+          if (legacyBuilt.exists() && legacyBuilt.isDirectory && legacyCanon != primaryCanon) {
+            add(legacyBuilt)
+          }
+        }
+      }
     val builtApks =
-      builtDir.listFiles()
-        ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") }
-        ?.sortedByDescending { it.lastModified() }
-        .orEmpty()
+      builtDirsToScan
+        .flatMap { dir ->
+          dir.listFiles()
+            ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".apk") }
+            .orEmpty()
+        }
+        .sortedByDescending { it.lastModified() }
     for (apkFile in builtApks) {
       val fp = buildZipEntryFingerprint("dl_built:${apkFile.absolutePath}", apkFile.lastModified(), apkFile.length())
       if (!ignoreProcessed && isZipProcessed(context, fp)) continue
@@ -822,9 +837,15 @@ object ExportFolderWatcher {
     cachedLocalZip: File? = null,
   ): String? = withContext(Dispatchers.IO) {
     val appCtx = context.applicationContext
-    val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri)
-    if (!directPath.isNullOrBlank() && directPath.startsWith("/storage/")) {
-      return@withContext directPath
+    // Only reuse an existing path directly when we do NOT have freshly read cachedLocalZip bytes;
+    // when cachedLocalZip is present, always stage a unique copy of those exact bytes so Termux
+    // never accidentally builds a different stale .zip that happened to share the same filename.
+    val hasCachedBytes = cachedLocalZip != null && cachedLocalZip.exists() && cachedLocalZip.length() > 0L
+    if (!hasCachedBytes) {
+      val directPath = TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri)
+      if (!directPath.isNullOrBlank() && directPath.startsWith("/storage/")) {
+        return@withContext directPath
+      }
     }
 
     val safeName =

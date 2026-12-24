@@ -74,6 +74,8 @@ data class InstallConfirmationInfo(
   val apkCertPrefix: String,
   val installedCertPrefix: String,
   val signaturesMatch: Boolean,
+  val apkSha256Prefix: String = "",
+  val installedSha256Prefix: String = "",
 )
 
 object ApkPackageInstaller {
@@ -524,6 +526,8 @@ object ApkPackageInstaller {
       displayLabel.trim().ifBlank {
         apkFile.nameWithoutExtension.ifBlank { pkgName.ifBlank { apkFile.name } }
       }
+    val apkShaPrefix = shortCertFingerprint(computeFileSha256(apkFile))
+    val installedShaPrefix = shortCertFingerprint(installed?.apkSha256)
     return InstallConfirmationInfo(
       apkFile = apkFile,
       displayLabel = resolvedLabel,
@@ -537,6 +541,8 @@ object ApkPackageInstaller {
       apkCertPrefix = shortCertFingerprint(archiveSigs.current.firstOrNull()),
       installedCertPrefix = shortCertFingerprint(installedSigs.current.firstOrNull()),
       signaturesMatch = sigMatch,
+      apkSha256Prefix = apkShaPrefix,
+      installedSha256Prefix = installedShaPrefix,
     )
   }
 

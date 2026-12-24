@@ -68,7 +68,7 @@ class AutoPipelineTrampolineActivity : Activity() {
       AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.RUNNING, "Running…")
     }
 
-    if (termuxCfg.isTermuxInstalled && termuxCfg.hasRunCommandPermission) {
+    if (!exportCfg.hasDownloadsAccess && termuxCfg.isTermuxInstalled && termuxCfg.hasRunCommandPermission) {
       val launchResult =
         TermuxApkBuilder.launchDownloadsAutoPipeline(
           context = appCtx,
@@ -80,13 +80,7 @@ class AutoPipelineTrampolineActivity : Activity() {
         CoroutineScope(Dispatchers.IO).launch {
           AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Termux setup needed")
         }
-        startActivity(
-          Intent(appCtx, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_TERMUX_SETUP_REASON, launchResult.reason)
-            putExtra(MainActivity.EXTRA_TERMUX_SETUP_COMMAND, launchResult.fallbackCommand)
-          },
-        )
+        Toast.makeText(appCtx, launchResult.reason, Toast.LENGTH_LONG).show()
         finishSilently()
         return
       }

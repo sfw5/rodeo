@@ -77,7 +77,6 @@ fun BuildsTab(
   onTermuxPermissionResult: (Boolean) -> Unit,
   onOpenTermux: () -> Unit,
   onOpenDownloadsAccess: () -> Unit,
-  onShowTermuxCommand: (com.example.engine.TermuxBuildJob) -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
@@ -450,12 +449,6 @@ fun BuildsTab(
                 overflow = TextOverflow.Ellipsis,
               )
             }
-            OutlinedButton(
-              onClick = { onShowTermuxCommand(latestJob) },
-              modifier = Modifier.height(48.dp).testTag("builds_termux_cmd_button"),
-            ) {
-              Text(if (isFailed) "Fix" else "Cmd", maxLines = 1)
-            }
             if (!state.exportFolderConfig.isPipelineReady) {
               FilledTonalButton(
                 onClick = {
@@ -725,7 +718,7 @@ private fun RepoBuildCard(
         }
       }
 
-      val comparison = remember(item) { WidgetSyncEngine.formatRunComparison(item) }
+      val comparison = remember(item) { WidgetSyncEngine.formatApkVersionComparison(item) }
       if (comparison != null) {
         val cmpColor =
           when {
@@ -813,7 +806,12 @@ private fun RepoBuildCard(
           }
           val footerText =
             if (isEffectivelyInstalled) {
-              WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
+              WidgetSyncEngine.formatInstalledDetail(
+                runNumber = item.runNumber,
+                installedAtMs = item.installedAtMs,
+                versionName = item.installedVersionName.ifBlank { item.apkVersionName },
+                versionCode = item.installedVersionCode.takeIf { it > 0L } ?: item.apkVersionCode,
+              )
             } else {
               item.detailText.ifBlank { "Tap Sync to check latest build" }
             }

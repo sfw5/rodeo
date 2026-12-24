@@ -70,8 +70,6 @@ class MainActivity : ComponentActivity() {
     val termuxBuildError = intent.getStringExtra(EXTRA_TERMUX_BUILD_ERROR).orEmpty()
     val requestTermuxPermission = intent.getBooleanExtra(EXTRA_REQUEST_TERMUX_PERMISSION, false)
     val openExportSettings = intent.getBooleanExtra(EXTRA_OPEN_EXPORT_SETTINGS, false)
-    val setupReason = intent.getStringExtra(EXTRA_TERMUX_SETUP_REASON).orEmpty()
-    val setupCommand = intent.getStringExtra(EXTRA_TERMUX_SETUP_COMMAND).orEmpty()
     if (!stagedFolder.isNullOrBlank()) {
       viewModel.refreshLocalStorage()
     }
@@ -86,9 +84,6 @@ class MainActivity : ComponentActivity() {
     }
     if (openExportSettings) {
       viewModel.openSettingsFromWidgetIntent()
-    }
-    if (setupReason.isNotBlank() && setupCommand.isNotBlank()) {
-      viewModel.showTermuxSetupPromptFromWidget(setupReason, setupCommand)
     }
     val repoSlug = intent.getStringExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG).orEmpty()
     val skipConfirmOnce = intent.getBooleanExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, false)
@@ -106,8 +101,6 @@ class MainActivity : ComponentActivity() {
   companion object {
     const val EXTRA_REQUEST_TERMUX_PERMISSION = "extra_request_termux_permission"
     const val EXTRA_OPEN_EXPORT_SETTINGS = "extra_open_export_settings"
-    const val EXTRA_TERMUX_SETUP_REASON = "extra_termux_setup_reason"
-    const val EXTRA_TERMUX_SETUP_COMMAND = "extra_termux_setup_command"
     const val EXTRA_TERMUX_BUILD_ERROR = "termux_build_error"
   }
 }
