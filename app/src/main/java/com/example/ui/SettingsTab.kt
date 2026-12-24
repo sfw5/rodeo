@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.engine.TermuxApkBuilder
 import com.example.ui.theme.LocalStatusColors
+import com.example.widget.AutoPipelineGlanceWidgetReceiver
 import com.example.widget.BuildProgressGlanceWidgetReceiver
 import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetSyncEngine
@@ -158,6 +159,24 @@ fun SettingsTab(
       }
     } else {
       onMessage("Long-press home screen → Widgets → Archive Watcher → Build Progress")
+    }
+  }
+
+  val pinAutoPipelineWidget: () -> Unit = {
+    WidgetSyncEngine.registerGeneratedPreview(context)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val mgr = AppWidgetManager.getInstance(context)
+      val provider = ComponentName(context, AutoPipelineGlanceWidgetReceiver::class.java)
+      if (mgr.isRequestPinAppWidgetSupported) {
+        val accepted = mgr.requestPinAppWidget(provider, null, null)
+        if (!accepted) {
+          onMessage("Long-press home screen → Widgets → Archive Watcher → Auto Pipeline (1×1)")
+        }
+      } else {
+        onMessage("Long-press home screen → Widgets → Archive Watcher → Auto Pipeline (1×1)")
+      }
+    } else {
+      onMessage("Long-press home screen → Widgets → Archive Watcher → Auto Pipeline (1×1)")
     }
   }
 
@@ -757,17 +776,25 @@ fun SettingsTab(
             )
           }
           Text(
-            text = "Pin the Build Progress widget directly, or find it under Archive Watcher → Build Progress in your launcher's widget picker.",
+            text = "Pin the compact 1×1 Auto Pipeline button to move, build, and install new Download .zips in one tap, or add the Build Progress widget.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
+          Button(
+            onClick = pinAutoPipelineWidget,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("pin_auto_pipeline_widget_button"),
+          ) {
+            Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Pin Auto Pipeline (1×1)", maxLines = 1)
+          }
           FilledTonalButton(
             onClick = pinWidget,
             modifier = Modifier.fillMaxWidth().height(48.dp).testTag("pin_widget_button"),
           ) {
             Icon(Icons.Outlined.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("Add Widget to Home Screen", maxLines = 1)
+            Text("Add Build Progress Widget", maxLines = 1)
           }
         }
       }

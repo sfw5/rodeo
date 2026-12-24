@@ -1396,4 +1396,60 @@ class ZipExtractionEngineTest {
 
     sourceZip.delete()
   }
+
+  @Test
+  fun autoPipelineWidgetEngineTracksStatesResetsStaleRunningAndIsRegisteredInManifest() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("auto_pipeline_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    // With Termux not installed and no export subfolder chosen, widget prompts setup
+    com.example.engine.ExportFolderWatcher.clearExportFolder(context)
+    val initialState = com.example.widget.AutoPipelineWidgetEngine.loadState(context)
+    assertEquals(com.example.widget.AutoPipelineStatus.SETUP, initialState.status)
+    assertEquals("SETUP", initialState.status.shortLabel)
+
+    // Saving an export subfolder clears SETUP back to READY
+    val exportUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio")
+    com.example.engine.ExportFolderWatcher.saveExportFolder(context, exportUri)
+    assertEquals(
+      com.example.widget.AutoPipelineStatus.READY,
+      com.example.widget.AutoPipelineWidgetEngine.loadState(context).status,
+    )
+
+    // Saving RUNNING updates state and falls back to READY after 90s stale timeout
+    com.example.widget.AutoPipelineWidgetEngine.saveAndUpdateWidget(
+      context,
+      com.example.widget.AutoPipelineStatus.RUNNING,
+      "Sweeping…",
+    )
+    val running = com.example.widget.AutoPipelineWidgetEngine.loadState(context)
+    assertEquals(com.example.widget.AutoPipelineStatus.RUNNING, running.status)
+    assertEquals("RUN…", running.status.shortLabel)
+    val expired = com.example.widget.AutoPipelineWidgetEngine.loadState(context, nowMs = running.updatedAtMs + 95_000L)
+    assertEquals(com.example.widget.AutoPipelineStatus.READY, expired.status)
+
+    // DONE state transitions cleanly
+    com.example.widget.AutoPipelineWidgetEngine.saveAndUpdateWidget(
+      context,
+      com.example.widget.AutoPipelineStatus.DONE,
+      "1 APK",
+    )
+    val done = com.example.widget.AutoPipelineWidgetEngine.loadState(context)
+    assertEquals(com.example.widget.AutoPipelineStatus.DONE, done.status)
+    assertEquals("DONE", done.status.shortLabel)
+
+    // Verify receiver, trampoline activity, and widget metadata XML exist in the app package
+    val pm = context.packageManager
+    val receiverCn = android.content.ComponentName(context, com.example.widget.AutoPipelineGlanceWidgetReceiver::class.java)
+    val activityCn = android.content.ComponentName(context, com.example.AutoPipelineTrampolineActivity::class.java)
+    assertEquals(
+      "AutoPipelineGlanceWidgetReceiver",
+      pm.getReceiverInfo(receiverCn, 0).name.substringAfterLast('.'),
+    )
+    assertEquals(
+      "AutoPipelineTrampolineActivity",
+      pm.getActivityInfo(activityCn, 0).name.substringAfterLast('.'),
+    )
+    assertTrue(context.resources.getXml(R.xml.auto_pipeline_widget_info) != null)
+  }
 }

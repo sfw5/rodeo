@@ -19,6 +19,10 @@
     <string name="cd_pick_zip">Select a ZIP archive</string>
     <string name="widget_build_progress_label">Build Progress</string>
     <string name="widget_build_progress_description">Live GitHub build progress percentage with one-tap download and install.</string>
+    <string name="widget_auto_pipeline_label">Auto Pipeline (1×1)</string>
+    <string name="widget_auto_pipeline_description">1×1 button to move, extract, build, and install new Download .zips.</string>
+    <string name="widget_auto_pipeline_preview_label">AUTO</string>
+    <string name="cd_widget_auto_pipeline">Run automatic Download to Install pipeline</string>
     <string name="cd_widget_refresh">Refresh repo build progress</string>
     <string name="cd_widget_download">Download and extract ready build</string>
     <string name="widget_preview_header">BUILD PROGRESS</string>

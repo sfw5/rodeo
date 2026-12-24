@@ -79,6 +79,7 @@ class WidgetSyncService : Service() {
           when (action) {
             ACTION_DOWNLOAD_ALL -> "Downloading ready builds…"
             ACTION_DOWNLOAD_REPO -> "Downloading build artifact…"
+            ACTION_RUN_AUTO_PIPELINE -> "Running Download auto-pipeline…"
             else -> "Syncing GitHub builds…"
           }
         val runningMonitor = _isMonitorRunning.value
@@ -120,6 +121,70 @@ class WidgetSyncService : Service() {
                     context = applicationContext,
                     repoSlug = slug,
                     forceInstall = forceInstall,
+                  )
+                }
+              }
+
+              ACTION_RUN_AUTO_PIPELINE -> {
+                val exportCfg = com.example.engine.ExportFolderWatcher.loadConfig(applicationContext)
+                if (exportCfg.treeUri.isNotBlank()) {
+                  val scanResult =
+                    com.example.engine.ExportFolderWatcher.scanExportFolder(
+                      applicationContext,
+                      ignoreProcessed = false,
+                    )
+                  val firstSrc =
+                    scanResult.sourceProjectsToBuild.firstOrNull { it.sharedZipPath.isNotBlank() }
+                  if (firstSrc != null) {
+                    val variant = com.example.engine.TermuxApkBuilder.loadConfig(applicationContext).buildVariant
+                    com.example.engine.TermuxApkBuilder.launchBuild(
+                      context = applicationContext,
+                      projectName = firstSrc.projectName,
+                      zipName = firstSrc.zipName,
+                      extractedSourceDir = firstSrc.extractedProjectDir,
+                      sharedInputPath = firstSrc.sharedZipPath,
+                      sharedOutputDir = firstSrc.sharedOutputDir,
+                      variant = variant,
+                      background = true,
+                    )
+                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                      applicationContext,
+                      AutoPipelineStatus.RUNNING,
+                      firstSrc.projectName,
+                    )
+                  } else if (scanResult.readyToInstall.isNotEmpty()) {
+                    val firstApk = scanResult.readyToInstall.first()
+                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                      applicationContext,
+                      AutoPipelineStatus.DONE,
+                      "${scanResult.readyToInstall.size} APK",
+                    )
+                    WidgetNotificationHelper.showExportReadyInstallNotification(
+                      context = applicationContext,
+                      apkFile = firstApk.apkFile,
+                      displayLabel = firstApk.zipName,
+                      isUpdate = firstApk.isUpdate,
+                    )
+                    runCatching {
+                      startActivity(
+                        Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
+                          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                          putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
+                        },
+                      )
+                    }
+                  } else {
+                    delay(1200L)
+                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                      applicationContext,
+                      AutoPipelineStatus.READY,
+                    )
+                  }
+                } else {
+                  delay(1200L)
+                  AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                    applicationContext,
+                    AutoPipelineStatus.READY,
                   )
                 }
               }
@@ -227,6 +292,7 @@ class WidgetSyncService : Service() {
     const val ACTION_REFRESH = "com.example.widget.ACTION_REFRESH"
     const val ACTION_DOWNLOAD_REPO = "com.example.widget.ACTION_DOWNLOAD_REPO"
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
+    const val ACTION_RUN_AUTO_PIPELINE = "com.example.widget.ACTION_RUN_AUTO_PIPELINE"
     const val EXTRA_REPO_SLUG = "extra_repo_slug"
     const val EXTRA_FORCE_INSTALL = "extra_force_install"
     const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"

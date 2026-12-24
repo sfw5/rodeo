@@ -60,14 +60,34 @@ class MainActivity : ComponentActivity() {
     val installApkPath = intent.getStringExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH)
     val stagedFolder = intent.getStringExtra(WidgetNotificationHelper.EXTRA_STAGED_FOLDER_PATH)
     val triggerExportScan = intent.getBooleanExtra("trigger_export_scan", false)
+    val requestTermuxPermission = intent.getBooleanExtra(EXTRA_REQUEST_TERMUX_PERMISSION, false)
+    val openExportSettings = intent.getBooleanExtra(EXTRA_OPEN_EXPORT_SETTINGS, false)
+    val setupReason = intent.getStringExtra(EXTRA_TERMUX_SETUP_REASON).orEmpty()
+    val setupCommand = intent.getStringExtra(EXTRA_TERMUX_SETUP_COMMAND).orEmpty()
     if (!stagedFolder.isNullOrBlank()) {
       viewModel.refreshLocalStorage()
     }
     if (triggerExportScan) {
       viewModel.onTriggeredExportScanFromTermux()
     }
+    if (requestTermuxPermission) {
+      viewModel.triggerTermuxPermissionPromptFromIntent()
+    }
+    if (openExportSettings) {
+      viewModel.openSettingsFromWidgetIntent()
+    }
+    if (setupReason.isNotBlank() && setupCommand.isNotBlank()) {
+      viewModel.showTermuxSetupPromptFromWidget(setupReason, setupCommand)
+    }
     if (!installApkPath.isNullOrBlank()) {
       viewModel.installApkByPath(installApkPath)
     }
+  }
+
+  companion object {
+    const val EXTRA_REQUEST_TERMUX_PERMISSION = "extra_request_termux_permission"
+    const val EXTRA_OPEN_EXPORT_SETTINGS = "extra_open_export_settings"
+    const val EXTRA_TERMUX_SETUP_REASON = "extra_termux_setup_reason"
+    const val EXTRA_TERMUX_SETUP_COMMAND = "extra_termux_setup_command"
   }
 }

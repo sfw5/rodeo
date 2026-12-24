@@ -1368,6 +1368,10 @@ object WidgetSyncEngine {
       val provider = ComponentName(appCtx, BuildProgressGlanceWidgetReceiver::class.java)
       val preview = RemoteViews(appCtx.packageName, R.layout.widget_build_progress_preview)
       mgr.setWidgetPreview(provider, AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN, preview)
+
+      val pipelineProvider = ComponentName(appCtx, AutoPipelineGlanceWidgetReceiver::class.java)
+      val pipelinePreview = RemoteViews(appCtx.packageName, R.layout.widget_auto_pipeline_preview)
+      mgr.setWidgetPreview(pipelineProvider, AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN, pipelinePreview)
     }
   }
 

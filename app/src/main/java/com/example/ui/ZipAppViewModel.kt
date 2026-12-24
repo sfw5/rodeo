@@ -16,6 +16,8 @@ import com.example.engine.TermuxLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
+import com.example.widget.AutoPipelineStatus
+import com.example.widget.AutoPipelineWidgetEngine
 import com.example.widget.InstallConfirmation
 import com.example.widget.RepoWidgetItem
 import com.example.widget.SharedRepoSync
@@ -91,6 +93,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
   val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+  private val _requestTermuxPermissionEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+  val requestTermuxPermissionEvents: SharedFlow<Unit> = _requestTermuxPermissionEvents.asSharedFlow()
+
+  private val _openSettingsTabEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+  val openSettingsTabEvents: SharedFlow<Unit> = _openSettingsTabEvents.asSharedFlow()
 
   private var pendingInstallAfterPermission: File? = null
   private var pendingReinstallAfterUninstall: SignatureMismatchPrompt? = null
@@ -215,6 +223,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                 isUpdate = event.isUpdate,
               )
             _uiState.update { it.copy(lastInstallConfirmation = confirmation) }
+            viewModelScope.launch {
+              AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
+            }
             val verb = if (event.isUpdate) "Updated" else "Installed"
             val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
             emitMessage("$verb ${event.repoSlug}$runPart successfully")
@@ -844,6 +855,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         lastExportScanStatus = "Watching ${updated.folderLabel}",
       )
     }
+    viewModelScope.launch {
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
+    }
     emitMessage("Export subfolder set: ${updated.folderLabel}")
     triggerDownloadsAutoPipelineIfReady(force = true)
     scanExportFolderNow(forceRescan = false)
@@ -855,6 +869,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       it.copy(
         exportFolderConfig = updated,
         lastExportScanStatus = null,
+      )
+    }
+    viewModelScope.launch {
+      val termuxReady =
+        _uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(
+        appContext,
+        if (termuxReady) AutoPipelineStatus.READY else AutoPipelineStatus.SETUP,
       )
     }
     emitMessage("Export subfolder cleared")
@@ -871,6 +893,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun triggerTermuxPermissionPromptFromIntent() {
+    _requestTermuxPermissionEvents.tryEmit(Unit)
+  }
+
+  fun openSettingsFromWidgetIntent() {
+    _openSettingsTabEvents.tryEmit(Unit)
+  }
+
+  fun showTermuxSetupPromptFromWidget(reason: String, command: String) {
+    _uiState.update {
+      it.copy(
+        pendingTermuxPrompt =
+          TermuxFallbackPrompt(
+            title = "Enable Termux Auto-Pipeline",
+            message = reason,
+            command = command,
+          ),
+      )
+    }
+  }
+
   fun dismissTermuxPrompt() {
     _uiState.update { it.copy(pendingTermuxPrompt = null) }
   }
@@ -879,9 +922,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     _uiState.update { it.copy(termuxConfig = TermuxApkBuilder.loadConfig(appContext)) }
     if (granted) {
       dismissTermuxPrompt()
+      viewModelScope.launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
+      }
       emitMessage("Termux automation enabled")
       triggerDownloadsAutoPipelineIfReady(force = true)
     } else {
+      viewModelScope.launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Permission needed")
+      }
       emitMessage("Termux permission denied — copy the command below into Termux instead")
     }
   }
@@ -899,6 +948,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
       }
     } else {
+      viewModelScope.launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Pick subfolder")
+      }
       emitMessage("APK ready in Download/ai-studio — pick that subfolder in Settings to auto-install")
     }
   }
@@ -921,17 +973,26 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         background = true,
         continuousWatch = false,
       )
-    if (result is TermuxLaunchResult.LaunchFailed && (!hasShownAutoTermuxPrompt || force)) {
-      hasShownAutoTermuxPrompt = true
-      _uiState.update {
-        it.copy(
-          pendingTermuxPrompt =
-            TermuxFallbackPrompt(
-              title = "Enable Termux Auto-Pipeline",
-              message = result.reason,
-              command = result.fallbackCommand,
-            ),
-        )
+    if (result is TermuxLaunchResult.Started) {
+      viewModelScope.launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.RUNNING)
+      }
+    } else if (result is TermuxLaunchResult.LaunchFailed) {
+      viewModelScope.launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.SETUP, "Termux setup needed")
+      }
+      if (!hasShownAutoTermuxPrompt || force) {
+        hasShownAutoTermuxPrompt = true
+        _uiState.update {
+          it.copy(
+            pendingTermuxPrompt =
+              TermuxFallbackPrompt(
+                title = "Enable Termux Auto-Pipeline",
+                message = result.reason,
+                command = result.fallbackCommand,
+              ),
+          )
+        }
       }
     }
   }
@@ -1214,6 +1275,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           emitMessage(statusMsg)
         }
       }
+      val nextWidgetStatus =
+        when {
+          result.sourceProjectsToBuild.isNotEmpty() -> AutoPipelineStatus.RUNNING
+          result.readyToInstall.isNotEmpty() -> AutoPipelineStatus.DONE
+          else -> AutoPipelineStatus.READY
+        }
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, nextWidgetStatus)
     } finally {
       _uiState.update { it.copy(isScanningExportFolder = false) }
     }

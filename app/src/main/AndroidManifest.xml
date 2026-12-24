@@ -58,6 +58,14 @@
             android:taskAffinity=""
             android:excludeFromRecents="true" />
 
+        <activity
+            android:name=".AutoPipelineTrampolineActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+
         <service
             android:name=".widget.WidgetSyncService"
             android:exported="false"
@@ -79,6 +87,19 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/build_progress_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.AutoPipelineGlanceWidgetReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/widget_auto_pipeline_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/auto_pipeline_widget_info" />
         </receiver>
 
         <receiver

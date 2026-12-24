@@ -262,6 +262,44 @@ object WidgetNotificationHelper {
     mgr.notify(repoNotifId(item.repoSlug), notif)
   }
 
+  fun showExportReadyInstallNotification(
+    context: Context,
+    apkFile: java.io.File,
+    displayLabel: String,
+    isUpdate: Boolean,
+  ) {
+    if (!hasPermission(context) || !apkFile.exists()) return
+    ensureChannels(context)
+    val installIntent =
+      Intent(context, InstallTrampolineActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
+      }
+    val reqCode = apkFile.absolutePath.hashCode() and 0x7FFF
+    val installPi =
+      PendingIntent.getActivity(
+        context,
+        reqCode + 50,
+        installIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val actionWord = if (isUpdate) "Update" else "Install"
+    val cleanLabel = displayLabel.ifBlank { apkFile.name }
+    val notif =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("$actionWord Ready · $cleanLabel")
+        .setContentText("Tap to install built APK from Auto Pipeline")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(installPi)
+        .addAction(0, actionWord, installPi)
+        .build()
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(BUILD_NOTIF_BASE + 200 + (reqCode and 0x7F), notif)
+  }
+
   fun showInstalledNotification(
     context: Context,
     packageName: String,

@@ -85,6 +85,18 @@ fun MainScreen(viewModel: ZipAppViewModel) {
     viewModel.snackbarEvents.collect { msg -> snackbarHostState.showSnackbar(msg) }
   }
 
+  LaunchedEffect(Unit) {
+    viewModel.requestTermuxPermissionEvents.collect {
+      termuxPermissionLauncher.launch(TermuxApkBuilder.PERMISSION_RUN_COMMAND)
+    }
+  }
+
+  LaunchedEffect(Unit) {
+    viewModel.openSettingsTabEvents.collect {
+      currentTab = AssistantTab.SETTINGS
+    }
+  }
+
   Scaffold(
     contentWindowInsets = WindowInsets.safeDrawing,
     snackbarHost = { SnackbarHost(snackbarHostState) },
