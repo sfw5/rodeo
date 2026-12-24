@@ -12,6 +12,8 @@ import com.example.R
 import com.example.engine.ApkPackageInstaller
 import com.example.engine.FormatUtils
 import com.example.engine.ZipExtractionEngine
+import android.content.Intent
+import android.content.pm.PackageManager
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -21,6 +23,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -81,7 +84,7 @@ data class RepoWidgetItem(
       isInstalledOnDevice &&
         installedRunNumber > 0 &&
         runNumber > 0 &&
-        installedRunNumber == runNumber
+        installedRunNumber >= runNumber
 
   val isEffectivelyInstalled: Boolean
     get() =
@@ -151,6 +154,7 @@ data class WidgetConfig(
   val autoDownloadEnabled: Boolean = false,
   val autoInstallEnabled: Boolean = false,
   val pollIntervalSeconds: Int = 30,
+  val repoVariantPrefs: Map<String, String> = emptyMap(),
 )
 
 data class DiscoveredRepo(
@@ -169,6 +173,8 @@ data class PendingInstall(
   val expectedSha256: String,
   val prevLastUpdateTime: Long,
   val startedAtMs: Long,
+  val expectedVersionCode: Long = 0L,
+  val isReinstall: Boolean = false,
 )
 
 data class InstallConfirmation(
@@ -235,6 +241,7 @@ object WidgetSyncEngine {
   private const val KEY_AUTO_DOWNLOADED_RUNS = "auto_downloaded_runs"
   private const val KEY_NO_APK_RUNS = "no_apk_runs"
   private const val KEY_INSTALLED_RUNS = "installed_runs_json"
+  private const val KEY_REPO_VARIANT_PREFS = "repo_variant_prefs_json"
   private const val KEY_SELF_REPO_SLUG = "self_repo_slug"
   private const val DEFAULT_SELF_REPO_SLUG = "sfw5/rodeo"
   private const val KEY_SAF_TREE_URI = "saf_output_tree_uri"
@@ -247,6 +254,7 @@ object WidgetSyncEngine {
   private val pendingInstallMutex = Mutex()
   private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
   private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
+  private val discoveredRepoPackageCache = ConcurrentHashMap<String, String>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
 
@@ -291,7 +299,44 @@ object WidgetSyncEngine {
       autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, false),
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, false),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
+      repoVariantPrefs = loadRepoVariantPrefs(appCtx),
     )
+  }
+
+  fun loadRepoVariantPrefs(context: Context): Map<String, String> {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_REPO_VARIANT_PREFS, "{}") ?: "{}"
+    return runCatching {
+      val obj = JSONObject(raw)
+      buildMap {
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          val v = obj.optString(k).trim().lowercase(Locale.US)
+          if (v == "debug" || v == "release") {
+            put(k.lowercase(Locale.US), v)
+          }
+        }
+      }
+    }.getOrDefault(emptyMap())
+  }
+
+  fun saveRepoVariantPref(context: Context, repoSlug: String, variant: String) {
+    val cleanSlug = repoSlug.trim().lowercase(Locale.US)
+    if (cleanSlug.isBlank()) return
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val obj =
+      runCatching { JSONObject(prefs.getString(KEY_REPO_VARIANT_PREFS, "{}") ?: "{}") }
+        .getOrDefault(JSONObject())
+    val norm = variant.trim().lowercase(Locale.US)
+    if (norm == "debug" || norm == "release") {
+      obj.put(cleanSlug, norm)
+    } else {
+      obj.remove(cleanSlug)
+    }
+    prefs.edit().putString(KEY_REPO_VARIANT_PREFS, obj.toString()).commit()
+    backupConfigAndToken(appCtx)
   }
 
   private const val EXTERNAL_TOKEN_BACKUP_NAME = "archive_watcher_token_backup.txt"
@@ -339,6 +384,7 @@ object WidgetSyncEngine {
           put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, false))
           put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, false))
           put("pollInterval", prefs.getInt(KEY_POLL_INTERVAL, 30))
+          put("repoVariantPrefs", prefs.getString(KEY_REPO_VARIANT_PREFS, "{}"))
         }
       configFile.writeText(json.toString(), Charsets.UTF_8)
     }
@@ -349,6 +395,7 @@ object WidgetSyncEngine {
     val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val currentToken = normalizeToken(prefs.getString(KEY_TOKEN, "").orEmpty())
     val currentRepos = prefs.getString(KEY_REPOS, "").orEmpty()
+    val currentVariantPrefs = prefs.getString(KEY_REPO_VARIANT_PREFS, "").orEmpty()
 
     if (currentToken.isBlank()) {
       var restored = readTokenMirror(appCtx)
@@ -371,14 +418,28 @@ object WidgetSyncEngine {
       }
     }
 
-    if (currentRepos.isBlank()) {
+    if (currentRepos.isBlank() || currentVariantPrefs.isBlank() || currentVariantPrefs == "{}") {
       runCatching {
         val configFile = File(getBackupDir(appCtx), EXTERNAL_CONFIG_BACKUP_NAME)
         if (configFile.exists() && configFile.isFile) {
-          val savedRepos = JSONObject(configFile.readText(Charsets.UTF_8)).optString("repos", "")
-          if (savedRepos.isNotBlank()) {
-            prefs.edit().putString(KEY_REPOS, savedRepos).putBoolean(KEY_REPOS_SEEDED, true).commit()
+          val parsed = JSONObject(configFile.readText(Charsets.UTF_8))
+          val editor = prefs.edit()
+          var modified = false
+          if (currentRepos.isBlank()) {
+            val savedRepos = parsed.optString("repos", "")
+            if (savedRepos.isNotBlank()) {
+              editor.putString(KEY_REPOS, savedRepos).putBoolean(KEY_REPOS_SEEDED, true)
+              modified = true
+            }
           }
+          if (currentVariantPrefs.isBlank() || currentVariantPrefs == "{}") {
+            val savedVariants = parsed.optString("repoVariantPrefs", "")
+            if (savedVariants.isNotBlank() && savedVariants != "{}") {
+              editor.putString(KEY_REPO_VARIANT_PREFS, savedVariants)
+              modified = true
+            }
+          }
+          if (modified) editor.commit()
         }
       }
     }
@@ -627,9 +688,10 @@ object WidgetSyncEngine {
     if (explicitHint.isNotBlank()) return explicitHint
     if (repoSlug.isBlank()) return ""
     val appCtx = context.applicationContext
+    val slugKey = repoSlug.lowercase(Locale.US)
     val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
-    val savedPkg = root.optJSONObject(repoSlug.lowercase(Locale.US))?.optString("packageName").orEmpty()
+    val savedPkg = root.optJSONObject(slugKey)?.optString("packageName").orEmpty()
     if (savedPkg.isNotBlank()) return savedPkg
     val savedSelfSlug = prefs.getString(KEY_SELF_REPO_SLUG, "").orEmpty()
     if (
@@ -638,7 +700,94 @@ object WidgetSyncEngine {
     ) {
       return appCtx.packageName
     }
+
+    // Check cached discovered package (validating it is still installed)
+    val cached = discoveredRepoPackageCache[slugKey]
+    if (!cached.isNullOrBlank()) {
+      if (ApkPackageInstaller.getInstalledAppInfo(appCtx, cached) != null) {
+        return cached
+      } else {
+        discoveredRepoPackageCache.remove(slugKey)
+      }
+    }
+
+    // Fallback 1: discover package name from any staged APK on disk for this repo
+    val repoShortRaw = repoSlug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+    if (repoShortRaw.isNotBlank()) {
+      val diskPrefix = "${repoShortRaw}_"
+      val diskPkg =
+        runCatching {
+          ZipExtractionEngine(appCtx).getCentralOutputDir()
+            .listFiles()
+            ?.filter { it.isFile && it.name.startsWith(diskPrefix, ignoreCase = true) && it.name.lowercase(Locale.US).endsWith(".apk") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.firstNotNullOfOrNull { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }
+            .orEmpty()
+        }.getOrDefault("")
+      if (diskPkg.isNotBlank()) {
+        discoveredRepoPackageCache[slugKey] = diskPkg
+        return diskPkg
+      }
+    }
+
+    // Fallback 2: discover matching installed launcher app via manifest <queries> (no extra permissions)
+    val discoveredFromLauncher = discoverInstalledLauncherPackageForRepo(appCtx, repoSlug)
+    if (discoveredFromLauncher.isNotBlank()) {
+      discoveredRepoPackageCache[slugKey] = discoveredFromLauncher
+      return discoveredFromLauncher
+    }
+
     return ""
+  }
+
+  internal fun matchPackageFromCandidates(
+    repoSlug: String,
+    candidates: List<Pair<String, String>>,
+  ): String {
+    val repoToken = repoSlug.substringAfter("/").lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+    if (repoToken.length < 3 || candidates.isEmpty()) return ""
+
+    // 1. Exact package-name segment match or exact normalized app label match
+    val exactMatches =
+      candidates.filter { (pkg, label) ->
+        val segments = pkg.lowercase(Locale.US).split('.', '_', '-').map { it.replace(Regex("[^a-z0-9]"), "") }
+        val normLabel = label.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+        segments.any { it == repoToken } || (normLabel.isNotBlank() && normLabel == repoToken)
+      }.map { it.first }.distinct()
+    if (exactMatches.size == 1) return exactMatches.first()
+
+    // 2. Unique substring match when repo token is sufficiently specific
+    if (repoToken.length >= 4) {
+      val partialMatches =
+        candidates.filter { (pkg, label) ->
+          val normPkg = pkg.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+          val normLabel = label.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+          normPkg.contains(repoToken) || (normLabel.isNotBlank() && normLabel.contains(repoToken))
+        }.map { it.first }.distinct()
+      if (partialMatches.size == 1) return partialMatches.first()
+    }
+    return ""
+  }
+
+  private fun discoverInstalledLauncherPackageForRepo(context: Context, repoSlug: String): String {
+    return runCatching {
+      val pm = context.packageManager
+      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+      val resolveInfos =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.queryIntentActivities(intent, 0)
+        }
+      val candidates =
+        resolveInfos.mapNotNull { ri ->
+          val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+          val label = runCatching { ri.loadLabel(pm)?.toString().orEmpty() }.getOrDefault("")
+          pkg to label
+        }.distinctBy { it.first }
+      matchPackageFromCandidates(repoSlug, candidates)
+    }.getOrDefault("")
   }
 
   internal fun resolvePreferredVariant(
@@ -648,6 +797,9 @@ object WidgetSyncEngine {
     packageHint: String = "",
   ): String {
     val appCtx = context.applicationContext
+    val explicitPref = loadRepoVariantPrefs(appCtx)[repoSlug.lowercase(Locale.US)].orEmpty()
+    if (explicitPref == "debug" || explicitPref == "release") return explicitPref
+
     val pkg = resolvePackageHintForRepo(appCtx, repoSlug, packageHint)
     if (pkg.isNotBlank()) {
       val liveVariant = ApkPackageInstaller.getInstalledBuildVariant(appCtx, pkg)
@@ -834,7 +986,11 @@ object WidgetSyncEngine {
     backupConfigAndToken(context)
   }
 
-  fun recordPendingInstall(context: Context, apkFile: File) {
+  fun recordPendingInstall(
+    context: Context,
+    apkFile: File,
+    isReinstall: Boolean = false,
+  ) {
     if (!apkFile.exists()) return
     val appCtx = context.applicationContext
     val pkgInfo = ApkPackageInstaller.inspectApkPackage(appCtx, apkFile) ?: return
@@ -855,9 +1011,11 @@ object WidgetSyncEngine {
         put("packageName", pkgInfo.packageName)
         put("runNumber", matchedRepo?.runNumber ?: 0)
         put("versionName", pkgInfo.versionName)
+        put("expectedVersionCode", pkgInfo.versionCode)
         put("expectedSha256", sha)
         put("prevLastUpdateTime", prevInstalled?.lastUpdateTime ?: 0L)
         put("startedAtMs", System.currentTimeMillis())
+        put("isReinstall", isReinstall)
       }
     appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
@@ -881,6 +1039,8 @@ object WidgetSyncEngine {
         expectedSha256 = o.optString("expectedSha256"),
         prevLastUpdateTime = o.optLong("prevLastUpdateTime", 0L),
         startedAtMs = o.optLong("startedAtMs", 0L),
+        expectedVersionCode = o.optLong("expectedVersionCode", 0L),
+        isReinstall = o.optBoolean("isReinstall", false),
       )
     }.getOrNull()
   }
@@ -898,89 +1058,112 @@ object WidgetSyncEngine {
       val pending = loadPendingInstall(appCtx) ?: return@withLock null
       clearPendingInstall(appCtx)
 
-      val installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
-    val shaMatches =
-      installed != null &&
-        pending.expectedSha256.isNotBlank() &&
-        !installed.apkSha256.isNullOrBlank() &&
-        installed.apkSha256 == pending.expectedSha256
-    val freshUpdate =
-      installed != null &&
-        installed.lastUpdateTime > pending.prevLastUpdateTime &&
-        installed.lastUpdateTime >= (pending.startedAtMs - 5_000L)
-
-    if (installed != null && (shaMatches || freshUpdate)) {
-      val wasUpdate = pending.prevLastUpdateTime > 0L
-      val confirmedAt = installed.lastUpdateTime.takeIf { it > 0L } ?: System.currentTimeMillis()
-      val confirmation =
-        InstallConfirmation(
-          repoSlug = pending.repoSlug,
-          packageName = pending.packageName,
-          runNumber = pending.runNumber,
-          versionName = installed.versionName.ifBlank { pending.versionName },
-          installedAtMs = confirmedAt,
-          isUpdate = wasUpdate,
-        )
-      val snap = loadSnapshot(appCtx)
-      val updatedRepos =
-        snap.repos.map { item ->
-          if (item.repoSlug.equals(pending.repoSlug, ignoreCase = true) ||
-            item.apkPackageName.equals(pending.packageName, ignoreCase = true) ||
-            resolvePackageHintForRepo(appCtx, item.repoSlug, item.apkPackageName).equals(pending.packageName, ignoreCase = true)
-          ) {
-            val installedRun = item.runNumber.takeIf { it > 0 } ?: pending.runNumber
-            val resolvedPkg = item.apkPackageName.ifBlank { pending.packageName }
-            recordInstalledRun(
-              context = appCtx,
-              repoSlug = item.repoSlug,
-              runNumber = installedRun,
-              packageName = resolvedPkg,
-              sha256 = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 },
-              assetName = item.assetName,
-              artifactId = item.artifactId,
-              artifactDigestSha256 = item.artifactDigestSha256,
-            )
-            item.copy(
-              stage = WidgetRepoStage.INSTALLED,
-              progressPercent = 100,
-              badgeText = "INSTALLED",
-              detailText = formatInstalledDetail(installedRun, confirmedAt),
-              apkPackageName = resolvedPkg,
-              installedAtMs = confirmedAt,
-              installedRunNumber = installedRun,
-              isInstalledOnDevice = true,
-            )
-          } else {
-            item
-          }
+      var installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
+      var shaMatches = false
+      var freshUpdate = false
+      var versionMatchAfterStart = false
+      val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..120_000L
+      var attempts = 0
+      while (attempts < 5) {
+        shaMatches =
+          installed != null &&
+            pending.expectedSha256.isNotBlank() &&
+            !installed.apkSha256.isNullOrBlank() &&
+            installed.apkSha256 == pending.expectedSha256
+        freshUpdate =
+          installed != null &&
+            installed.lastUpdateTime > pending.prevLastUpdateTime &&
+            installed.lastUpdateTime >= (pending.startedAtMs - 5_000L)
+        versionMatchAfterStart =
+          installed != null &&
+            pending.expectedVersionCode > 0L &&
+            installed.versionCode == pending.expectedVersionCode &&
+            installed.lastUpdateTime >= (pending.startedAtMs - 5_000L)
+        if (installed != null && (shaMatches || freshUpdate || versionMatchAfterStart)) break
+        if (!isRecent) break
+        attempts++
+        if (attempts < 5) {
+          delay(200L)
+          installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
         }
-      saveAndBroadcast(appCtx, snap.copy(repos = sortReposForProductivity(updatedRepos)))
-      val notifRunKey = confirmation.runNumber.toLong().takeIf { it > 0L } ?: confirmedAt
-      if (loadConfig(appCtx).notificationsEnabled &&
-        markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, pending.repoSlug, notifRunKey)
-      ) {
-        WidgetNotificationHelper.showInstalledNotification(appCtx, pending.packageName, pending.repoSlug, confirmedAt)
       }
-      _events.tryEmit(
-        AssistantEvent.PackageInstalled(
-          repoSlug = confirmation.repoSlug,
-          packageName = confirmation.packageName,
-          runNumber = confirmation.runNumber,
-          versionName = confirmation.versionName,
-          isUpdate = confirmation.isUpdate,
-        ),
-      )
-      confirmation
-    } else {
-      val msg =
-        if (installed != null && pending.expectedSha256.isNotBlank() && !installed.apkSha256.isNullOrBlank()) {
-          "Update wasn't completed for ${pending.repoSlug} (signature mismatch or cancelled)."
-        } else {
-          "Install wasn't completed for ${pending.repoSlug}."
+
+      if (installed != null && (shaMatches || freshUpdate || versionMatchAfterStart)) {
+        val wasUpdate = pending.prevLastUpdateTime > 0L || pending.isReinstall
+        val confirmedAt = installed.lastUpdateTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val liveSha = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 }
+        val confirmation =
+          InstallConfirmation(
+            repoSlug = pending.repoSlug,
+            packageName = pending.packageName,
+            runNumber = pending.runNumber,
+            versionName = installed.versionName.ifBlank { pending.versionName },
+            installedAtMs = confirmedAt,
+            isUpdate = wasUpdate,
+          )
+        val snap = loadSnapshot(appCtx)
+        val updatedRepos =
+          snap.repos.map { item ->
+            if (item.repoSlug.equals(pending.repoSlug, ignoreCase = true) ||
+              item.apkPackageName.equals(pending.packageName, ignoreCase = true) ||
+              resolvePackageHintForRepo(appCtx, item.repoSlug, item.apkPackageName).equals(pending.packageName, ignoreCase = true)
+            ) {
+              val installedRun = item.runNumber.takeIf { it > 0 } ?: pending.runNumber
+              val resolvedPkg = item.apkPackageName.ifBlank { pending.packageName }
+              recordInstalledRun(
+                context = appCtx,
+                repoSlug = item.repoSlug,
+                runNumber = installedRun,
+                packageName = resolvedPkg,
+                sha256 = liveSha,
+                assetName = item.assetName,
+                artifactId = item.artifactId,
+                artifactDigestSha256 = item.artifactDigestSha256,
+              )
+              item.copy(
+                stage = WidgetRepoStage.INSTALLED,
+                progressPercent = 100,
+                badgeText = "INSTALLED",
+                detailText = formatInstalledDetail(installedRun, confirmedAt),
+                apkPackageName = resolvedPkg,
+                apkSha256 = liveSha.ifBlank { item.apkSha256 },
+                apkVersionCode = installed.versionCode.takeIf { it > 0L } ?: item.apkVersionCode,
+                apkVersionName = installed.versionName.ifBlank { item.apkVersionName },
+                installedAtMs = confirmedAt,
+                installedRunNumber = installedRun,
+                isInstalledOnDevice = true,
+              )
+            } else {
+              item
+            }
+          }
+        saveAndBroadcast(appCtx, snap.copy(repos = sortReposForProductivity(updatedRepos)))
+        val notifRunKey = confirmation.runNumber.toLong().takeIf { it > 0L } ?: confirmedAt
+        if (loadConfig(appCtx).notificationsEnabled &&
+          markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, pending.repoSlug, notifRunKey)
+        ) {
+          WidgetNotificationHelper.showInstalledNotification(appCtx, pending.packageName, pending.repoSlug, confirmedAt)
         }
-      _events.tryEmit(AssistantEvent.InstallNotCompleted(pending.repoSlug, msg))
-      null
-    }
+        _events.tryEmit(
+          AssistantEvent.PackageInstalled(
+            repoSlug = confirmation.repoSlug,
+            packageName = confirmation.packageName,
+            runNumber = confirmation.runNumber,
+            versionName = confirmation.versionName,
+            isUpdate = confirmation.isUpdate,
+          ),
+        )
+        confirmation
+      } else {
+        val msg =
+          if (installed != null && pending.expectedSha256.isNotBlank() && !installed.apkSha256.isNullOrBlank()) {
+            "Update wasn't completed for ${pending.repoSlug} (signature mismatch or cancelled)."
+          } else {
+            "Install wasn't completed for ${pending.repoSlug}."
+          }
+        _events.tryEmit(AssistantEvent.InstallNotCompleted(pending.repoSlug, msg))
+        null
+      }
     }
   }
 
@@ -1212,12 +1395,12 @@ object WidgetSyncEngine {
 
     when (preferredVariant.lowercase()) {
       "debug" -> {
-        if (lower.contains("debug")) score += 45
-        if (lower.contains("release")) score += 15
+        if (lower.contains("debug")) score += 60
+        if (lower.contains("release")) score += 10
       }
       "release" -> {
-        if (lower.contains("release")) score += 45
-        if (lower.contains("debug")) score += 15
+        if (lower.contains("release")) score += 60
+        if (lower.contains("debug")) score += 10
       }
       else -> {
         if (lower.contains("release")) score += 30
@@ -1792,15 +1975,17 @@ object WidgetSyncEngine {
         val resolvedPkg = pkgInfo?.packageName.orEmpty()
         val devStatus = resolveDeviceInstalledRun(appCtx, item.repoSlug, resolvedPkg)
         val sameRunInstalled =
-          devStatus.isInstalled && item.runNumber > 0 && devStatus.installedRunNumber == item.runNumber
+          devStatus.isInstalled && item.runNumber > 0 && devStatus.installedRunNumber >= item.runNumber
         val effectiveInstalled = isInstalled || sameRunInstalled
         val resolvedInstalledAt =
           if (effectiveInstalled) resolveInstalledTimestamp(appCtx, resolvedPkg.ifBlank { devStatus.packageName }, item.installedAtMs) else 0L
         val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
+        val isUpdateOnDevice = devStatus.isInstalled
         val detail =
           when {
             bestApk == null -> "${runTag}No APK inside artifact"
             effectiveInstalled -> formatInstalledDetail(item.runNumber, resolvedInstalledAt)
+            isUpdateOnDevice -> "Update · ${runTag}Ready · Tap Update"
             else -> "NEW · ${runTag}Ready · Tap Install"
           }
 
@@ -1814,6 +1999,7 @@ object WidgetSyncEngine {
           when {
             bestApk == null -> "NO APK"
             effectiveInstalled -> "INSTALLED"
+            isUpdateOnDevice -> "UPDATE"
             else -> "NEW"
           }
 
@@ -1934,13 +2120,66 @@ object WidgetSyncEngine {
     val updatedRepos =
       snap.repos.map { item ->
         val devStatus = resolveDeviceInstalledRun(appCtx, item.repoSlug, item.apkPackageName)
-        // Never let an older installed package overwrite an active, failed, or not-yet-downloaded newer build
+        val resolvedPkgHint = item.apkPackageName.ifBlank { devStatus.packageName }
+        val sameRunInstalled =
+          devStatus.isInstalled && item.runNumber > 0 && devStatus.installedRunNumber >= item.runNumber
+        // Never let an older installed package overwrite an active or failed build
         if (item.stage != WidgetRepoStage.STAGED && item.stage != WidgetRepoStage.INSTALLED) {
+          if (item.stage == WidgetRepoStage.READY) {
+            val shaMatch =
+              if (devStatus.isInstalled) {
+                checkInstalledMatchBySha256(
+                  context = appCtx,
+                  repoSlug = item.repoSlug,
+                  packageHint = resolvedPkgHint,
+                  artifactId = item.artifactId,
+                  artifactDigestSha256 = item.artifactDigestSha256,
+                  candidateApkSha256 = item.apkSha256,
+                  stagedApkPath = item.stagedApkPath,
+                )
+              } else {
+                Sha256InstallMatch(false, "", "", 0L, 0)
+              }
+            if (sameRunInstalled || shaMatch.matched) {
+              val resolvedPkg = resolvedPkgHint.ifBlank { shaMatch.packageName }
+              val resolvedInstalledAt =
+                resolveInstalledTimestamp(appCtx, resolvedPkg, shaMatch.installedAtMs.takeIf { it > 0L } ?: item.installedAtMs)
+              val installedRun = item.runNumber.takeIf { it > 0 } ?: devStatus.installedRunNumber.takeIf { it > 0 } ?: shaMatch.matchedRunNumber
+              val nextItem =
+                item.copy(
+                  stage = WidgetRepoStage.INSTALLED,
+                  progressPercent = 100,
+                  badgeText = "INSTALLED",
+                  detailText = formatInstalledDetail(installedRun, resolvedInstalledAt),
+                  apkPackageName = resolvedPkg,
+                  apkSha256 = shaMatch.installedApkSha256.ifBlank { item.apkSha256 },
+                  installedAtMs = resolvedInstalledAt,
+                  installedRunNumber = installedRun,
+                  isInstalledOnDevice = true,
+                )
+              if (nextItem != item) changed = true
+              return@map nextItem
+            }
+          }
+          val normalizedBadge =
+            if (item.stage == WidgetRepoStage.READY && devStatus.isInstalled && item.badgeText.equals("NEW", ignoreCase = true)) {
+              "UPDATE"
+            } else {
+              item.badgeText
+            }
+          val normalizedDetail =
+            if (item.stage == WidgetRepoStage.READY && devStatus.isInstalled && item.detailText.startsWith("NEW · ")) {
+              "Update · " + item.detailText.removePrefix("NEW · ")
+            } else {
+              item.detailText
+            }
           val refreshed =
             item.copy(
+              badgeText = normalizedBadge,
+              detailText = normalizedDetail,
               installedRunNumber = devStatus.installedRunNumber,
               isInstalledOnDevice = devStatus.isInstalled,
-              apkPackageName = item.apkPackageName.ifBlank { devStatus.packageName },
+              apkPackageName = resolvedPkgHint,
             )
           if (refreshed != item) changed = true
           return@map refreshed
@@ -1948,15 +2187,14 @@ object WidgetSyncEngine {
         val stagedFile = item.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)
         val hasStagedFile = stagedFile != null && stagedFile.exists()
         val runTag = if (item.runNumber > 0) "#${item.runNumber} · " else ""
-        val sameRunInstalled =
-          devStatus.isInstalled && item.runNumber > 0 && devStatus.installedRunNumber == item.runNumber
+        val activeBadge = if (devStatus.isInstalled) "UPDATE" else "NEW"
 
         when {
-          (hasStagedFile || item.apkSha256.isNotBlank()) && item.apkPackageName.isNotBlank() -> {
+          (hasStagedFile || item.apkSha256.isNotBlank()) && resolvedPkgHint.isNotBlank() -> {
             val installedMatch =
               ApkPackageInstaller.isStagedApkCurrentlyInstalled(
                 context = appCtx,
-                packageName = item.apkPackageName,
+                packageName = resolvedPkgHint,
                 requiredVersionCode = item.apkVersionCode,
                 requiredVersionName = item.apkVersionName,
                 stagedApkSha256 = item.apkSha256,
@@ -1965,13 +2203,13 @@ object WidgetSyncEngine {
               )
             if (installedMatch || sameRunInstalled) {
               val resolvedInstalledAt =
-                resolveInstalledTimestamp(appCtx, item.apkPackageName, item.installedAtMs)
+                resolveInstalledTimestamp(appCtx, resolvedPkgHint, item.installedAtMs)
               if (installedMatch) {
                 recordInstalledRun(
                   context = appCtx,
                   repoSlug = item.repoSlug,
                   runNumber = item.runNumber,
-                  packageName = item.apkPackageName,
+                  packageName = resolvedPkgHint,
                   sha256 = item.apkSha256,
                   assetName = item.assetName,
                   artifactId = item.artifactId,
@@ -1985,8 +2223,9 @@ object WidgetSyncEngine {
                   badgeText = "INSTALLED",
                   detailText = formatInstalledDetail(item.runNumber, resolvedInstalledAt),
                   stagedApkPath = if (hasStagedFile) item.stagedApkPath else "",
+                  apkPackageName = resolvedPkgHint,
                   installedAtMs = resolvedInstalledAt,
-                  installedRunNumber = item.runNumber,
+                  installedRunNumber = item.runNumber.takeIf { it > 0 } ?: devStatus.installedRunNumber,
                   isInstalledOnDevice = true,
                 )
               if (nextItem != item) changed = true
@@ -1996,8 +2235,11 @@ object WidgetSyncEngine {
                 item.copy(
                   stage = WidgetRepoStage.STAGED,
                   progressPercent = 100,
-                  badgeText = "NEW",
-                  detailText = "NEW · ${runTag}Ready · Tap to install",
+                  badgeText = activeBadge,
+                  detailText =
+                    if (devStatus.isInstalled) "Update · ${runTag}Ready · Tap to update"
+                    else "NEW · ${runTag}Ready · Tap to install",
+                  apkPackageName = resolvedPkgHint,
                   installedAtMs = 0L,
                   installedRunNumber = devStatus.installedRunNumber,
                   isInstalledOnDevice = devStatus.isInstalled,
@@ -2011,9 +2253,12 @@ object WidgetSyncEngine {
               item.copy(
                 stage = WidgetRepoStage.READY,
                 progressPercent = 100,
-                badgeText = "NEW",
-                detailText = "NEW · ${runTag}Not installed · Tap to download",
+                badgeText = activeBadge,
+                detailText =
+                  if (devStatus.isInstalled) "Update · ${runTag}Tap to download"
+                  else "NEW · ${runTag}Not installed · Tap to download",
                 stagedApkPath = "",
+                apkPackageName = resolvedPkgHint,
                 installedAtMs = 0L,
                 installedRunNumber = devStatus.installedRunNumber,
                 isInstalledOnDevice = devStatus.isInstalled,
@@ -2023,8 +2268,8 @@ object WidgetSyncEngine {
             }
           }
 
-          item.stage == WidgetRepoStage.INSTALLED && item.apkPackageName.isNotBlank() -> {
-            val installedNow = ApkPackageInstaller.getInstalledAppInfo(appCtx, item.apkPackageName) != null
+          item.stage == WidgetRepoStage.INSTALLED && resolvedPkgHint.isNotBlank() -> {
+            val installedNow = ApkPackageInstaller.getInstalledAppInfo(appCtx, resolvedPkgHint) != null
             if (!installedNow) {
               changed = true
               if (item.downloadUrl.isNotBlank()) {
@@ -2053,6 +2298,7 @@ object WidgetSyncEngine {
             } else {
               val nextItem =
                 item.copy(
+                  apkPackageName = resolvedPkgHint,
                   installedRunNumber = item.installedRunNumber.takeIf { it > 0 } ?: item.runNumber,
                   isInstalledOnDevice = true,
                 )
@@ -2062,8 +2308,7 @@ object WidgetSyncEngine {
           }
 
           item.stage == WidgetRepoStage.STAGED && !hasStagedFile && sameRunInstalled -> {
-            val resolvedPkg = item.apkPackageName.ifBlank { devStatus.packageName }
-            val resolvedInstalledAt = resolveInstalledTimestamp(appCtx, resolvedPkg, item.installedAtMs)
+            val resolvedInstalledAt = resolveInstalledTimestamp(appCtx, resolvedPkgHint, item.installedAtMs)
             changed = true
             item.copy(
               stage = WidgetRepoStage.INSTALLED,
@@ -2071,7 +2316,7 @@ object WidgetSyncEngine {
               badgeText = "INSTALLED",
               detailText = formatInstalledDetail(item.runNumber, resolvedInstalledAt),
               stagedApkPath = "",
-              apkPackageName = resolvedPkg,
+              apkPackageName = resolvedPkgHint,
               installedAtMs = resolvedInstalledAt,
               installedRunNumber = item.runNumber,
               isInstalledOnDevice = true,
@@ -2083,9 +2328,12 @@ object WidgetSyncEngine {
             item.copy(
               stage = WidgetRepoStage.READY,
               progressPercent = 100,
-              badgeText = "NEW",
-              detailText = "NEW · ${runTag}Tap to download",
+              badgeText = activeBadge,
+              detailText =
+                if (devStatus.isInstalled) "Update · ${runTag}Tap to download"
+                else "NEW · ${runTag}Tap to download",
               stagedApkPath = "",
+              apkPackageName = resolvedPkgHint,
               installedAtMs = 0L,
               installedRunNumber = devStatus.installedRunNumber,
               isInstalledOnDevice = devStatus.isInstalled,
@@ -2482,7 +2730,7 @@ object WidgetSyncEngine {
         }
         val devStatus = resolveDeviceInstalledRun(context, slug, existing.apkPackageName)
         val sameRunInstalled =
-          devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber == runNumber
+          devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber >= runNumber
         val effectiveInstalled = isInstalled || sameRunInstalled
         return if (effectiveInstalled) {
           val resolvedPkg = existing.apkPackageName.ifBlank { devStatus.packageName }
@@ -2508,8 +2756,10 @@ object WidgetSyncEngine {
         } else {
           existing.copy(
             stage = WidgetRepoStage.STAGED,
-            badgeText = "NEW",
-            detailText = "NEW · ${stagedRunTag}Ready · Tap to install",
+            badgeText = if (devStatus.isInstalled) "UPDATE" else "NEW",
+            detailText =
+              if (devStatus.isInstalled) "Update · ${stagedRunTag}Ready · Tap to update"
+              else "NEW · ${stagedRunTag}Ready · Tap to install",
             branch = branch.ifBlank { existing.branch },
             workflowTitle = displayTitle.ifBlank { existing.workflowTitle },
             htmlUrl = htmlUrl.ifBlank { existing.htmlUrl },
@@ -2584,7 +2834,7 @@ object WidgetSyncEngine {
             )
           val devStatus = resolveDeviceInstalledRun(context, slug, pkgInfo.packageName)
           val sameRunInstalled =
-            devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber == runNumber
+            devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber >= runNumber
           val effectiveInstalled = isInstalled || sameRunInstalled
           if (isInstalled) {
             recordInstalledRun(
@@ -2611,10 +2861,18 @@ object WidgetSyncEngine {
             workflowTitle = displayTitle,
             stage = if (effectiveInstalled) WidgetRepoStage.INSTALLED else WidgetRepoStage.STAGED,
             progressPercent = 100,
-            badgeText = if (effectiveInstalled) "INSTALLED" else "NEW",
+            badgeText =
+              when {
+                effectiveInstalled -> "INSTALLED"
+                devStatus.isInstalled -> "UPDATE"
+                else -> "NEW"
+              },
             detailText =
-              if (effectiveInstalled) formatInstalledDetail(runNumber, resolvedInstalledAt)
-              else "NEW · ${stagedRunTag}Ready · Tap to install",
+              when {
+                effectiveInstalled -> formatInstalledDetail(runNumber, resolvedInstalledAt)
+                devStatus.isInstalled -> "Update · ${stagedRunTag}Ready · Tap to update"
+                else -> "NEW · ${stagedRunTag}Ready · Tap to install"
+              },
             downloadUrl = bestUrl,
             assetName = bestAssetName,
             sizeBytes = bestSize,
@@ -2683,7 +2941,7 @@ object WidgetSyncEngine {
     }
 
     val devStatus = resolveDeviceInstalledRun(context, slug, existing?.apkPackageName.orEmpty())
-    if (devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber == runNumber) {
+    if (devStatus.isInstalled && runNumber > 0 && devStatus.installedRunNumber >= runNumber) {
       val resolvedInstalledAt =
         resolveInstalledTimestamp(context, devStatus.packageName, existing?.installedAtMs ?: 0L)
       return RepoWidgetItem(
@@ -2704,12 +2962,14 @@ object WidgetSyncEngine {
         artifactId = bestArtifactId,
         artifactDigestSha256 = bestDigest,
         installedAtMs = resolvedInstalledAt,
-        installedRunNumber = runNumber,
+        installedRunNumber = devStatus.installedRunNumber,
         isInstalledOnDevice = true,
       )
     }
     val sizeTag = if (bestSize > 0L) " (${FormatUtils.formatBytes(bestSize)})" else ""
     val hasValidArtifact = bestUrl.isNotBlank()
+    val pendingLabel = if (devStatus.isInstalled) "UPDATE" else "NEW"
+    val pendingPrefix = if (devStatus.isInstalled) "Update" else "NEW"
     return RepoWidgetItem(
       repoSlug = slug,
       runId = runId,
@@ -2718,9 +2978,9 @@ object WidgetSyncEngine {
       workflowTitle = displayTitle,
       stage = WidgetRepoStage.READY,
       progressPercent = 100,
-      badgeText = if (hasValidArtifact) "NEW" else "100%",
+      badgeText = if (hasValidArtifact) pendingLabel else "100%",
       detailText =
-        if (hasValidArtifact) "NEW · $runTag$branchTag$bestAssetName$sizeTag"
+        if (hasValidArtifact) "$pendingPrefix · $runTag$branchTag$bestAssetName$sizeTag"
         else "${runTag}Passed · No artifact found",
       downloadUrl = bestUrl,
       assetName = bestAssetName,

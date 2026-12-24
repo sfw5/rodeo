@@ -266,7 +266,7 @@ private fun BuildProgressWidgetContent(
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                   ) {
                     Text(
-                      text = "NEW",
+                      text = if (item.isInstalledOnDevice) "UPDATE" else "NEW",
                       style = TextStyle(color = amber, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                       maxLines = 1,
                     )
@@ -284,7 +284,7 @@ private fun BuildProgressWidgetContent(
                         .padding(horizontal = 8.dp, vertical = 3.dp),
                   ) {
                     Text(
-                      text = "Install",
+                      text = if (item.isInstalledOnDevice) "Update" else "Install",
                       style = TextStyle(color = onPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                       maxLines = 1,
                     )
@@ -297,7 +297,7 @@ private fun BuildProgressWidgetContent(
                         .padding(horizontal = 6.dp, vertical = 3.dp),
                   ) {
                     Text(
-                      text = "NEW",
+                      text = if (item.isInstalledOnDevice) "UPDATE" else "NEW",
                       style = TextStyle(color = amber, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                       maxLines = 1,
                     )

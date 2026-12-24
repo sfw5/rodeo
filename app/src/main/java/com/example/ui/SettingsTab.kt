@@ -30,6 +30,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileOpen
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LaptopWindows
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material.icons.outlined.Widgets
@@ -78,6 +80,7 @@ private const val GITHUB_CREATE_TOKEN_URL =
   "https://github.com/settings/tokens/new?description=GitHub+Assistant+Android&scopes=repo"
 
 private val POLL_OPTIONS = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
+private val VARIANT_OPTIONS = listOf("" to "Auto", "debug" to "Debug", "release" to "Release")
 
 @Composable
 fun SettingsTab(
@@ -89,6 +92,11 @@ fun SettingsTab(
   onSetPollInterval: (Int) -> Unit,
   onAddRepo: (String) -> Unit,
   onRemoveRepo: (String) -> Unit,
+  onSetRepoVariant: (String, String) -> Unit,
+  onSelectExportFolder: (Uri) -> Unit,
+  onClearExportFolder: () -> Unit,
+  onSetAutoInstallExportZips: (Boolean) -> Unit,
+  onScanExportFolderNow: () -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
@@ -112,6 +120,13 @@ fun SettingsTab(
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri != null) {
         onImportReposConf(uri)
+      }
+    }
+
+  val exportFolderLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) {
+        onSelectExportFolder(uri)
       }
     }
 
@@ -358,27 +373,159 @@ fun SettingsTab(
           }
 
           state.widgetConfig.trackedRepos.forEach { slug ->
+            val currentVariant = state.widgetConfig.repoVariantPrefs[slug.lowercase()].orEmpty()
+            Column(
+              modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Text(
+                  text = slug,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                  onClick = { onRemoveRepo(slug) },
+                  modifier = Modifier.testTag("remove_repo_$slug"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Remove $slug",
+                    modifier = Modifier.size(18.dp),
+                  )
+                }
+              }
+              Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = "APK:",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                VARIANT_OPTIONS.forEach { (value, label) ->
+                  val chipTagValue = value.ifBlank { "auto" }
+                  FilterChip(
+                    selected = currentVariant == value,
+                    onClick = { onSetRepoVariant(slug, value) },
+                    label = { Text(label) },
+                    modifier = Modifier.testTag("repo_variant_${slug}_$chipTagValue"),
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // AI Studio Export Folder (.zip Auto-Install) Card
+    item {
+      val hasExportFolder = state.exportFolderConfig.treeUri.isNotBlank()
+      Surface(
+        modifier = Modifier.fillMaxWidth().testTag("export_folder_settings_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.FolderZip,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "AI Studio Export Folder",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text =
+                  if (hasExportFolder) {
+                    "Folder: ${state.exportFolderConfig.folderLabel}"
+                  } else {
+                    "Pick your AI Studio export or Downloads folder to extract and install new .zip APK builds automatically."
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilledTonalButton(
+              onClick = { exportFolderLauncher.launch(null) },
+              modifier = Modifier.weight(1f).height(48.dp).testTag("choose_export_folder_button"),
+            ) {
+              Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text(if (hasExportFolder) "Change Folder" else "Choose Folder", maxLines = 1)
+            }
+            if (hasExportFolder) {
+              OutlinedButton(
+                onClick = onClearExportFolder,
+                modifier = Modifier.height(48.dp).testTag("clear_export_folder_button"),
+              ) {
+                Text("Clear", maxLines = 1)
+              }
+            }
+          }
+
+          if (hasExportFolder) {
             Row(
               modifier = Modifier.fillMaxWidth(),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.SpaceBetween,
             ) {
               Text(
-                text = slug,
+                text = "Auto-install new .zip exports",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.weight(1f),
               )
-              IconButton(
-                onClick = { onRemoveRepo(slug) },
-                modifier = Modifier.testTag("remove_repo_$slug"),
-              ) {
-                Icon(
-                  imageVector = Icons.Outlined.Close,
-                  contentDescription = "Remove $slug",
-                  modifier = Modifier.size(18.dp),
-                )
+              Switch(
+                checked = state.exportFolderConfig.autoInstallEnabled,
+                onCheckedChange = onSetAutoInstallExportZips,
+                modifier = Modifier.testTag("auto_install_export_zips_toggle"),
+              )
+            }
+
+            OutlinedButton(
+              onClick = onScanExportFolderNow,
+              enabled = !state.isScanningExportFolder,
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("scan_export_folder_button"),
+            ) {
+              if (state.isScanningExportFolder) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Scanning .zip files…", maxLines = 1)
+              } else {
+                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Scan Export Folder Now", maxLines = 1)
               }
+            }
+
+            state.lastExportScanStatus?.let { status ->
+              Text(
+                text = status,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("export_folder_scan_status"),
+              )
             }
           }
         }

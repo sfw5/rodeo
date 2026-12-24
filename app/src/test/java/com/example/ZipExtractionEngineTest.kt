@@ -1040,4 +1040,164 @@ class ZipExtractionEngineTest {
     assertEquals("Building", cmpBuilding.deltaText)
     assertFalse(cmpBuilding.isUpToDate)
   }
+
+  @Test
+  fun reinstallReconcilesReadyToInstalledAndShowsUpdateForInstalledApps() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val testPkg = "com.aistudio.mycoolapp.abc123"
+    val apkFile = File(context.cacheDir, "reinstalled_r30.apk").apply { writeText("reinstalled-apk-bytes") }
+
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = testPkg
+        versionName = "1.0.30"
+        @Suppress("DEPRECATION")
+        versionCode = 30
+        longVersionCode = 30L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = testPkg
+            sourceDir = apkFile.absolutePath
+          }
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    // Package candidate matching finds exact package segment or label after fresh reinstall
+    assertEquals(
+      testPkg,
+      WidgetSyncEngine.matchPackageFromCandidates(
+        repoSlug = "sfw5/my-cool-app",
+        candidates = listOf(testPkg to "My Cool App", "com.other.app" to "Other"),
+      ),
+    )
+
+    // Reconciling a READY item whose installed run matches >= latest run transitions directly to INSTALLED (no NEW)
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("sfw5/my-cool-app", "sfw5/older-installed"))
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/my-cool-app",
+              runId = 7001L,
+              runNumber = 30,
+              stage = WidgetRepoStage.READY,
+              progressPercent = 100,
+              badgeText = "NEW",
+              detailText = "NEW · #30 · app-debug.apk",
+              downloadUrl = "https://example.com/30.zip",
+              apkPackageName = testPkg,
+            ),
+            RepoWidgetItem(
+              repoSlug = "sfw5/older-installed",
+              runId = 7002L,
+              runNumber = 35,
+              stage = WidgetRepoStage.READY,
+              progressPercent = 100,
+              badgeText = "NEW",
+              detailText = "NEW · #35 · app-debug.apk",
+              downloadUrl = "https://example.com/35.zip",
+              apkPackageName = testPkg,
+            ),
+          ),
+      ),
+    )
+
+    val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
+    val sameRunItem = reconciled.repos.first { it.repoSlug == "sfw5/my-cool-app" }
+    assertEquals(WidgetRepoStage.INSTALLED, sameRunItem.stage)
+    assertEquals("INSTALLED", sameRunItem.badgeText)
+    assertTrue(sameRunItem.isInstalledOnDevice)
+    assertTrue(sameRunItem.isEffectivelyInstalled)
+
+    val olderInstalledItem = reconciled.repos.first { it.repoSlug == "sfw5/older-installed" }
+    assertEquals(WidgetRepoStage.READY, olderInstalledItem.stage)
+    assertEquals("UPDATE", olderInstalledItem.badgeText)
+    assertTrue(olderInstalledItem.detailText.startsWith("Update · "))
+    assertTrue(olderInstalledItem.isInstalledOnDevice)
+
+    apkFile.delete()
+  }
+
+  @Test
+  fun perRepoVariantPreferenceOverridesAutoDetection() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val debugPkg = "com.example.pref.debug"
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = debugPkg
+        versionName = "1.0"
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = debugPkg
+            flags = android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
+          }
+      },
+    )
+
+    // Without explicit override, live FLAG_DEBUGGABLE chooses debug
+    WidgetSyncEngine.saveRepoVariantPref(context, "owner/pref-app", "")
+    assertEquals(
+      "debug",
+      WidgetSyncEngine.resolvePreferredVariant(context, "owner/pref-app", packageHint = debugPkg),
+    )
+
+    // Pinning repo to release overrides live debug flag
+    WidgetSyncEngine.saveRepoVariantPref(context, "owner/pref-app", "release")
+    assertEquals("release", WidgetSyncEngine.loadConfig(context).repoVariantPrefs["owner/pref-app"])
+    assertEquals(
+      "release",
+      WidgetSyncEngine.resolvePreferredVariant(context, "owner/pref-app", packageHint = debugPkg),
+    )
+
+    // Clearing back to Auto resumes live detection
+    WidgetSyncEngine.saveRepoVariantPref(context, "owner/pref-app", "")
+    assertFalse(WidgetSyncEngine.loadConfig(context).repoVariantPrefs.containsKey("owner/pref-app"))
+    assertEquals(
+      "debug",
+      WidgetSyncEngine.resolvePreferredVariant(context, "owner/pref-app", packageHint = debugPkg),
+    )
+  }
+
+  @Test
+  fun exportFolderWatcherFiltersZipsFormatsLabelsAndDetectsInnerApks() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    assertTrue(com.example.engine.ExportFolderWatcher.isZipDocument("ai-studio-export.zip", null))
+    assertTrue(com.example.engine.ExportFolderWatcher.isZipDocument("archive", "application/zip"))
+    assertFalse(com.example.engine.ExportFolderWatcher.isZipDocument("notes.txt", "text/plain"))
+
+    assertEquals(
+      "Download/ai-studio",
+      com.example.engine.ExportFolderWatcher.formatTreeUriLabel(
+        rawUriString = "content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio",
+        docId = "primary:Download/ai-studio",
+      ),
+    )
+
+    val fp = com.example.engine.ExportFolderWatcher.buildZipEntryFingerprint("doc-42", 123456L, 9999L)
+    assertFalse(com.example.engine.ExportFolderWatcher.isZipProcessed(context, fp))
+    com.example.engine.ExportFolderWatcher.markZipProcessed(context, fp)
+    assertTrue(com.example.engine.ExportFolderWatcher.isZipProcessed(context, fp))
+
+    val apkZip = File(context.cacheDir, "export_with_apk.zip")
+    ZipOutputStream(FileOutputStream(apkZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("out/app-debug.apk"))
+      zos.write("fake-apk".toByteArray())
+      zos.closeEntry()
+    }
+    val sourceOnlyZip = File(context.cacheDir, "export_source_only.zip")
+    ZipOutputStream(FileOutputStream(sourceOnlyZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("app/build.gradle.kts"))
+      zos.write("plugins {}".toByteArray())
+      zos.closeEntry()
+    }
+
+    assertTrue(apkZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
+    assertFalse(sourceOnlyZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
+
+    apkZip.delete()
+    sourceOnlyZip.delete()
+  }
 }

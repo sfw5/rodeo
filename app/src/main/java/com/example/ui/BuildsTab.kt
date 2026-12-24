@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.OpenInNew
@@ -67,6 +68,7 @@ fun BuildsTab(
   onInstallApk: (File) -> Unit,
   onOpenInstallPermission: () -> Unit,
   onDismissInstallConfirmation: () -> Unit,
+  onScanExportFolderNow: () -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
@@ -273,6 +275,64 @@ fun BuildsTab(
               }
               Spacer(modifier = Modifier.width(6.dp))
               Text("Install All ($readyCount)", maxLines = 1)
+            }
+          }
+        }
+      }
+    }
+
+    // AI Studio Export Folder Quick Bar (when configured)
+    if (state.exportFolderConfig.treeUri.isNotBlank()) {
+      item {
+        Surface(
+          modifier = Modifier.fillMaxWidth().testTag("builds_export_folder_card"),
+          shape = MaterialTheme.shapes.large,
+          color = MaterialTheme.colorScheme.surface,
+          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.FolderZip,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = "AI Studio Export · ${state.exportFolderConfig.folderLabel}",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text =
+                  state.lastExportScanStatus
+                    ?: if (state.exportFolderConfig.autoInstallEnabled) {
+                      "Auto-installing new .zip builds"
+                    } else {
+                      "Auto-install paused · tap Scan to check .zip files"
+                    },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            FilledTonalButton(
+              onClick = onScanExportFolderNow,
+              enabled = !state.isScanningExportFolder,
+              modifier = Modifier.height(48.dp).testTag("builds_scan_export_folder_button"),
+            ) {
+              if (state.isScanningExportFolder) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+              } else {
+                Text("Scan .zip", maxLines = 1)
+              }
             }
           }
         }
@@ -511,8 +571,14 @@ private fun RepoBuildCard(
         }
 
         Surface(shape = MaterialTheme.shapes.small, color = badgeBg) {
+          val displayBadge =
+            when {
+              isEffectivelyInstalled -> "INSTALLED"
+              item.isInstalledOnDevice && item.badgeText.equals("NEW", ignoreCase = true) -> "UPDATE"
+              else -> item.badgeText
+            }
           Text(
-            text = if (isEffectivelyInstalled) "INSTALLED" else item.badgeText,
+            text = displayBadge,
             style = MaterialTheme.typography.labelSmall,
             color = accent,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),

@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.ApkPackageInstaller
+import com.example.engine.ExportFolderConfig
+import com.example.engine.ExportFolderWatcher
 import com.example.engine.InstallLaunchResult
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
@@ -53,6 +55,9 @@ data class ZipUiState(
   val isInstallingAll: Boolean = false,
   val lastInstallConfirmation: InstallConfirmation? = null,
   val pendingSignatureMismatch: SignatureMismatchPrompt? = null,
+  val exportFolderConfig: ExportFolderConfig = ExportFolderConfig(),
+  val isScanningExportFolder: Boolean = false,
+  val lastExportScanStatus: String? = null,
 )
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
@@ -210,6 +215,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
       isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
       canInstallPackages = ApkPackageInstaller.canInstallPackages(appContext),
+      exportFolderConfig = ExportFolderWatcher.loadConfig(appContext),
     )
   }
 
@@ -254,6 +260,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               isAutoRefreshInFlight = false
             }
           }
+          val expCfg = _uiState.value.exportFolderConfig
+          if (expCfg.treeUri.isNotBlank() && expCfg.autoInstallEnabled && !isInstallerSessionOpen) {
+            scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+          }
         }
       }
   }
@@ -262,12 +272,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val canInstallNow = ApkPackageInstaller.canInstallPackages(appContext)
     val returningFromInstaller = isInstallerSessionOpen
     isInstallerSessionOpen = false
+    val loadedExportCfg = ExportFolderWatcher.loadConfig(appContext)
     _uiState.update {
       it.copy(
         widgetConfig = WidgetSyncEngine.loadConfig(appContext),
         widgetSnapshot = WidgetSyncEngine.loadSnapshot(appContext),
         isMonitorRunning = WidgetSyncService.isMonitorRunning.value,
         canInstallPackages = canInstallNow,
+        exportFolderConfig = loadedExportCfg,
       )
     }
     refreshLocalStorage()
@@ -293,8 +305,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
         if (removed) {
           if (pendingUninstallReinstall.apkFile.exists()) {
-            emitMessage("Old app removed — installing ${pendingUninstallReinstall.repoSlug}…")
-            installApkFile(pendingUninstallReinstall.apkFile, forceViewIntent = true)
+            emitMessage("Old app removed — reinstalling ${pendingUninstallReinstall.repoSlug}…")
+            installApkFile(
+              apkFile = pendingUninstallReinstall.apkFile,
+              forceViewIntent = true,
+              isReinstall = true,
+            )
           } else {
             emitMessage("APK file missing — tap Sync to download again")
           }
@@ -352,6 +368,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             synced.lastError?.let { emitMessage(it) }
           }
         }
+        if (
+          !launchedFreshInstall &&
+          !returningFromInstaller &&
+          loadedExportCfg.treeUri.isNotBlank() &&
+          loadedExportCfg.autoInstallEnabled &&
+          !isInstallerSessionOpen
+        ) {
+          scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+        }
         refreshLocalStorage()
       } finally {
         if (shouldStartSync) {
@@ -385,15 +410,15 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private fun launchNextQueuedInstall(snapshot: WidgetSnapshot) {
     if (isInstallerSessionOpen) return
-    val stagedPaths =
+    val installedStagedPaths =
       snapshot.repos
-        .filter { it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank() }
-        .map { it.stagedApkPath }
+        .filter { it.isEffectivelyInstalled && it.stagedApkPath.isNotBlank() }
+        .map { File(it.stagedApkPath).absolutePath }
         .toSet()
 
     while (pendingInstallQueue.isNotEmpty()) {
       val next = pendingInstallQueue.removeFirst()
-      if (next.exists() && next.absolutePath in stagedPaths) {
+      if (next.exists() && next.absolutePath !in installedStagedPaths) {
         installApkFile(next)
         return
       }
@@ -404,6 +429,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     apkFile: File,
     fromAutoTrigger: Boolean = false,
     forceViewIntent: Boolean = false,
+    isReinstall: Boolean = false,
   ) {
     val matchedRepo =
       _uiState.value.widgetSnapshot.repos.firstOrNull {
@@ -414,7 +440,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       val result =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-          WidgetSyncEngine.recordPendingInstall(appContext, apkFile)
+          WidgetSyncEngine.recordPendingInstall(appContext, apkFile, isReinstall = isReinstall)
           ApkPackageInstaller.launchPackageInstaller(
             context = appContext,
             apkFile = apkFile,
@@ -425,8 +451,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       when (result) {
         InstallLaunchResult.Launched -> {
           emitMessage(
-            if (fromAutoTrigger) "Updating ${matchedRepo.ifBlank { apkFile.name }}…"
-            else "Preparing update for ${matchedRepo.ifBlank { apkFile.name }}…",
+            if (fromAutoTrigger) "Installing ${matchedRepo.ifBlank { apkFile.name }}…"
+            else "Preparing install for ${matchedRepo.ifBlank { apkFile.name }}…",
           )
         }
 
@@ -622,18 +648,129 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     emitMessage("Test alert sent")
   }
 
-  fun refreshBuilds() {
-    if (_uiState.value.widgetConfig.trackedRepos.isEmpty()) {
-      emitMessage("Import repos.conf or add a repo in Settings first")
+  fun setRepoVariantPreference(repoSlug: String, variant: String) {
+    WidgetSyncEngine.saveRepoVariantPref(appContext, repoSlug, variant)
+    _uiState.update { it.copy(widgetConfig = WidgetSyncEngine.loadConfig(appContext)) }
+    val label =
+      when (variant.lowercase()) {
+        "debug" -> "Debug"
+        "release" -> "Release"
+        else -> "Auto"
+      }
+    emitMessage("$repoSlug build preference: $label")
+    if (_uiState.value.widgetConfig.trackedRepos.isNotEmpty()) {
+      refreshBuilds()
+    }
+  }
+
+  fun selectExportFolder(uri: Uri) {
+    val updated = ExportFolderWatcher.saveExportFolder(appContext, uri)
+    _uiState.update {
+      it.copy(
+        exportFolderConfig = updated,
+        lastExportScanStatus = "Watching ${updated.folderLabel}",
+      )
+    }
+    emitMessage("AI Studio export folder set: ${updated.folderLabel}")
+    scanExportFolderNow(forceRescan = false)
+  }
+
+  fun clearExportFolder() {
+    val updated = ExportFolderWatcher.clearExportFolder(appContext)
+    _uiState.update {
+      it.copy(
+        exportFolderConfig = updated,
+        lastExportScanStatus = null,
+      )
+    }
+    emitMessage("AI Studio export folder cleared")
+  }
+
+  fun setAutoInstallExportZips(enabled: Boolean) {
+    val updated = ExportFolderWatcher.setAutoInstallEnabled(appContext, enabled)
+    _uiState.update { it.copy(exportFolderConfig = updated) }
+    if (enabled && updated.treeUri.isNotBlank()) {
+      scanExportFolderNow(forceRescan = false)
+    }
+  }
+
+  fun scanExportFolderNow(forceRescan: Boolean = true) {
+    if (_uiState.value.exportFolderConfig.treeUri.isBlank()) {
+      emitMessage("Choose your AI Studio export folder in Settings first")
       return
     }
     viewModelScope.launch {
-      _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
-      val snap = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
-      _uiState.update { it.copy(widgetSnapshot = snap) }
-      refreshLocalStorage()
-      snap.lastError?.let { emitMessage(it) }
-        ?: emitMessage("Synced · ${snap.summaryText}")
+      scanExportFolderInternal(fromAutoTrigger = false, forceRescan = forceRescan)
+    }
+  }
+
+  private suspend fun scanExportFolderInternal(
+    fromAutoTrigger: Boolean,
+    forceRescan: Boolean,
+  ) {
+    if (_uiState.value.isScanningExportFolder) return
+    _uiState.update { it.copy(isScanningExportFolder = true) }
+    try {
+      val result = ExportFolderWatcher.scanExportFolder(appContext, ignoreProcessed = forceRescan)
+      val err = result.errorMessage
+      if (!err.isNullOrBlank()) {
+        _uiState.update { it.copy(lastExportScanStatus = err) }
+        if (!fromAutoTrigger) emitMessage(err)
+        return
+      }
+
+      if (result.readyToInstall.isNotEmpty()) {
+        val names = result.readyToInstall.joinToString(", ") { it.zipName }
+        val statusMsg =
+          "Found ${result.readyToInstall.size} APK archive(s): $names"
+        _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
+        refreshLocalStorage()
+        if (!fromAutoTrigger || _uiState.value.exportFolderConfig.autoInstallEnabled) {
+          result.readyToInstall.forEach { candidate ->
+            enqueueOrLaunchInstall(candidate.apkFile, fromAutoTrigger = fromAutoTrigger)
+          }
+        } else {
+          emitMessage(statusMsg)
+        }
+      } else {
+        val statusMsg =
+          when {
+            result.alreadyInstalledCount > 0 ->
+              "Scanned ${result.scannedZipCount} .zip(s) · ${result.alreadyInstalledCount} already installed"
+            result.scannedZipCount == 0 ->
+              "No .zip files in export folder yet"
+            else ->
+              "Checked ${result.scannedZipCount} .zip(s) · no new APK builds"
+          }
+        _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
+        if (!fromAutoTrigger) {
+          emitMessage(statusMsg)
+        }
+      }
+    } finally {
+      _uiState.update { it.copy(isScanningExportFolder = false) }
+    }
+  }
+
+  fun refreshBuilds() {
+    val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
+    val hasExportFolder = _uiState.value.exportFolderConfig.treeUri.isNotBlank()
+    if (!hasRepos && !hasExportFolder) {
+      emitMessage("Import repos.conf, add a repo, or pick an export folder in Settings")
+      return
+    }
+    viewModelScope.launch {
+      if (hasRepos) {
+        _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
+        val snap = WidgetSyncEngine.syncAllRepos(appContext, allowAutoDownload = true)
+        _uiState.update { it.copy(widgetSnapshot = snap) }
+        refreshLocalStorage()
+        snap.lastError?.let { emitMessage(it) }
+          ?: emitMessage("Synced · ${snap.summaryText}")
+      }
+      if (hasExportFolder && _uiState.value.exportFolderConfig.autoInstallEnabled && !isInstallerSessionOpen) {
+        scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+      }
     }
   }
 
