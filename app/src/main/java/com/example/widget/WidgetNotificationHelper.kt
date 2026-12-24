@@ -28,6 +28,7 @@ object WidgetNotificationHelper {
   const val EXTRA_INSTALL_APK_PATH = "extra_install_apk_path"
   const val EXTRA_CONFIRM_INSTALL_APK_PATH = "extra_confirm_install_apk_path"
   const val EXTRA_CONFIRM_DISPLAY_LABEL = "extra_confirm_display_label"
+  const val EXTRA_SKIP_CONFIRM_ONCE = "extra_skip_confirm_once"
   const val EXTRA_CANCEL_NOTIF_ID = "extra_cancel_notif_id"
   const val EXTRA_REPO_SLUG = "extra_repo_slug"
 
@@ -303,6 +304,8 @@ object WidgetNotificationHelper {
     packageName: String = "",
     versionName: String = "",
     fileSizeBytes: Long = apkFile.length(),
+    hasSignatureMismatch: Boolean = false,
+    hasVersionDowngrade: Boolean = false,
   ) {
     if (!hasPermission(context) || !apkFile.exists()) return
     ensureChannels(context)
@@ -328,8 +331,14 @@ object WidgetNotificationHelper {
     val popupIntent =
       Intent(context, MainActivity::class.java).apply {
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, apkFile.absolutePath)
-        putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, cleanLabel)
+        if (hasSignatureMismatch) {
+          putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
+          putExtra(EXTRA_REPO_SLUG, cleanLabel)
+          putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+        } else {
+          putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, apkFile.absolutePath)
+          putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, cleanLabel)
+        }
         putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
       }
     val popupPi =
@@ -354,31 +363,124 @@ object WidgetNotificationHelper {
       )
 
     val verb = if (isUpdate) "Update" else "Install"
-    val confirmActionTitle = if (isUpdate) "Confirm Update" else "Confirm Install"
+    val confirmActionTitle =
+      when {
+        hasSignatureMismatch -> "Review Key"
+        isUpdate -> "Confirm Update"
+        else -> "Confirm Install"
+      }
     val detailsParts =
       buildList {
         if (versionName.isNotBlank()) add("v$versionName")
         if (fileSizeBytes > 0L) add(FormatUtils.formatBytes(fileSizeBytes))
         if (packageName.isNotBlank()) add(packageName)
       }
+    val titleText =
+      when {
+        hasSignatureMismatch -> "Key Mismatch · $cleanLabel"
+        hasVersionDowngrade -> "Older Version · $cleanLabel"
+        else -> "Confirm $verb · $cleanLabel"
+      }
     val summaryLine =
-      if (detailsParts.isNotEmpty()) "${detailsParts.joinToString(" · ")} — Confirm to install"
-      else "Ready to ${verb.lowercase()} — Tap Confirm or open details"
+      when {
+        hasSignatureMismatch ->
+          "Different signing key detected${if (packageName.isNotBlank()) " ($packageName)" else ""} — tap to uninstall old copy once & reinstall."
+        hasVersionDowngrade ->
+          "Installed app has a newer versionCode than this APK — tap for details."
+        detailsParts.isNotEmpty() -> "${detailsParts.joinToString(" · ")} — Confirm to install"
+        else -> "Ready to ${verb.lowercase()} — Tap Confirm or open details"
+      }
 
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Confirm $verb · $cleanLabel")
+        .setContentTitle(titleText)
         .setContentText(summaryLine)
         .setStyle(NotificationCompat.BigTextStyle().bigText(summaryLine))
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(popupPi)
-        .addAction(0, confirmActionTitle, confirmInstallPi)
+        .addAction(0, confirmActionTitle, if (hasSignatureMismatch) popupPi else confirmInstallPi)
         .addAction(0, "Cancel", cancelPi)
         .build()
 
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(notifId, notif)
+  }
+
+  fun showSignatureMismatchNotification(
+    context: Context,
+    apkFile: File,
+    displayLabel: String,
+    packageName: String,
+    message: String,
+  ) {
+    if (isAppInForeground() || !hasPermission(context) || !apkFile.exists()) return
+    ensureChannels(context)
+    val notifId = installConfirmNotifId(apkFile)
+    val cleanLabel = displayLabel.ifBlank { packageName.ifBlank { apkFile.name } }
+    val reqBase = (apkFile.absolutePath.hashCode() and 0x7FFF) * 4
+    val openIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
+        putExtra(EXTRA_REPO_SLUG, cleanLabel)
+        putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
+      }
+    val openPi =
+      PendingIntent.getActivity(
+        context,
+        reqBase + 2,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val notif =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setContentTitle("Key Mismatch · $cleanLabel")
+        .setContentText(message)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openPi)
+        .addAction(0, "Fix Key", openPi)
+        .build()
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(notifId, notif)
+  }
+
+  fun showInstallErrorNotification(
+    context: Context,
+    title: String,
+    message: String,
+    uniqueKey: String = title,
+  ) {
+    if (isAppInForeground() || !hasPermission(context)) return
+    ensureChannels(context)
+    val notifId = BUILD_NOTIF_BASE + 400 + (uniqueKey.lowercase().hashCode() and 0x7F)
+    val openPi =
+      PendingIntent.getActivity(
+        context,
+        notifId,
+        Intent(context, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val notif =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_notify_error)
+        .setContentTitle(title)
+        .setContentText(message)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openPi)
+        .build()
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     mgr.notify(notifId, notif)
   }

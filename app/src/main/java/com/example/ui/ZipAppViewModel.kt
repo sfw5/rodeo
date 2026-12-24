@@ -354,7 +354,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
           val expCfg = _uiState.value.exportFolderConfig
           if (!isInstallerSessionOpen && _uiState.value.pendingSignatureMismatch == null) {
-            triggerDownloadsAutoPipelineIfReady(force = false)
+            if (!expCfg.hasDownloadsAccess) {
+              triggerDownloadsAutoPipelineIfReady(force = false)
+            }
             if (expCfg.isPipelineReady) {
               scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
             }
@@ -489,7 +491,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           !isInstallerSessionOpen &&
           _uiState.value.pendingSignatureMismatch == null
         ) {
-          triggerDownloadsAutoPipelineIfReady(force = false)
+          if (!loadedExportCfg.hasDownloadsAccess) {
+            triggerDownloadsAutoPipelineIfReady(force = false)
+          }
           if (loadedExportCfg.isPipelineReady) {
             scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
           }
@@ -651,6 +655,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           withContext(Dispatchers.IO) {
             ApkPackageInstaller.inspectInstallConfirmation(appContext, apkFile, resolvedLabel)
           }
+        val compat =
+          withContext(Dispatchers.IO) {
+            ApkPackageInstaller.checkInstallCompatibility(appContext, apkFile)
+          }
         WidgetNotificationHelper.showInstallConfirmationNotification(
           context = appContext,
           apkFile = apkFile,
@@ -659,6 +667,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           packageName = info.packageName,
           versionName = info.newVersionName,
           fileSizeBytes = info.fileSizeBytes,
+          hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
+          hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
         )
       }
       return
@@ -876,13 +886,21 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
   }
 
-  fun installApkByPath(apkPath: String) {
+  fun installApkByPath(
+    apkPath: String,
+    displayLabel: String = "",
+    bypassConfirmation: Boolean = false,
+  ) {
     val file = File(apkPath)
     if (!file.exists()) {
       emitMessage("APK file no longer exists — sync to download again")
       return
     }
-    installApkFile(file)
+    installApkFile(
+      apkFile = file,
+      displayLabel = displayLabel,
+      bypassConfirmation = bypassConfirmation,
+    )
   }
 
   fun toggleMonitor() {
@@ -1039,7 +1057,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       AutoPipelineWidgetEngine.saveAndUpdateWidget(appContext, AutoPipelineStatus.READY)
     }
     emitMessage("Export subfolder set: ${updated.folderLabel}")
-    triggerDownloadsAutoPipelineIfReady(force = true)
+    if (!updated.hasDownloadsAccess) {
+      triggerDownloadsAutoPipelineIfReady(force = true)
+    }
     scanExportFolderNow(forceRescan = false)
   }
 
@@ -1063,11 +1083,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun scanExportFolderNow(forceRescan: Boolean = true) {
-    if (!_uiState.value.exportFolderConfig.isPipelineReady) {
+    val cfg = _uiState.value.exportFolderConfig
+    if (!cfg.isPipelineReady) {
       emitMessage("Allow /Download access or choose an export subfolder in Settings first")
       return
     }
-    triggerDownloadsAutoPipelineIfReady(force = true)
+    if (!cfg.hasDownloadsAccess) {
+      triggerDownloadsAutoPipelineIfReady(force = true)
+    }
     viewModelScope.launch {
       scanExportFolderInternal(fromAutoTrigger = false, forceRescan = forceRescan)
     }
@@ -1343,6 +1366,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           return@launch
         }
 
+        val installedVc =
+          extractedSrc.applicationId.takeIf { it.isNotBlank() }?.let {
+            ApkPackageInstaller.getInstalledAppInfo(appContext, it)?.versionCode ?: 0L
+          } ?: 0L
         triggerTermuxBuildInternal(
           projectName = extractedSrc.projectName,
           zipName = displayName,
@@ -1350,6 +1377,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           sharedInputPath = sharedZipPath,
           sharedOutputDir = outputDir,
           fromAutoTrigger = false,
+          minVersionCode = if (installedVc > 0L) installedVc + 1L else 0L,
         )
       } catch (err: Throwable) {
         emitMessage("Failed to extract .zip: ${err.message ?: "unknown error"}")
@@ -1380,6 +1408,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     sharedInputPath: String,
     sharedOutputDir: String,
     fromAutoTrigger: Boolean,
+    minVersionCode: Long = 0L,
   ) {
     val variant = TermuxApkBuilder.loadConfig(appContext).buildVariant
     val result =
@@ -1392,6 +1421,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         sharedOutputDir = sharedOutputDir,
         variant = variant,
         background = true,
+        minVersionCode = minVersionCode,
       )
     _uiState.update {
       it.copy(
@@ -1464,7 +1494,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
 
       if (result.sourceProjectsToBuild.isNotEmpty()) {
-        val firstProject = result.sourceProjectsToBuild.first()
         val movedNote =
           if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
             " · moved to ${result.moveDestLabel}"
@@ -1475,17 +1504,24 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
           it.copy(lastExportScanStatus = "Extracted source project(s)$movedNote · building in Termux: $srcNames")
         }
-        if (firstProject.sharedZipPath.isNotBlank()) {
-          triggerTermuxBuildInternal(
-            projectName = firstProject.projectName,
-            zipName = firstProject.zipName,
-            extractedSourceDir = firstProject.extractedProjectDir,
-            sharedInputPath = firstProject.sharedZipPath,
-            sharedOutputDir = firstProject.sharedOutputDir,
-            fromAutoTrigger = fromAutoTrigger,
-          )
-        } else {
-          emitMessage("Extracted ${firstProject.zipName} (use a Downloads/Internal Storage folder for Termux builds)")
+        val missingPathNames = mutableListOf<String>()
+        result.sourceProjectsToBuild.forEach { project ->
+          if (project.sharedZipPath.isNotBlank()) {
+            triggerTermuxBuildInternal(
+              projectName = project.projectName,
+              zipName = project.zipName,
+              extractedSourceDir = project.extractedProjectDir,
+              sharedInputPath = project.sharedZipPath,
+              sharedOutputDir = project.sharedOutputDir,
+              fromAutoTrigger = fromAutoTrigger,
+              minVersionCode = if (project.installedVersionCode > 0L) project.installedVersionCode + 1L else 0L,
+            )
+          } else {
+            missingPathNames.add(project.zipName)
+          }
+        }
+        if (missingPathNames.isNotEmpty()) {
+          emitMessage("Extracted ${missingPathNames.joinToString(", ")} (use a Downloads/Internal Storage folder for Termux builds)")
         }
       }
 
@@ -1554,7 +1590,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       emitMessage("Allow /Download access, import repos.conf, or add a repo in Settings")
       return
     }
-    triggerDownloadsAutoPipelineIfReady(force = true)
+    if (!_uiState.value.exportFolderConfig.hasDownloadsAccess) {
+      triggerDownloadsAutoPipelineIfReady(force = true)
+    }
     viewModelScope.launch {
       if (hasRepos) {
         _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }

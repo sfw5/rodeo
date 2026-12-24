@@ -133,55 +133,103 @@ class WidgetSyncService : Service() {
                       applicationContext,
                       ignoreProcessed = false,
                     )
-                  val firstSrc =
-                    scanResult.sourceProjectsToBuild.firstOrNull { it.sharedZipPath.isNotBlank() }
-                  if (firstSrc != null) {
+                  val validSources =
+                    scanResult.sourceProjectsToBuild.filter { it.sharedZipPath.isNotBlank() }
+                  if (validSources.isNotEmpty()) {
                     val variant = com.example.engine.TermuxApkBuilder.loadConfig(applicationContext).buildVariant
-                    com.example.engine.TermuxApkBuilder.launchBuild(
-                      context = applicationContext,
-                      projectName = firstSrc.projectName,
-                      zipName = firstSrc.zipName,
-                      extractedSourceDir = firstSrc.extractedProjectDir,
-                      sharedInputPath = firstSrc.sharedZipPath,
-                      sharedOutputDir = firstSrc.sharedOutputDir,
-                      variant = variant,
-                      background = true,
-                    )
-                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
-                      applicationContext,
-                      AutoPipelineStatus.RUNNING,
-                      firstSrc.projectName,
-                    )
-                  } else if (scanResult.readyToInstall.isNotEmpty()) {
-                    val firstApk = scanResult.readyToInstall.first()
-                    val confirmInfo =
-                      com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
-                        context = applicationContext,
-                        apkFile = firstApk.apkFile,
-                        displayLabel = firstApk.zipName,
+                    var startedAny = false
+                    var lastFailureMsg: String? = null
+                    for (src in validSources) {
+                      val launchRes =
+                        com.example.engine.TermuxApkBuilder.launchBuild(
+                          context = applicationContext,
+                          projectName = src.projectName,
+                          zipName = src.zipName,
+                          extractedSourceDir = src.extractedProjectDir,
+                          sharedInputPath = src.sharedZipPath,
+                          sharedOutputDir = src.sharedOutputDir,
+                          variant = variant,
+                          background = true,
+                          minVersionCode = if (src.installedVersionCode > 0L) src.installedVersionCode + 1L else 0L,
+                        )
+                      when (launchRes) {
+                        is com.example.engine.TermuxLaunchResult.Started -> startedAny = true
+                        is com.example.engine.TermuxLaunchResult.TermuxNotInstalled ->
+                          lastFailureMsg = "Termux is not installed — install Termux to build ${src.projectName}."
+                        is com.example.engine.TermuxLaunchResult.PermissionRequired ->
+                          lastFailureMsg = "Allow Termux RUN_COMMAND permission in Archive Watcher to build ${src.projectName}."
+                        is com.example.engine.TermuxLaunchResult.LaunchFailed ->
+                          lastFailureMsg = launchRes.reason
+                      }
+                    }
+                    if (startedAny) {
+                      AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                        applicationContext,
+                        AutoPipelineStatus.RUNNING,
+                        if (validSources.size == 1) validSources.first().projectName else "${validSources.size} apps",
                       )
+                    } else {
+                      val errMsg = lastFailureMsg ?: "Could not start Termux build."
+                      AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                        applicationContext,
+                        AutoPipelineStatus.SETUP,
+                        "Termux setup",
+                      )
+                      WidgetNotificationHelper.showInstallErrorNotification(
+                        context = applicationContext,
+                        title = "Termux Build Needed",
+                        message = errMsg,
+                        uniqueKey = "termux_launch_error",
+                      )
+                    }
+                  } else if (scanResult.readyToInstall.isNotEmpty()) {
                     val widgetCfg = WidgetSyncEngine.loadConfig(applicationContext)
+                    val inForeground = WidgetNotificationHelper.isAppInForeground()
                     AutoPipelineWidgetEngine.saveAndUpdateWidget(
                       applicationContext,
                       AutoPipelineStatus.DONE,
                       "${scanResult.readyToInstall.size} APK",
                     )
-                    if (widgetCfg.confirmBeforeInstall) {
-                      if (
-                        !WidgetNotificationHelper.isAppInForeground() &&
-                        widgetCfg.notificationsEnabled &&
-                        WidgetNotificationHelper.hasPermission(applicationContext)
-                      ) {
+                    if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(applicationContext)) {
+                      for (candidate in scanResult.readyToInstall) {
+                        val confirmInfo =
+                          com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
+                            context = applicationContext,
+                            apkFile = candidate.apkFile,
+                            displayLabel = candidate.zipName,
+                          )
+                        val compat =
+                          com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
+                            context = applicationContext,
+                            apkFile = candidate.apkFile,
+                          )
                         WidgetNotificationHelper.showInstallConfirmationNotification(
                           context = applicationContext,
-                          apkFile = firstApk.apkFile,
+                          apkFile = candidate.apkFile,
                           displayLabel = confirmInfo.displayLabel,
                           isUpdate = confirmInfo.isUpdate,
                           packageName = confirmInfo.packageName,
                           versionName = confirmInfo.newVersionName,
                           fileSizeBytes = confirmInfo.fileSizeBytes,
+                          hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
+                          hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
                         )
-                      } else {
+                      }
+                    } else {
+                      val firstApk = scanResult.readyToInstall.first()
+                      val confirmInfo =
+                        com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
+                          context = applicationContext,
+                          apkFile = firstApk.apkFile,
+                          displayLabel = firstApk.zipName,
+                        )
+                      val compat =
+                        com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
+                          context = applicationContext,
+                          apkFile = firstApk.apkFile,
+                        )
+                      val isMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch
+                      if (widgetCfg.confirmBeforeInstall || isMismatch) {
                         runCatching {
                           startActivity(
                             Intent(applicationContext, com.example.MainActivity::class.java).apply {
@@ -190,40 +238,52 @@ class WidgetSyncService : Service() {
                                   Intent.FLAG_ACTIVITY_SINGLE_TOP or
                                   Intent.FLAG_ACTIVITY_CLEAR_TOP,
                               )
-                              putExtra(
-                                WidgetNotificationHelper.EXTRA_CONFIRM_INSTALL_APK_PATH,
-                                firstApk.apkFile.absolutePath,
-                              )
-                              putExtra(
-                                WidgetNotificationHelper.EXTRA_CONFIRM_DISPLAY_LABEL,
-                                confirmInfo.displayLabel,
-                              )
+                              if (isMismatch) {
+                                putExtra(
+                                  WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH,
+                                  firstApk.apkFile.absolutePath,
+                                )
+                                putExtra(
+                                  WidgetNotificationHelper.EXTRA_REPO_SLUG,
+                                  confirmInfo.displayLabel,
+                                )
+                                putExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, true)
+                              } else {
+                                putExtra(
+                                  WidgetNotificationHelper.EXTRA_CONFIRM_INSTALL_APK_PATH,
+                                  firstApk.apkFile.absolutePath,
+                                )
+                                putExtra(
+                                  WidgetNotificationHelper.EXTRA_CONFIRM_DISPLAY_LABEL,
+                                  confirmInfo.displayLabel,
+                                )
+                              }
+                            },
+                          )
+                        }
+                      } else {
+                        runCatching {
+                          startActivity(
+                            Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
+                              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                              putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
+                              putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, confirmInfo.displayLabel)
                             },
                           )
                         }
                       }
-                    } else {
-                      if (widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(applicationContext)) {
-                        WidgetNotificationHelper.showInstallConfirmationNotification(
-                          context = applicationContext,
-                          apkFile = firstApk.apkFile,
-                          displayLabel = confirmInfo.displayLabel,
-                          isUpdate = confirmInfo.isUpdate,
-                          packageName = confirmInfo.packageName,
-                          versionName = confirmInfo.newVersionName,
-                          fileSizeBytes = confirmInfo.fileSizeBytes,
-                        )
-                      }
-                      runCatching {
-                        startActivity(
-                          Intent(applicationContext, com.example.InstallTrampolineActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                            putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, firstApk.apkFile.absolutePath)
-                            putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, confirmInfo.displayLabel)
-                          },
-                        )
-                      }
                     }
+                  } else if (!scanResult.errorMessage.isNullOrBlank()) {
+                    AutoPipelineWidgetEngine.saveAndUpdateWidget(
+                      applicationContext,
+                      AutoPipelineStatus.READY,
+                    )
+                    WidgetNotificationHelper.showInstallErrorNotification(
+                      context = applicationContext,
+                      title = "Export Scan Issue",
+                      message = scanResult.errorMessage,
+                      uniqueKey = "export_scan_error",
+                    )
                   } else {
                     delay(1200L)
                     AutoPipelineWidgetEngine.saveAndUpdateWidget(

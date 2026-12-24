@@ -50,6 +50,7 @@ data class ExportedSourceProjectCandidate(
   val sharedZipPath: String,
   val sharedOutputDir: String,
   val movedToDest: Boolean = false,
+  val installedVersionCode: Long = 0L,
 )
 
 data class ExportFolderScanResult(
@@ -395,9 +396,9 @@ object ExportFolderWatcher {
             }
             stagedApk.exists() && stagedApk.length() > 0L
           }.getOrDefault(false)
-        markZipProcessed(appCtx, builtFp)
         if (!copied) continue
         val pkgInfo = ApkPackageInstaller.inspectApkPackage(appCtx, stagedApk) ?: continue
+        markZipProcessed(appCtx, builtFp)
         val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
         val alreadyInstalled =
           ApkPackageInstaller.isStagedApkCurrentlyInstalled(
@@ -483,8 +484,12 @@ object ExportFolderWatcher {
           // Ensure ArchiveWatcher_Built subfolder exists in export folder so Termux can write output APK
           resolveOrCreateSubdir(appCtx, treeUri, rootDocId, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
           val sharedZipPath =
-            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(sourceUri).orEmpty()
+            TermuxApkBuilder.resolveSharedStoragePathFromDocUri(appCtx, sourceUri).orEmpty()
           val sharedOutDir = TermuxApkBuilder.resolveOutputBuiltApkDir(cfg.treeUri)
+          val installedVc =
+            srcExtracted.applicationId.takeIf { it.isNotBlank() }?.let {
+              ApkPackageInstaller.getInstalledAppInfo(appCtx, it)?.versionCode ?: 0L
+            } ?: 0L
           sourceProjectsList.add(
             ExportedSourceProjectCandidate(
               zipName = entry.displayName,
@@ -493,6 +498,7 @@ object ExportFolderWatcher {
               sharedZipPath = sharedZipPath,
               sharedOutputDir = sharedOutDir,
               movedToDest = movedZipUri != null,
+              installedVersionCode = installedVc,
             ),
           )
           continue
@@ -627,9 +633,9 @@ object ExportFolderWatcher {
           apkFile.copyTo(stagedApk, overwrite = true)
           stagedApk.exists() && stagedApk.length() > 0L
         }.getOrDefault(false)
-      markZipProcessed(context, fp)
       if (!copied) continue
       val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, stagedApk) ?: continue
+      markZipProcessed(context, fp)
       val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
       val alreadyInstalled =
         ApkPackageInstaller.isStagedApkCurrentlyInstalled(
@@ -723,6 +729,10 @@ object ExportFolderWatcher {
           skippedNoApkCount++
           continue
         }
+        val installedVc =
+          srcExtracted.applicationId.takeIf { it.isNotBlank() }?.let {
+            ApkPackageInstaller.getInstalledAppInfo(context, it)?.versionCode ?: 0L
+          } ?: 0L
         sourceProjectsList.add(
           ExportedSourceProjectCandidate(
             zipName = activeZipFile.name,
@@ -731,6 +741,7 @@ object ExportFolderWatcher {
             sharedZipPath = activeZipFile.absolutePath,
             sharedOutputDir = builtDir.absolutePath,
             movedToDest = movedFile != null,
+            installedVersionCode = installedVc,
           ),
         )
         continue

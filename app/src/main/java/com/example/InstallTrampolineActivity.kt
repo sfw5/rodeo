@@ -115,11 +115,20 @@ class InstallTrampolineActivity : Activity() {
             mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
             Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
+            WidgetNotificationHelper.showSignatureMismatchNotification(
+              context = appCtx,
+              apkFile = targetApk,
+              displayLabel = resolvedRepo.ifBlank { result.repoLabel },
+              packageName = result.packageName,
+              message = result.message,
+            )
             runCatching {
               startActivity(
                 Intent(appCtx, MainActivity::class.java).apply {
                   addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                   putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, targetApk.absolutePath)
+                  putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, resolvedRepo.ifBlank { result.repoLabel })
+                  putExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, true)
                 },
               )
             }
@@ -128,6 +137,12 @@ class InstallTrampolineActivity : Activity() {
           is InstallLaunchResult.Error -> {
             mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
+            WidgetNotificationHelper.showInstallErrorNotification(
+              context = appCtx,
+              title = "Install Failed · ${resolvedRepo.ifBlank { targetApk.name }}",
+              message = result.message,
+              uniqueKey = targetApk.absolutePath,
+            )
             Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
             finishAndRemoveTaskCompat()
           }

@@ -1666,4 +1666,122 @@ class ZipExtractionEngineTest {
       ),
     )
   }
+
+  @Test
+  fun pipelineMismatchFixesWorkCorrectly() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/ai-studio/demo.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "DemoApp",
+        minVersionCode = 57L,
+      )
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    val checkCmd =
+      com.example.engine.TermuxApkBuilder.buildKeystoreCheckCommand("/storage/emulated/0/Download/ai-studio")
+    val setupCmd = com.example.engine.TermuxApkBuilder.buildSetupCommand()
+
+    // Keystore isolation & project injection, shared lock, clean version bump, atomic .tmp->mv
+    assertTrue(singleCmd.contains("FLOOR_VC=57"))
+    assertTrue(singleCmd.contains("pipeline.lock"))
+    assertTrue(singleCmd.contains("active_src=\"project\""))
+    assertTrue(singleCmd.contains("active_src=\"shared\""))
+    assertTrue(singleCmd.contains("cp -f \"\$shared_ks\" \"\$sroot/debug.keystore\""))
+    assertTrue(singleCmd.contains("\$DEST_APK.tmp"))
+    assertFalse(singleCmd.contains("1000000 + (OFFSET"))
+    assertFalse(dlCmd.contains("1000000 + (offset"))
+    assertTrue(dlCmd.contains(".apk.tmp"))
+
+    // Verify all generated shell scripts pass `bash -n` syntax validation when bash is installed
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      listOf("setup" to setupCmd, "check" to checkCmd, "single" to singleCmd, "dl" to dlCmd).forEach { (label, script) ->
+        val proc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+        proc.outputStream.bufferedWriter().use { it.write(script) }
+        val stderr = proc.errorStream.bufferedReader().readText()
+        val exit = proc.waitFor()
+        assertEquals("bash -n failed for $label script: $stderr", 0, exit)
+      }
+    }
+
+    // Source extraction parses applicationId from app/build.gradle.kts
+    val srcZip = File(context.cacheDir, "app_id_parse_src.zip")
+    ZipOutputStream(FileOutputStream(srcZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("proj/app/build.gradle.kts"))
+      zos.write(
+        """
+        android {
+          defaultConfig {
+            applicationId = "com.example.parsed.app"
+            versionCode = 12
+          }
+        }
+        """.trimIndent().toByteArray(),
+      )
+      zos.closeEntry()
+    }
+    val extracted =
+      ZipExtractionEngine(context).extractSourceProject(
+        sourceUri = Uri.fromFile(srcZip),
+        zipFileName = srcZip.name,
+        projectStem = "app_id_parse",
+        maxExtractSizeMb = 50,
+      )
+    assertEquals("com.example.parsed.app", extracted.applicationId)
+    srcZip.delete()
+
+    // Background mismatch & install error notifications work, and respect foreground muting
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val sampleApk = File(context.cacheDir, "mismatch_sample.apk").apply { writeText("apk") }
+
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    com.example.widget.WidgetNotificationHelper.showSignatureMismatchNotification(
+      context,
+      sampleApk,
+      "DemoApp",
+      "com.example.demo",
+      "Different signing key",
+    )
+    com.example.widget.WidgetNotificationHelper.showInstallErrorNotification(
+      context,
+      "Install Failed",
+      "Version downgrade",
+    )
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    com.example.widget.WidgetNotificationHelper.showInstallConfirmationNotification(
+      context = context,
+      apkFile = sampleApk,
+      displayLabel = "DemoApp",
+      isUpdate = true,
+      packageName = "com.example.demo",
+      hasSignatureMismatch = true,
+    )
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val mismatchConfirmNotif = shadowNotifMgr.allNotifications.first()
+    assertEquals("Key Mismatch · DemoApp", mismatchConfirmNotif.extras.getString(android.app.Notification.EXTRA_TITLE))
+    assertEquals(listOf("Review Key", "Cancel"), mismatchConfirmNotif.actions.map { it.title.toString() })
+
+    com.example.widget.WidgetNotificationHelper.showInstallErrorNotification(
+      context = context,
+      title = "Termux Build Needed",
+      message = "Termux is not installed",
+      uniqueKey = "termux_needed_test",
+    )
+    assertEquals(2, shadowNotifMgr.allNotifications.size)
+    sampleApk.delete()
+  }
 }

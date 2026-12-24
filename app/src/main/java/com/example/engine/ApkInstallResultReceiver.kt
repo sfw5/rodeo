@@ -120,8 +120,21 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             apkCertPrefix = (compat as? InstallCompatibility.SignatureMismatch)?.apkCertPrefix.orEmpty(),
             message = friendly,
           )
+          com.example.widget.WidgetNotificationHelper.showSignatureMismatchNotification(
+            context = appCtx,
+            apkFile = apkFile,
+            displayLabel = repoLabel,
+            packageName = resolvedPkg,
+            message = friendly,
+          )
         } else {
           WidgetSyncEngine.notifyInstallFailure(repoLabel, friendly)
+          com.example.widget.WidgetNotificationHelper.showInstallErrorNotification(
+            context = appCtx,
+            title = "Install Failed · $repoLabel",
+            message = friendly,
+            uniqueKey = resolvedPkg.ifBlank { repoLabel },
+          )
         }
         Handler(Looper.getMainLooper()).post {
           Toast.makeText(appCtx, friendly, Toast.LENGTH_LONG).show()

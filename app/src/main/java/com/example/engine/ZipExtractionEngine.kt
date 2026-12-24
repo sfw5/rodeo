@@ -53,6 +53,7 @@ data class SourceExtractionResult(
   val hasGradleBuild: Boolean,
   val projectName: String,
   val usedZipPath: String?,
+  val applicationId: String = "",
 )
 
 class ZipExtractionEngine(private val context: Context) {
@@ -346,6 +347,7 @@ class ZipExtractionEngine(private val context: Context) {
         File(unwrappedRoot, "app/build.gradle.kts").exists()
 
     val detectedName = detectProjectDisplayName(unwrappedRoot, cleanStem)
+    val detectedAppId = detectProjectApplicationId(unwrappedRoot)
 
     SourceExtractionResult(
       sha256 = shaDigest.digest().toHexString(),
@@ -355,7 +357,26 @@ class ZipExtractionEngine(private val context: Context) {
       hasGradleBuild = hasGradle,
       projectName = detectedName,
       usedZipPath = usedZipFile?.absolutePath,
+      applicationId = detectedAppId,
     )
+  }
+
+  private fun detectProjectApplicationId(root: File): String {
+    val gradleCandidates =
+      listOf(
+        File(root, "app/build.gradle.kts"),
+        File(root, "app/build.gradle"),
+        File(root, "build.gradle.kts"),
+        File(root, "build.gradle"),
+      )
+    val appIdRegex = Regex("""applicationId\s*=?\s*["']([^"']+)["']""")
+    for (file in gradleCandidates) {
+      if (!file.exists() || !file.isFile) continue
+      val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+      val match = appIdRegex.find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+      if (match.isNotBlank()) return match
+    }
+    return ""
   }
 
   private fun detectProjectDisplayName(root: File, fallback: String): String {

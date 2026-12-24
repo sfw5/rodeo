@@ -90,10 +90,16 @@ class MainActivity : ComponentActivity() {
     if (setupReason.isNotBlank() && setupCommand.isNotBlank()) {
       viewModel.showTermuxSetupPromptFromWidget(setupReason, setupCommand)
     }
+    val repoSlug = intent.getStringExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG).orEmpty()
+    val skipConfirmOnce = intent.getBooleanExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, false)
     if (!confirmApkPath.isNullOrBlank()) {
       viewModel.requestInstallConfirmationByPath(confirmApkPath, confirmDisplayLabel)
     } else if (!installApkPath.isNullOrBlank()) {
-      viewModel.installApkByPath(installApkPath)
+      viewModel.installApkByPath(
+        apkPath = installApkPath,
+        displayLabel = repoSlug,
+        bypassConfirmation = skipConfirmOnce,
+      )
     }
   }
 
