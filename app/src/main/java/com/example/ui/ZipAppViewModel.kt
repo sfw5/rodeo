@@ -694,6 +694,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun setMoveZipsBeforeInstall(enabled: Boolean) {
+    val updated = ExportFolderWatcher.setMoveZipsBeforeInstall(appContext, enabled)
+    _uiState.update { it.copy(exportFolderConfig = updated) }
+    emitMessage(
+      if (enabled) "Will move .zips to ${updated.moveDestFolderLabel} before installing"
+      else "Move .zips before install turned off",
+    )
+  }
+
+  fun selectMoveDestFolder(uri: Uri) {
+    val updated = ExportFolderWatcher.saveMoveDestFolder(appContext, uri)
+    _uiState.update { it.copy(exportFolderConfig = updated) }
+    emitMessage("Moved .zips destination set: ${updated.moveDestFolderLabel}")
+  }
+
+  fun clearMoveDestFolder() {
+    val updated = ExportFolderWatcher.clearMoveDestFolder(appContext)
+    _uiState.update { it.copy(exportFolderConfig = updated) }
+    emitMessage("Using default subfolder (${updated.moveDestFolderLabel})")
+  }
+
   fun scanExportFolderNow(forceRescan: Boolean = true) {
     if (_uiState.value.exportFolderConfig.treeUri.isBlank()) {
       emitMessage("Choose your AI Studio export folder in Settings first")
@@ -721,8 +742,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
       if (result.readyToInstall.isNotEmpty()) {
         val names = result.readyToInstall.joinToString(", ") { it.zipName }
+        val movedNote =
+          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
+            " · moved ${result.movedZipCount} to ${result.moveDestLabel}"
+          } else {
+            ""
+          }
         val statusMsg =
-          "Found ${result.readyToInstall.size} APK archive(s): $names"
+          "Found ${result.readyToInstall.size} APK archive(s)$movedNote: $names"
         _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
         refreshLocalStorage()
         if (!fromAutoTrigger || _uiState.value.exportFolderConfig.autoInstallEnabled) {
@@ -733,14 +760,20 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           emitMessage(statusMsg)
         }
       } else {
+        val movedNote =
+          if (result.movedZipCount > 0 && result.moveDestLabel.isNotBlank()) {
+            " · moved ${result.movedZipCount} to ${result.moveDestLabel}"
+          } else {
+            ""
+          }
         val statusMsg =
           when {
             result.alreadyInstalledCount > 0 ->
-              "Scanned ${result.scannedZipCount} .zip(s) · ${result.alreadyInstalledCount} already installed"
+              "Scanned ${result.scannedZipCount} .zip(s)$movedNote · ${result.alreadyInstalledCount} already installed"
             result.scannedZipCount == 0 ->
               "No .zip files in export folder yet"
             else ->
-              "Checked ${result.scannedZipCount} .zip(s) · no new APK builds"
+              "Checked ${result.scannedZipCount} .zip(s)$movedNote · no new APK builds"
           }
         _uiState.update { it.copy(lastExportScanStatus = statusMsg) }
         if (!fromAutoTrigger) {

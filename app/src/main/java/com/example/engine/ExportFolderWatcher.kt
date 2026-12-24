@@ -3,6 +3,7 @@ package com.example.engine
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import java.io.BufferedInputStream
 import java.io.File
@@ -18,6 +19,9 @@ data class ExportFolderConfig(
   val treeUri: String = "",
   val folderLabel: String = "",
   val autoInstallEnabled: Boolean = true,
+  val moveZipsBeforeInstall: Boolean = true,
+  val moveDestTreeUri: String = "",
+  val moveDestFolderLabel: String = "",
 )
 
 data class ExportedApkCandidate(
@@ -27,11 +31,14 @@ data class ExportedApkCandidate(
   val versionName: String,
   val versionCode: Long,
   val isUpdate: Boolean,
+  val movedToDest: Boolean = false,
 )
 
 data class ExportFolderScanResult(
   val scannedZipCount: Int = 0,
   val readyToInstall: List<ExportedApkCandidate> = emptyList(),
+  val movedZipCount: Int = 0,
+  val moveDestLabel: String = "",
   val alreadyInstalledCount: Int = 0,
   val skippedNoApkCount: Int = 0,
   val errorMessage: String? = null,
@@ -39,8 +46,10 @@ data class ExportFolderScanResult(
 
 /**
  * Watches a user-selected SAF folder (such as AI Studio's export folder) for new `.zip`
- * archives containing `.apk` builds, extracts them with [ZipExtractionEngine], skips APKs
- * already installed on the device, and returns new APKs ready to install.
+ * archives containing `.apk` builds, automatically moves each installable `.zip` into a
+ * dedicated folder (`ArchiveWatcher_Processed` subfolder by default, or a user-selected
+ * destination folder) BEFORE extracting and launching installation, and skips APKs already
+ * installed on the device.
  *
  * Uses Android Storage Access Framework (`OpenDocumentTree`) with persisted URI permissions
  * so no broad storage permissions are ever requested.
@@ -50,7 +59,11 @@ object ExportFolderWatcher {
   private const val KEY_TREE_URI = "export_tree_uri"
   private const val KEY_FOLDER_LABEL = "export_folder_label"
   private const val KEY_AUTO_INSTALL = "export_auto_install_enabled"
+  private const val KEY_MOVE_BEFORE_INSTALL = "export_move_before_install"
+  private const val KEY_MOVE_DEST_TREE_URI = "export_move_dest_tree_uri"
+  private const val KEY_MOVE_DEST_LABEL = "export_move_dest_label"
   private const val KEY_PROCESSED_ZIPS = "export_processed_zips"
+  const val DEFAULT_PROCESSED_SUBFOLDER = "ArchiveWatcher_Processed"
   private const val MAX_EXTRACT_MB = 512
   private const val MAX_NEW_ZIPS_PER_SCAN = 10
   private const val MAX_PROCESSED_HISTORY = 200
@@ -59,10 +72,12 @@ object ExportFolderWatcher {
 
   private data class ZipDocEntry(
     val docId: String,
+    val parentDocId: String,
     val displayName: String,
     val lastModified: Long,
     val sizeBytes: Long,
     val docUri: Uri,
+    val parentDocUri: Uri,
   )
 
   fun loadConfig(context: Context): ExportFolderConfig {
@@ -70,18 +85,37 @@ object ExportFolderWatcher {
     val rawUri = prefs.getString(KEY_TREE_URI, "").orEmpty()
     val savedLabel = prefs.getString(KEY_FOLDER_LABEL, "").orEmpty()
     val label = savedLabel.ifBlank { formatTreeUriLabel(rawUri) }
+    val destUri = prefs.getString(KEY_MOVE_DEST_TREE_URI, "").orEmpty()
+    val savedDestLabel = prefs.getString(KEY_MOVE_DEST_LABEL, "").orEmpty()
+    val destLabel =
+      when {
+        destUri.isNotBlank() -> savedDestLabel.ifBlank { formatTreeUriLabel(destUri) }
+        label.isNotBlank() -> "$label/$DEFAULT_PROCESSED_SUBFOLDER"
+        else -> DEFAULT_PROCESSED_SUBFOLDER
+      }
     return ExportFolderConfig(
       treeUri = rawUri,
       folderLabel = label,
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
+      moveZipsBeforeInstall = prefs.getBoolean(KEY_MOVE_BEFORE_INSTALL, true),
+      moveDestTreeUri = destUri,
+      moveDestFolderLabel = destLabel,
     )
   }
 
   fun saveExportFolder(context: Context, treeUri: Uri): ExportFolderConfig {
     val appCtx = context.applicationContext
-    val takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+    val takeFlags =
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
     runCatching {
       appCtx.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+    }.onFailure {
+      runCatching {
+        appCtx.contentResolver.takePersistableUriPermission(
+          treeUri,
+          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+      }
     }
     val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
     val label = formatTreeUriLabel(treeUri.toString(), docId)
@@ -93,6 +127,9 @@ object ExportFolderWatcher {
         .putString(KEY_FOLDER_LABEL, label)
     if (!prefs.contains(KEY_AUTO_INSTALL)) {
       editor.putBoolean(KEY_AUTO_INSTALL, true)
+    }
+    if (!prefs.contains(KEY_MOVE_BEFORE_INSTALL)) {
+      editor.putBoolean(KEY_MOVE_BEFORE_INSTALL, true)
     }
     if (prevUri != treeUri.toString()) {
       editor.remove(KEY_PROCESSED_ZIPS)
@@ -109,7 +146,7 @@ object ExportFolderWatcher {
       runCatching {
         appCtx.contentResolver.releasePersistableUriPermission(
           Uri.parse(prev),
-          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
         )
       }
     }
@@ -117,6 +154,42 @@ object ExportFolderWatcher {
       .remove(KEY_TREE_URI)
       .remove(KEY_FOLDER_LABEL)
       .remove(KEY_PROCESSED_ZIPS)
+      .commit()
+    return loadConfig(appCtx)
+  }
+
+  fun saveMoveDestFolder(context: Context, treeUri: Uri): ExportFolderConfig {
+    val appCtx = context.applicationContext
+    val takeFlags =
+      Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+    runCatching {
+      appCtx.contentResolver.takePersistableUriPermission(treeUri, takeFlags)
+    }
+    val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    val label = formatTreeUriLabel(treeUri.toString(), docId)
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_MOVE_DEST_TREE_URI, treeUri.toString())
+      .putString(KEY_MOVE_DEST_LABEL, label)
+      .commit()
+    return loadConfig(appCtx)
+  }
+
+  fun clearMoveDestFolder(context: Context): ExportFolderConfig {
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val prev = prefs.getString(KEY_MOVE_DEST_TREE_URI, "").orEmpty()
+    if (prev.isNotBlank()) {
+      runCatching {
+        appCtx.contentResolver.releasePersistableUriPermission(
+          Uri.parse(prev),
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+      }
+    }
+    prefs.edit()
+      .remove(KEY_MOVE_DEST_TREE_URI)
+      .remove(KEY_MOVE_DEST_LABEL)
       .commit()
     return loadConfig(appCtx)
   }
@@ -130,11 +203,30 @@ object ExportFolderWatcher {
     return loadConfig(appCtx)
   }
 
+  fun setMoveZipsBeforeInstall(context: Context, enabled: Boolean): ExportFolderConfig {
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_MOVE_BEFORE_INSTALL, enabled)
+      .commit()
+    return loadConfig(appCtx)
+  }
+
   fun isZipDocument(displayName: String, mimeType: String?): Boolean {
     val lowerName = displayName.trim().lowercase(Locale.US)
     if (lowerName.endsWith(".zip")) return true
     val lowerMime = mimeType?.trim()?.lowercase(Locale.US).orEmpty()
     return lowerMime == "application/zip" || lowerMime == "application/x-zip-compressed"
+  }
+
+  fun shouldSkipSubdirForScan(
+    dirName: String,
+    dirDocId: String,
+    excludedDestDocId: String? = null,
+  ): Boolean {
+    if (dirName.equals(DEFAULT_PROCESSED_SUBFOLDER, ignoreCase = true)) return true
+    if (!excludedDestDocId.isNullOrBlank() && dirDocId == excludedDestDocId) return true
+    return false
   }
 
   fun buildZipEntryFingerprint(docId: String, lastModified: Long, sizeBytes: Long): String {
@@ -220,8 +312,13 @@ object ExportFolderWatcher {
         runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
           ?: return@withLock ExportFolderScanResult(errorMessage = "Cannot access export folder — please re-select it")
 
+      val customDestTreeUri =
+        cfg.moveDestTreeUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+      val excludedDestDocId =
+        customDestTreeUri?.let { runCatching { DocumentsContract.getTreeDocumentId(it) }.getOrNull() }
+
       val zipEntries =
-        runCatching { collectZipDocuments(appCtx, treeUri, rootDocId) }
+        runCatching { collectZipDocuments(appCtx, treeUri, rootDocId, excludedDestDocId = excludedDestDocId) }
           .getOrElse { err ->
             return@withLock ExportFolderScanResult(
               errorMessage = "Could not read export folder (${err.message ?: "permission expired"}). Re-select folder in Settings.",
@@ -229,7 +326,10 @@ object ExportFolderWatcher {
           }
 
       if (zipEntries.isEmpty()) {
-        return@withLock ExportFolderScanResult(scannedZipCount = 0)
+        return@withLock ExportFolderScanResult(
+          scannedZipCount = 0,
+          moveDestLabel = cfg.moveDestFolderLabel,
+        )
       }
 
       val candidatesToProcess =
@@ -241,13 +341,30 @@ object ExportFolderWatcher {
           .take(MAX_NEW_ZIPS_PER_SCAN)
 
       if (candidatesToProcess.isEmpty()) {
-        return@withLock ExportFolderScanResult(scannedZipCount = zipEntries.size)
+        return@withLock ExportFolderScanResult(
+          scannedZipCount = zipEntries.size,
+          moveDestLabel = cfg.moveDestFolderLabel,
+        )
       }
+
+      val destFolderUri: Uri? =
+        if (cfg.moveZipsBeforeInstall) {
+          resolveOrCreateMoveDestDir(
+            context = appCtx,
+            exportTreeUri = treeUri,
+            exportRootDocId = rootDocId,
+            customDestTreeUri = customDestTreeUri,
+          )
+        } else {
+          null
+        }
 
       val extractionEngine = ZipExtractionEngine(appCtx)
       val readyList = mutableListOf<ExportedApkCandidate>()
       var alreadyInstalledCount = 0
       var skippedNoApkCount = 0
+      var movedZipCount = 0
+      var moveWarning: String? = null
 
       for (entry in candidatesToProcess) {
         val fingerprint = buildZipEntryFingerprint(entry.docId, entry.lastModified, entry.sizeBytes)
@@ -264,6 +381,22 @@ object ExportFolderWatcher {
           continue
         }
 
+        // Move .zip to the destination folder BEFORE extracting & launching installation
+        var movedZipUri: Uri? = null
+        if (cfg.moveZipsBeforeInstall) {
+          if (destFolderUri != null) {
+            movedZipUri = moveSafZipToFolder(appCtx, entry, destFolderUri)
+            if (movedZipUri != null) {
+              movedZipCount++
+            } else if (moveWarning == null) {
+              moveWarning = "Could not move ${entry.displayName} (re-pick export folder to grant write permission)"
+            }
+          } else if (moveWarning == null) {
+            moveWarning = "Could not create $DEFAULT_PROCESSED_SUBFOLDER (re-pick export folder to grant write permission)"
+          }
+        }
+
+        val sourceForExtract = movedZipUri ?: entry.docUri
         val stem =
           entry.displayName
             .substringBeforeLast('.')
@@ -274,12 +407,12 @@ object ExportFolderWatcher {
         val extracted =
           runCatching {
             extractionEngine.extractArchive(
-              sourceUri = entry.docUri,
+              sourceUri = sourceForExtract,
               zipFileName = entry.displayName,
               maxExtractSizeMb = MAX_EXTRACT_MB,
               safOutputTreeUri = null,
               namePrefix = "export_$stem",
-              keepZipInTempFolder = true,
+              keepZipInTempFolder = movedZipUri == null,
             )
           }.getOrNull()
 
@@ -320,6 +453,7 @@ object ExportFolderWatcher {
               versionName = pkgInfo.versionName,
               versionCode = pkgInfo.versionCode,
               isUpdate = installedOnDevice,
+              movedToDest = movedZipUri != null,
             ),
           )
         }
@@ -328,10 +462,124 @@ object ExportFolderWatcher {
       ExportFolderScanResult(
         scannedZipCount = zipEntries.size,
         readyToInstall = readyList,
+        movedZipCount = movedZipCount,
+        moveDestLabel = cfg.moveDestFolderLabel,
         alreadyInstalledCount = alreadyInstalledCount,
         skippedNoApkCount = skippedNoApkCount,
+        errorMessage = if (readyList.isEmpty() && movedZipCount == 0) moveWarning else null,
       )
     }
+  }
+
+  private fun resolveOrCreateMoveDestDir(
+    context: Context,
+    exportTreeUri: Uri,
+    exportRootDocId: String,
+    customDestTreeUri: Uri?,
+  ): Uri? {
+    if (customDestTreeUri != null) {
+      val destRootId = runCatching { DocumentsContract.getTreeDocumentId(customDestTreeUri) }.getOrNull()
+      if (!destRootId.isNullOrBlank()) {
+        return DocumentsContract.buildDocumentUriUsingTree(customDestTreeUri, destRootId)
+      }
+    }
+
+    val resolver = context.contentResolver
+    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(exportTreeUri, exportRootDocId)
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(exportTreeUri, exportRootDocId)
+    val projection =
+      arrayOf(
+        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+        DocumentsContract.Document.COLUMN_MIME_TYPE,
+      )
+    val existingSubdirId =
+      runCatching {
+        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+          val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+          val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+          val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+          while (cursor.moveToNext()) {
+            val id = if (idxId >= 0) cursor.getString(idxId).orEmpty() else ""
+            val name = if (idxName >= 0) cursor.getString(idxName).orEmpty() else ""
+            val mime = if (idxMime >= 0) cursor.getString(idxMime).orEmpty() else ""
+            if (mime == DocumentsContract.Document.MIME_TYPE_DIR &&
+              name.equals(DEFAULT_PROCESSED_SUBFOLDER, ignoreCase = true) &&
+              id.isNotBlank()
+            ) {
+              return@use id
+            }
+          }
+          null
+        }
+      }.getOrNull()
+
+    if (!existingSubdirId.isNullOrBlank()) {
+      return DocumentsContract.buildDocumentUriUsingTree(exportTreeUri, existingSubdirId)
+    }
+
+    return runCatching {
+      DocumentsContract.createDocument(
+        resolver,
+        parentDocUri,
+        DocumentsContract.Document.MIME_TYPE_DIR,
+        DEFAULT_PROCESSED_SUBFOLDER,
+      )
+    }.getOrNull()
+  }
+
+  private fun moveSafZipToFolder(
+    context: Context,
+    entry: ZipDocEntry,
+    destFolderUri: Uri,
+  ): Uri? {
+    val resolver = context.contentResolver
+
+    // 1. Try native SAF moveDocument when both URIs share the same DocumentsProvider authority
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+      entry.docUri.authority == destFolderUri.authority
+    ) {
+      val movedNative =
+        runCatching {
+          DocumentsContract.moveDocument(resolver, entry.docUri, entry.parentDocUri, destFolderUri)
+        }.getOrNull()
+      if (movedNative != null) {
+        return movedNative
+      }
+    }
+
+    // 2. Fallback across SAF roots/providers: copy to destination folder, verify bytes > 0, then delete source
+    val createdDestUri =
+      runCatching {
+        DocumentsContract.createDocument(resolver, destFolderUri, "application/zip", entry.displayName)
+      }.getOrNull() ?: return null
+
+    var bytesCopied = 0L
+    val copySucceeded =
+      runCatching {
+        resolver.openInputStream(entry.docUri)?.use { input ->
+          resolver.openOutputStream(createdDestUri, "w")?.use { output ->
+            bytesCopied = input.copyTo(output, bufferSize = 32 * 1024)
+            output.flush()
+          }
+        }
+        bytesCopied > 0L
+      }.getOrDefault(false)
+
+    if (!copySucceeded) {
+      runCatching { DocumentsContract.deleteDocument(resolver, createdDestUri) }
+      return null
+    }
+
+    val deletedSource =
+      runCatching { DocumentsContract.deleteDocument(resolver, entry.docUri) }.getOrDefault(false)
+    if (!deletedSource) {
+      // Remove orphaned copy if original could not be deleted so we don't duplicate
+      runCatching { DocumentsContract.deleteDocument(resolver, createdDestUri) }
+      return null
+    }
+
+    return createdDestUri
   }
 
   private fun collectZipDocuments(
@@ -339,10 +587,12 @@ object ExportFolderWatcher {
     treeUri: Uri,
     parentDocId: String,
     depth: Int = 0,
+    excludedDestDocId: String? = null,
   ): List<ZipDocEntry> {
     val results = mutableListOf<ZipDocEntry>()
     val subDirs = mutableListOf<String>()
     val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
     val projection =
       arrayOf(
         DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -368,16 +618,20 @@ object ExportFolderWatcher {
         if (docId.isBlank() || name.isBlank()) continue
 
         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-          if (depth == 0) subDirs.add(docId)
+          if (depth == 0 && !shouldSkipSubdirForScan(name, docId, excludedDestDocId)) {
+            subDirs.add(docId)
+          }
         } else if (isZipDocument(name, mime)) {
           val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
           results.add(
             ZipDocEntry(
               docId = docId,
+              parentDocId = parentDocId,
               displayName = name,
               lastModified = modified,
               sizeBytes = size,
               docUri = docUri,
+              parentDocUri = parentDocUri,
             ),
           )
         }
@@ -387,7 +641,15 @@ object ExportFolderWatcher {
     if (depth == 0) {
       for (subDirId in subDirs.take(15)) {
         runCatching {
-          results.addAll(collectZipDocuments(context, treeUri, subDirId, depth = 1))
+          results.addAll(
+            collectZipDocuments(
+              context = context,
+              treeUri = treeUri,
+              parentDocId = subDirId,
+              depth = 1,
+              excludedDestDocId = excludedDestDocId,
+            ),
+          )
         }
       }
     }

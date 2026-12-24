@@ -1197,6 +1197,41 @@ class ZipExtractionEngineTest {
     assertTrue(apkZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
     assertFalse(sourceOnlyZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
 
+    // Move-before-install defaults to ON with ArchiveWatcher_Processed subfolder excluded from re-scanning
+    val exportUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio")
+    val savedCfg = com.example.engine.ExportFolderWatcher.saveExportFolder(context, exportUri)
+    assertTrue(savedCfg.moveZipsBeforeInstall)
+    assertEquals(
+      "Download/ai-studio/${com.example.engine.ExportFolderWatcher.DEFAULT_PROCESSED_SUBFOLDER}",
+      savedCfg.moveDestFolderLabel,
+    )
+    assertTrue(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = com.example.engine.ExportFolderWatcher.DEFAULT_PROCESSED_SUBFOLDER,
+        dirDocId = "primary:Download/ai-studio/ArchiveWatcher_Processed",
+      ),
+    )
+    assertTrue(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = "InstalledApps",
+        dirDocId = "primary:Download/ai-studio/InstalledApps",
+        excludedDestDocId = "primary:Download/ai-studio/InstalledApps",
+      ),
+    )
+    assertFalse(
+      com.example.engine.ExportFolderWatcher.shouldSkipSubdirForScan(
+        dirName = "nested",
+        dirDocId = "primary:Download/ai-studio/nested",
+        excludedDestDocId = "primary:Download/ai-studio/InstalledApps",
+      ),
+    )
+
+    val customDestUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FMovedZips")
+    val withCustomDest = com.example.engine.ExportFolderWatcher.saveMoveDestFolder(context, customDestUri)
+    assertEquals("Download/MovedZips", withCustomDest.moveDestFolderLabel)
+    val clearedDest = com.example.engine.ExportFolderWatcher.clearMoveDestFolder(context)
+    assertEquals("", clearedDest.moveDestTreeUri)
+
     apkZip.delete()
     sourceOnlyZip.delete()
   }

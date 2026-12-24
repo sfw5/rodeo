@@ -96,6 +96,9 @@ fun SettingsTab(
   onSelectExportFolder: (Uri) -> Unit,
   onClearExportFolder: () -> Unit,
   onSetAutoInstallExportZips: (Boolean) -> Unit,
+  onSetMoveZipsBeforeInstall: (Boolean) -> Unit,
+  onSelectMoveDestFolder: (Uri) -> Unit,
+  onClearMoveDestFolder: () -> Unit,
   onScanExportFolderNow: () -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
@@ -127,6 +130,13 @@ fun SettingsTab(
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
       if (uri != null) {
         onSelectExportFolder(uri)
+      }
+    }
+
+  val moveDestFolderLauncher =
+    rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+      if (uri != null) {
+        onSelectMoveDestFolder(uri)
       }
     }
 
@@ -501,6 +511,56 @@ fun SettingsTab(
                 onCheckedChange = onSetAutoInstallExportZips,
                 modifier = Modifier.testTag("auto_install_export_zips_toggle"),
               )
+            }
+
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                  text = "Move .zips before installing",
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                  text = "Moves to: ${state.exportFolderConfig.moveDestFolderLabel}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              Switch(
+                checked = state.exportFolderConfig.moveZipsBeforeInstall,
+                onCheckedChange = onSetMoveZipsBeforeInstall,
+                modifier = Modifier.testTag("move_export_zips_toggle"),
+              )
+            }
+
+            if (state.exportFolderConfig.moveZipsBeforeInstall) {
+              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                  onClick = { moveDestFolderLauncher.launch(null) },
+                  modifier = Modifier.weight(1f).height(48.dp).testTag("choose_move_dest_folder_button"),
+                ) {
+                  Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text(
+                    text =
+                      if (state.exportFolderConfig.moveDestTreeUri.isNotBlank()) "Change Move Folder"
+                      else "Pick Custom Move Folder",
+                    maxLines = 1,
+                  )
+                }
+                if (state.exportFolderConfig.moveDestTreeUri.isNotBlank()) {
+                  OutlinedButton(
+                    onClick = onClearMoveDestFolder,
+                    modifier = Modifier.height(48.dp).testTag("reset_move_dest_folder_button"),
+                  ) {
+                    Text("Default", maxLines = 1)
+                  }
+                }
+              }
             }
 
             OutlinedButton(
