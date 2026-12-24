@@ -73,12 +73,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
 
   val termuxPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-      if (granted) {
-        viewModel.emitMessage("Termux command permission granted")
-        viewModel.dismissTermuxPrompt()
-      } else {
-        viewModel.emitMessage("Termux permission denied — copy the command below into Termux instead")
-      }
+      viewModel.onTermuxPermissionResult(granted)
     }
 
   BackHandler(enabled = currentTab != AssistantTab.BUILDS) {
@@ -142,10 +137,9 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onInstallApk = { file -> viewModel.installApkFile(file) },
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onDismissInstallConfirmation = viewModel::dismissInstallConfirmation,
-            onScanExportFolderNow = { viewModel.scanExportFolderNow(forceRescan = true) },
             onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
             onInstallPickedApk = viewModel::installPickedApkUri,
-            onSyncDownloadsViaTermux = { viewModel.syncDownloadsViaTermux(continuousWatch = false) },
+            onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onOpenTermux = viewModel::openTermuxApp,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
@@ -164,18 +158,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetRepoVariant = viewModel::setRepoVariantPreference,
             onSelectExportFolder = viewModel::selectExportFolder,
             onClearExportFolder = viewModel::clearExportFolder,
-            onSetAutoInstallExportZips = viewModel::setAutoInstallExportZips,
-            onSetMoveZipsBeforeInstall = viewModel::setMoveZipsBeforeInstall,
-            onSelectMoveDestFolder = viewModel::selectMoveDestFolder,
-            onClearMoveDestFolder = viewModel::clearMoveDestFolder,
-            onScanExportFolderNow = { viewModel.scanExportFolderNow(forceRescan = true) },
-            onSetAutoBuildSourceZips = viewModel::setAutoBuildSourceZips,
-            onSetTermuxBuildVariant = viewModel::setTermuxBuildVariant,
-            onOpenTermux = viewModel::openTermuxApp,
-            onShareTermuxScript = viewModel::shareTermuxBuildScript,
-            onSyncDownloadsViaTermux = { watch -> viewModel.syncDownloadsViaTermux(continuousWatch = watch) },
-            onShareDownloadsWatcher = viewModel::shareDownloadsWatcherScript,
-            onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
+            onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
@@ -317,12 +300,24 @@ fun MainScreen(viewModel: ZipAppViewModel) {
               OutlinedButton(
                 onClick = {
                   val mgr = context.getSystemService(ClipboardManager::class.java)
-                  mgr?.setPrimaryClip(ClipData.newPlainText("Termux build command", prompt.command))
-                  viewModel.emitMessage("Copied Termux build command")
+                  mgr?.setPrimaryClip(ClipData.newPlainText("Termux command", prompt.command))
+                  viewModel.emitMessage("Copied Termux command")
                 },
                 modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_copy_button"),
               ) {
                 Text("Copy Cmd", maxLines = 1)
+              }
+              OutlinedButton(
+                onClick = {
+                  val mgr = context.getSystemService(ClipboardManager::class.java)
+                  mgr?.setPrimaryClip(
+                    ClipData.newPlainText("Termux setup", TermuxApkBuilder.buildSetupCommand()),
+                  )
+                  viewModel.emitMessage("Copied one-time Termux setup command")
+                },
+                modifier = Modifier.weight(1f).height(48.dp).testTag("termux_prompt_copy_setup_button"),
+              ) {
+                Text("Copy Setup", maxLines = 1)
               }
               if (prompt.needsPermissionRequest) {
                 OutlinedButton(

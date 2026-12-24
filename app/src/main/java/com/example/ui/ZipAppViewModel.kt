@@ -101,6 +101,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var isInstallerSessionOpen = false
   private var pendingSyncOnOpen = true
   private var lastAutoSyncStartedAtMs = 0L
+  private var lastDownloadsPipelineStartedAtMs = 0L
+  private var hasShownAutoTermuxPrompt = false
   private var isAutoRefreshInFlight = false
   private var isAppInForeground = false
   private var foregroundLiveSyncJob: Job? = null
@@ -328,13 +330,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             }
           }
           val expCfg = _uiState.value.exportFolderConfig
-          if (
-            expCfg.treeUri.isNotBlank() &&
-            expCfg.autoInstallEnabled &&
-            !isInstallerSessionOpen &&
-            _uiState.value.pendingSignatureMismatch == null
-          ) {
-            scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+          if (!isInstallerSessionOpen && _uiState.value.pendingSignatureMismatch == null) {
+            triggerDownloadsAutoPipelineIfReady(force = false)
+            if (expCfg.treeUri.isNotBlank()) {
+              scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+            }
           }
         }
       }
@@ -463,12 +463,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         if (
           !launchedFreshInstall &&
           !returningFromInstaller &&
-          loadedExportCfg.treeUri.isNotBlank() &&
-          loadedExportCfg.autoInstallEnabled &&
           !isInstallerSessionOpen &&
           _uiState.value.pendingSignatureMismatch == null
         ) {
-          scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+          triggerDownloadsAutoPipelineIfReady(force = false)
+          if (loadedExportCfg.treeUri.isNotBlank()) {
+            scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+          }
         }
         refreshLocalStorage()
       } finally {
@@ -843,7 +844,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         lastExportScanStatus = "Watching ${updated.folderLabel}",
       )
     }
-    emitMessage("AI Studio export folder set: ${updated.folderLabel}")
+    emitMessage("Export subfolder set: ${updated.folderLabel}")
+    triggerDownloadsAutoPipelineIfReady(force = true)
     scanExportFolderNow(forceRescan = false)
   }
 
@@ -855,81 +857,39 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         lastExportScanStatus = null,
       )
     }
-    emitMessage("AI Studio export folder cleared")
-  }
-
-  fun setAutoInstallExportZips(enabled: Boolean) {
-    val updated = ExportFolderWatcher.setAutoInstallEnabled(appContext, enabled)
-    _uiState.update { it.copy(exportFolderConfig = updated) }
-    if (enabled && updated.treeUri.isNotBlank()) {
-      scanExportFolderNow(forceRescan = false)
-    }
-  }
-
-  fun setMoveZipsBeforeInstall(enabled: Boolean) {
-    val updated = ExportFolderWatcher.setMoveZipsBeforeInstall(appContext, enabled)
-    _uiState.update { it.copy(exportFolderConfig = updated) }
-    emitMessage(
-      if (enabled) "Will move .zips to ${updated.moveDestFolderLabel} before installing"
-      else "Move .zips before install turned off",
-    )
-  }
-
-  fun selectMoveDestFolder(uri: Uri) {
-    val updated = ExportFolderWatcher.saveMoveDestFolder(appContext, uri)
-    _uiState.update { it.copy(exportFolderConfig = updated) }
-    emitMessage("Moved .zips destination set: ${updated.moveDestFolderLabel}")
-  }
-
-  fun clearMoveDestFolder() {
-    val updated = ExportFolderWatcher.clearMoveDestFolder(appContext)
-    _uiState.update { it.copy(exportFolderConfig = updated) }
-    emitMessage("Using default subfolder (${updated.moveDestFolderLabel})")
+    emitMessage("Export subfolder cleared")
   }
 
   fun scanExportFolderNow(forceRescan: Boolean = true) {
     if (_uiState.value.exportFolderConfig.treeUri.isBlank()) {
-      emitMessage("Choose your AI Studio export folder in Settings first")
+      emitMessage("Choose your export subfolder in Settings first")
       return
     }
+    triggerDownloadsAutoPipelineIfReady(force = true)
     viewModelScope.launch {
       scanExportFolderInternal(fromAutoTrigger = false, forceRescan = forceRescan)
     }
-  }
-
-  fun setAutoBuildSourceZips(enabled: Boolean) {
-    val updated = TermuxApkBuilder.setAutoBuildEnabled(appContext, enabled)
-    _uiState.update { it.copy(termuxConfig = updated) }
-    emitMessage(
-      if (enabled) "Auto-build source .zips via Termux enabled"
-      else "Termux auto-build paused",
-    )
-  }
-
-  fun setTermuxBuildVariant(variant: String) {
-    val updated = TermuxApkBuilder.setBuildVariant(appContext, variant)
-    _uiState.update { it.copy(termuxConfig = updated) }
-    emitMessage("Termux APK build variant: ${updated.buildVariant.replaceFirstChar { it.uppercase() }}")
   }
 
   fun dismissTermuxPrompt() {
     _uiState.update { it.copy(pendingTermuxPrompt = null) }
   }
 
+  fun onTermuxPermissionResult(granted: Boolean) {
+    _uiState.update { it.copy(termuxConfig = TermuxApkBuilder.loadConfig(appContext)) }
+    if (granted) {
+      dismissTermuxPrompt()
+      emitMessage("Termux automation enabled")
+      triggerDownloadsAutoPipelineIfReady(force = true)
+    } else {
+      emitMessage("Termux permission denied — copy the command below into Termux instead")
+    }
+  }
+
   fun openTermuxApp() {
     if (!TermuxApkBuilder.openTermuxApp(appContext)) {
       emitMessage("Termux (com.termux) is not installed on this device")
     }
-  }
-
-  fun shareTermuxBuildScript() {
-    TermuxApkBuilder.shareTermuxBuildScript(appContext)
-      .onFailure { emitMessage("Could not share Termux build script: ${it.message}") }
-  }
-
-  fun shareDownloadsWatcherScript() {
-    TermuxApkBuilder.shareDownloadsWatcherScript(appContext)
-      .onFailure { emitMessage("Could not share Downloads watcher script: ${it.message}") }
   }
 
   fun onTriggeredExportScanFromTermux() {
@@ -939,69 +899,39 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         scanExportFolderInternal(fromAutoTrigger = false, forceRescan = false)
       }
     } else {
-      emitMessage("Moved Download .zips to Download/ai-studio — pick that subfolder in Settings or tap Build .zip")
+      emitMessage("APK ready in Download/ai-studio — pick that subfolder in Settings to auto-install")
     }
   }
 
-  fun syncDownloadsViaTermux(continuousWatch: Boolean = false) {
+  private fun triggerDownloadsAutoPipelineIfReady(force: Boolean) {
+    if (isInstallerSessionOpen || _uiState.value.pendingSignatureMismatch != null) return
+    val termuxCfg = TermuxApkBuilder.loadConfig(appContext)
+    _uiState.update { it.copy(termuxConfig = termuxCfg) }
+    if (!termuxCfg.isTermuxInstalled || !termuxCfg.hasRunCommandPermission) return
+
+    val now = System.currentTimeMillis()
+    if (!force && (now - lastDownloadsPipelineStartedAtMs) < 20_000L) return
+    lastDownloadsPipelineStartedAtMs = now
+
     val exportUri = _uiState.value.exportFolderConfig.treeUri
-    val targetDir = TermuxApkBuilder.resolveExportTargetDir(exportUri)
     val result =
-      TermuxApkBuilder.launchDownloadsSync(
+      TermuxApkBuilder.launchDownloadsAutoPipeline(
         context = appContext,
         exportTreeUri = exportUri,
-        continuousWatch = continuousWatch,
-        extractIntoSubfolder = false,
+        background = true,
+        continuousWatch = false,
       )
-    _uiState.update {
-      it.copy(
-        termuxConfig = TermuxApkBuilder.loadConfig(appContext),
-        termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
-      )
-    }
-    when (result) {
-      is TermuxLaunchResult.Started -> {
-        emitMessage(
-          if (continuousWatch) "Termux watching /Download/*.zip → $targetDir"
-          else "Moving /Download/*.zip → $targetDir via Termux…",
+    if (result is TermuxLaunchResult.LaunchFailed && (!hasShownAutoTermuxPrompt || force)) {
+      hasShownAutoTermuxPrompt = true
+      _uiState.update {
+        it.copy(
+          pendingTermuxPrompt =
+            TermuxFallbackPrompt(
+              title = "Enable Termux Auto-Pipeline",
+              message = result.reason,
+              command = result.fallbackCommand,
+            ),
         )
-      }
-      is TermuxLaunchResult.TermuxNotInstalled -> {
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Termux Not Installed",
-                message = "Install Termux from F-Droid/GitHub to move AI Studio .zip files out of /Download into $targetDir automatically.",
-                command = result.command,
-              ),
-          )
-        }
-      }
-      is TermuxLaunchResult.PermissionRequired -> {
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Allow Termux Command Permission",
-                message = "Grant Termux command permission, or copy this command into Termux to move AI Studio .zip files out of Downloads into $targetDir:",
-                command = result.command,
-                needsPermissionRequest = TermuxApkBuilder.isRunCommandPermissionRuntimeDeclared(appContext),
-              ),
-          )
-        }
-      }
-      is TermuxLaunchResult.LaunchFailed -> {
-        _uiState.update {
-          it.copy(
-            pendingTermuxPrompt =
-              TermuxFallbackPrompt(
-                title = "Termux Downloads Sync Command",
-                message = result.reason,
-                command = result.fallbackCommand,
-              ),
-          )
-        }
       }
     }
   }
@@ -1292,10 +1222,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun refreshBuilds() {
     val hasRepos = _uiState.value.widgetConfig.trackedRepos.isNotEmpty()
     val hasExportFolder = _uiState.value.exportFolderConfig.treeUri.isNotBlank()
-    if (!hasRepos && !hasExportFolder) {
-      emitMessage("Import repos.conf, add a repo, or pick an export folder in Settings")
+    val hasTermuxReady =
+      _uiState.value.termuxConfig.isTermuxInstalled && _uiState.value.termuxConfig.hasRunCommandPermission
+    if (!hasRepos && !hasExportFolder && !hasTermuxReady) {
+      emitMessage("Import repos.conf, add a repo, or pick an export subfolder in Settings")
       return
     }
+    triggerDownloadsAutoPipelineIfReady(force = true)
     viewModelScope.launch {
       if (hasRepos) {
         _uiState.update { it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true)) }
@@ -1305,8 +1238,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         snap.lastError?.let { emitMessage(it) }
           ?: emitMessage("Synced · ${snap.summaryText}")
       }
-      if (hasExportFolder && _uiState.value.exportFolderConfig.autoInstallEnabled && !isInstallerSessionOpen) {
-        scanExportFolderInternal(fromAutoTrigger = true, forceRescan = false)
+      if (hasExportFolder && !isInstallerSessionOpen) {
+        scanExportFolderInternal(fromAutoTrigger = !hasRepos, forceRescan = false)
       }
     }
   }

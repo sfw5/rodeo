@@ -9,7 +9,6 @@ import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import java.io.File
 import java.util.Locale
 import org.json.JSONArray
@@ -42,10 +41,10 @@ sealed interface TermuxLaunchResult {
 }
 
 /**
- * Coordinates automatic APK builds via Termux (`com.termux`) whenever a `.zip`
- * containing an Android Gradle source project is extracted. Uses a persistent
- * shared keystore (`~/.archivewatcher/shared-debug.keystore` or repo keystore)
- * so repeated Termux builds match signing certificates without mismatch loops.
+ * Coordinates automatic APK builds via Termux (`com.termux`) whenever new `.zip` exports appear
+ * in `/storage/emulated/0/Download` or an export subfolder. Uses a persistent shared keystore
+ * (`~/.archivewatcher/shared-debug.keystore` or repo keystore) so repeated builds match signing
+ * certificates without mismatch loops.
  */
 object TermuxApkBuilder {
   const val TERMUX_PACKAGE = "com.termux"
@@ -62,45 +61,19 @@ object TermuxApkBuilder {
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
   const val DEFAULT_AI_STUDIO_FOLDER = "/storage/emulated/0/Download/ai-studio"
-  private const val TERMUX_SCRIPT_ASSET = "termux-build-apk.sh"
-  private const val TERMUX_WATCH_DOWNLOADS_ASSET = "termux-watch-downloads.sh"
 
   private const val PREFS_NAME = "termux_apk_builder_prefs"
-  private const val KEY_AUTO_BUILD = "auto_build_source_zips_enabled"
-  private const val KEY_BUILD_VARIANT = "termux_build_variant"
   private const val KEY_RECENT_JOBS = "termux_recent_jobs_json"
   private const val MAX_RECENT_JOBS = 8
 
   fun loadConfig(context: Context): TermuxConfig {
     val appCtx = context.applicationContext
-    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val rawVariant = prefs.getString(KEY_BUILD_VARIANT, "debug").orEmpty().trim().lowercase(Locale.US)
-    val variant = if (rawVariant == "release") "release" else "debug"
     return TermuxConfig(
-      autoBuildSourceZipsEnabled = prefs.getBoolean(KEY_AUTO_BUILD, true),
-      buildVariant = variant,
+      autoBuildSourceZipsEnabled = true,
+      buildVariant = "debug",
       isTermuxInstalled = isTermuxInstalled(appCtx),
       hasRunCommandPermission = hasRunCommandPermission(appCtx),
     )
-  }
-
-  fun setAutoBuildEnabled(context: Context, enabled: Boolean): TermuxConfig {
-    val appCtx = context.applicationContext
-    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
-      .putBoolean(KEY_AUTO_BUILD, enabled)
-      .commit()
-    return loadConfig(appCtx)
-  }
-
-  fun setBuildVariant(context: Context, variant: String): TermuxConfig {
-    val appCtx = context.applicationContext
-    val norm = if (variant.trim().lowercase(Locale.US) == "release") "release" else "debug"
-    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
-      .putString(KEY_BUILD_VARIANT, norm)
-      .commit()
-    return loadConfig(appCtx)
   }
 
   fun isTermuxInstalled(context: Context): Boolean {
@@ -310,39 +283,64 @@ object TermuxApkBuilder {
       "pkg update -y && pkg install -y openjdk-17 unzip"
   }
 
-  fun buildMoveDownloadsZipsCommand(
+  fun buildDownloadsAutoPipelineCommand(
     targetDir: String,
     returnPackageName: String,
     continuousWatch: Boolean = false,
-    extractIntoSubfolder: Boolean = false,
   ): String {
     val qTarget = shellSingleQuote(targetDir)
     val qPkg = shellSingleQuote(returnPackageName)
-    val extractFlag = if (extractIntoSubfolder) "1" else "0"
     val watchBlock =
       if (continuousWatch) {
         """
-          echo "[ArchiveWatcher] Watching /storage/emulated/0/Download every 3s (Ctrl+C to stop)..."
+          echo "[ArchiveWatcher] Auto pipeline watching /storage/emulated/0/Download every 3s (Ctrl+C to stop)..."
           while true; do
             sweep_once || true
             sleep 3
           done
         """.trimIndent()
       } else {
-        "sweep_once\necho '[ArchiveWatcher] Done checking Download/*.zip'"
+        "sweep_once"
       }
 
     return """
       TARGET_DIR=$qTarget
       RETURN_PKG=$qPkg
-      EXTRACT_MODE=$extractFlag
+      PROCESSED_DIR="${'$'}TARGET_DIR/ArchiveWatcher_Processed"
+      BUILT_DIR="${'$'}TARGET_DIR/$BUILT_APK_SUBFOLDER"
       DL_DIR="/storage/emulated/0/Download"
-      mkdir -p "${'$'}TARGET_DIR" "${'$'}HOME/.archivewatcher"
+      mkdir -p "${'$'}TARGET_DIR" "${'$'}PROCESSED_DIR" "${'$'}BUILT_DIR" "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android"
+      LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
+      [ -d "${'$'}LOCK_DIR" ] && [ -n "${'$'}(find "${'$'}LOCK_DIR" -maxdepth 0 -mmin +10 2>/dev/null || true)" ] && rmdir "${'$'}LOCK_DIR" 2>/dev/null || true
+      mkdir "${'$'}LOCK_DIR" 2>/dev/null || exit 0
+      trap 'rmdir "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
       SEEN_FILE="${'$'}HOME/.archivewatcher/seen_downloads.txt"
       touch "${'$'}SEEN_FILE"
       command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
+      for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
+        if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
+          export ANDROID_HOME="${'$'}cand"
+          export ANDROID_SDK_ROOT="${'$'}cand"
+          break
+        fi
+      done
+      sync_keystore() {
+        local sroot="${'$'}{1:-}"
+        local shared_ks="${'$'}HOME/.archivewatcher/shared-debug.keystore"
+        [ -n "${'$'}sroot" ] && [ -f "${'$'}sroot/debug.keystore.base64" ] && tr -d '[:space:]' < "${'$'}sroot/debug.keystore.base64" | base64 -d > "${'$'}sroot/debug.keystore" 2>/dev/null || true
+        if [ -n "${'$'}sroot" ] && [ -f "${'$'}sroot/debug.keystore" ]; then
+          cp -f "${'$'}sroot/debug.keystore" "${'$'}HOME/.android/debug.keystore"
+        elif [ -f "${'$'}shared_ks" ]; then
+          cp -f "${'$'}shared_ks" "${'$'}HOME/.android/debug.keystore"
+        elif [ -f "${'$'}HOME/.android/debug.keystore" ]; then
+          cp -f "${'$'}HOME/.android/debug.keystore" "${'$'}shared_ks"
+        elif command -v keytool >/dev/null 2>&1; then
+          keytool -genkeypair -noprompt -keystore "${'$'}shared_ks" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
+          [ -f "${'$'}shared_ks" ] && cp -f "${'$'}shared_ks" "${'$'}HOME/.android/debug.keystore"
+        fi
+      }
       sweep_once() {
-        local moved=0
+        local produced=0
         shopt -s nullglob
         for z in "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP; do
           [ -f "${'$'}z" ] || continue
@@ -360,27 +358,74 @@ object TermuxApkBuilder {
             printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
             continue
           fi
-          local dest="${'$'}TARGET_DIR/${'$'}base"
-          [ -e "${'$'}dest" ] && dest="${'$'}TARGET_DIR/${'$'}(date +%s)_${'$'}base"
+          local stem="${'$'}(basename "${'$'}base" .zip | sed 's/\.ZIP${'$'}//' | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
+          [ -n "${'$'}stem" ] || stem="export_${'$'}(date +%s)"
+          local dest="${'$'}PROCESSED_DIR/${'$'}base"
+          [ -e "${'$'}dest" ] && dest="${'$'}PROCESSED_DIR/${'$'}(date +%s)_${'$'}base"
           if mv -f "${'$'}z" "${'$'}dest"; then
             printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
-            moved=${'$'}((moved + 1))
             echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
-            if [ "${'$'}EXTRACT_MODE" -eq 1 ]; then
-              local stem="${'$'}(basename "${'$'}dest" .zip | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
-              mkdir -p "${'$'}TARGET_DIR/extracted/${'$'}stem"
-              unzip -q -o "${'$'}dest" -d "${'$'}TARGET_DIR/extracted/${'$'}stem" || true
+            if printf '%s\n' "${'$'}entries" | grep -qiE '\.apk${'$'}'; then
+              local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}stem"
+              rm -rf "${'$'}tmp_apk" && mkdir -p "${'$'}tmp_apk"
+              unzip -q -o "${'$'}dest" "*.apk" "*.APK" -d "${'$'}tmp_apk" >/dev/null 2>&1 || unzip -q -o "${'$'}dest" -d "${'$'}tmp_apk" >/dev/null 2>&1 || true
+              local best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
+              if [ -n "${'$'}best_apk" ] && [ -f "${'$'}best_apk" ]; then
+                cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk"
+                produced=${'$'}((produced + 1))
+              fi
+              rm -rf "${'$'}tmp_apk"
+            elif printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)'; then
+              local work_dir="${'$'}HOME/aw_builds/${'$'}stem"
+              rm -rf "${'$'}work_dir" && mkdir -p "${'$'}work_dir"
+              if unzip -q -o "${'$'}dest" -d "${'$'}work_dir"; then
+                local top_items="${'$'}(find "${'$'}work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
+                local src_root="${'$'}work_dir"
+                [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
+                sync_keystore "${'$'}src_root"
+                [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}src_root/local.properties" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
+                (
+                  cd "${'$'}src_root"
+                  if [ -f "./gradlew" ]; then
+                    chmod +x ./gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+                  elif command -v gradle >/dev/null 2>&1; then
+                    gradle assembleDebug --no-daemon --stacktrace
+                  else
+                    exit 1
+                  fi
+                ) && {
+                  local built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+                  [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
+                  if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
+                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk"
+                    produced=${'$'}((produced + 1))
+                  fi
+                } || true
+              fi
             fi
           fi
         done
         shopt -u nullglob
-        if [ "${'$'}moved" -gt 0 ] && command -v am >/dev/null 2>&1; then
+        if [ "${'$'}produced" -gt 0 ] && command -v am >/dev/null 2>&1; then
           am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
         fi
       }
+      sync_keystore ""
       $watchBlock
     """.trimIndent()
   }
+
+  fun buildMoveDownloadsZipsCommand(
+    targetDir: String,
+    returnPackageName: String,
+    continuousWatch: Boolean = false,
+  ): String =
+    buildDownloadsAutoPipelineCommand(
+      targetDir = targetDir,
+      returnPackageName = returnPackageName,
+      continuousWatch = continuousWatch,
+    )
 
   /**
    * Ready-to-run command & GitHub Actions workflow step to stop a repo from generating a random
@@ -488,7 +533,7 @@ object TermuxApkBuilder {
       DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk"
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK"
       echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
-      am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" >/dev/null 2>&1 || true
+      am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
     """.trimIndent()
   }
 
@@ -584,36 +629,19 @@ object TermuxApkBuilder {
     }.getOrDefault(false)
   }
 
-  fun shareTermuxBuildScript(context: Context): Result<Unit> = runCatching {
-    val outFile = File(context.cacheDir, "termux-build-apk.sh")
-    context.assets.open(TERMUX_SCRIPT_ASSET).use { input ->
-      outFile.outputStream().use { output -> input.copyTo(output) }
-    }
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-    val intent =
-      Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        putExtra(Intent.EXTRA_SUBJECT, "termux-build-apk.sh")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-    context.startActivity(Intent.createChooser(intent, "Share Termux APK builder script"))
-  }
-
-  fun launchDownloadsSync(
+  fun launchDownloadsAutoPipeline(
     context: Context,
     exportTreeUri: String,
+    background: Boolean = true,
     continuousWatch: Boolean = false,
-    extractIntoSubfolder: Boolean = false,
   ): TermuxLaunchResult {
     val appCtx = context.applicationContext
     val targetDir = resolveExportTargetDir(exportTreeUri)
     val cmd =
-      buildMoveDownloadsZipsCommand(
+      buildDownloadsAutoPipelineCommand(
         targetDir = targetDir,
         returnPackageName = appCtx.packageName,
         continuousWatch = continuousWatch,
-        extractIntoSubfolder = extractIntoSubfolder,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)
@@ -628,7 +656,7 @@ object TermuxApkBuilder {
         putExtra(EXTRA_COMMAND_PATH, "/data/data/com.termux/files/usr/bin/bash")
         putExtra(EXTRA_COMMAND_ARGUMENTS, arrayOf("-lc", cmd))
         putExtra(EXTRA_COMMAND_WORKDIR, "/data/data/com.termux/files/home")
-        putExtra(EXTRA_COMMAND_BACKGROUND, false)
+        putExtra(EXTRA_COMMAND_BACKGROUND, background)
         putExtra(EXTRA_SESSION_ACTION, "0")
       }
 
@@ -652,47 +680,31 @@ object TermuxApkBuilder {
       onSuccess = {
         val job =
           TermuxBuildJob(
-            id = "dl_sync_${System.currentTimeMillis()}",
-            projectName = "Downloads → ${File(targetDir).name}",
+            id = "dl_pipeline_${System.currentTimeMillis()}",
+            projectName = "Downloads Auto-Pipeline",
             zipName = "Download/*.zip",
             extractedSourceDir = targetDir,
             sharedInputPath = "/storage/emulated/0/Download",
-            sharedOutputDir = targetDir,
-            variant = if (continuousWatch) "watch" else "sync",
-            statusText =
-              if (continuousWatch) "Watching Download/*.zip → $targetDir"
-              else "Moving Download/*.zip → $targetDir",
+            sharedOutputDir = "$targetDir/$BUILT_APK_SUBFOLDER",
+            variant = "debug",
+            statusText = "Sweeping Download/*.zip → Build → Install",
             triggeredAtMs = System.currentTimeMillis(),
           )
-        recordJob(appCtx, job)
+        if (!background) {
+          recordJob(appCtx, job)
+        }
         TermuxLaunchResult.Started(job, cmd)
       },
       onFailure = { err ->
         val raw = err.message.orEmpty()
         val friendly =
           if (err is SecurityException || raw.contains("allow-external-apps", ignoreCase = true)) {
-            "Enable 'allow-external-apps = true' in ~/.termux/termux.properties, then run or copy the command below"
+            "Enable 'allow-external-apps = true' in ~/.termux/termux.properties, then run or copy the setup command"
           } else {
             raw.ifBlank { "Could not start Termux RunCommandService" }
           }
         TermuxLaunchResult.LaunchFailed(friendly, cmd)
       },
     )
-  }
-
-  fun shareDownloadsWatcherScript(context: Context): Result<Unit> = runCatching {
-    val outFile = File(context.cacheDir, "termux-watch-downloads.sh")
-    context.assets.open(TERMUX_WATCH_DOWNLOADS_ASSET).use { input ->
-      outFile.outputStream().use { output -> input.copyTo(output) }
-    }
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-    val intent =
-      Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        putExtra(Intent.EXTRA_SUBJECT, "termux-watch-downloads.sh")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-    context.startActivity(Intent.createChooser(intent, "Share Termux Downloads watcher script"))
   }
 }

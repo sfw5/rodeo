@@ -1197,9 +1197,10 @@ class ZipExtractionEngineTest {
     assertTrue(apkZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
     assertFalse(sourceOnlyZip.inputStream().use { com.example.engine.ExportFolderWatcher.zipStreamContainsApk(it) })
 
-    // Move-before-install defaults to ON with ArchiveWatcher_Processed subfolder excluded from re-scanning
+    // Auto-install and move-before-install are always ON with ArchiveWatcher_Processed excluded from re-scanning
     val exportUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2Fai-studio")
     val savedCfg = com.example.engine.ExportFolderWatcher.saveExportFolder(context, exportUri)
+    assertTrue(savedCfg.autoInstallEnabled)
     assertTrue(savedCfg.moveZipsBeforeInstall)
     assertEquals(
       "Download/ai-studio/${com.example.engine.ExportFolderWatcher.DEFAULT_PROCESSED_SUBFOLDER}",
@@ -1225,12 +1226,6 @@ class ZipExtractionEngineTest {
         excludedDestDocId = "primary:Download/ai-studio/InstalledApps",
       ),
     )
-
-    val customDestUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FMovedZips")
-    val withCustomDest = com.example.engine.ExportFolderWatcher.saveMoveDestFolder(context, customDestUri)
-    assertEquals("Download/MovedZips", withCustomDest.moveDestFolderLabel)
-    val clearedDest = com.example.engine.ExportFolderWatcher.clearMoveDestFolder(context)
-    assertEquals("", clearedDest.moveDestTreeUri)
 
     apkZip.delete()
     sourceOnlyZip.delete()
@@ -1312,6 +1307,7 @@ class ZipExtractionEngineTest {
     assertTrue(buildCmd.contains("assembleRelease"))
     assertTrue(buildCmd.contains("shared-debug.keystore"))
     assertTrue(buildCmd.contains("ArchiveWatcher_Built"))
+    assertTrue(buildCmd.contains("trigger_export_scan"))
 
     // ZipExtractionEngine detects Gradle source .zips, unwraps single top folder, and reads metadata.json name
     val sourceZip = File(context.cacheDir, "aistudio_sample_src.zip")
@@ -1365,7 +1361,7 @@ class ZipExtractionEngineTest {
     assertTrue(fixSnippet.contains("sfw5/custom-launcher"))
     assertTrue(fixSnippet.contains("DEBUG_KEYSTORE_BASE64"))
 
-    // Downloads -> subfolder Termux bridge resolves safe target & generates move/watch commands
+    // Unified Downloads -> move -> extract -> build -> install pipeline command generation
     assertEquals(
       com.example.engine.TermuxApkBuilder.DEFAULT_AI_STUDIO_FOLDER,
       com.example.engine.TermuxApkBuilder.resolveExportTargetDir(
@@ -1379,14 +1375,16 @@ class ZipExtractionEngineTest {
       ),
     )
     val oneShotDlCmd =
-      com.example.engine.TermuxApkBuilder.buildMoveDownloadsZipsCommand(
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
         targetDir = "/storage/emulated/0/Download/ai-studio",
         returnPackageName = context.packageName,
         continuousWatch = false,
-        extractIntoSubfolder = true,
       )
     assertTrue(oneShotDlCmd.contains("/storage/emulated/0/Download"))
-    assertTrue(oneShotDlCmd.contains("EXTRACT_MODE=1"))
+    assertTrue(oneShotDlCmd.contains("ArchiveWatcher_Processed"))
+    assertTrue(oneShotDlCmd.contains("ArchiveWatcher_Built"))
+    assertTrue(oneShotDlCmd.contains("assembleDebug"))
+    assertTrue(oneShotDlCmd.contains("shared-debug.keystore"))
     assertTrue(oneShotDlCmd.contains("trigger_export_scan"))
     val watchDlCmd =
       com.example.engine.TermuxApkBuilder.buildMoveDownloadsZipsCommand(
