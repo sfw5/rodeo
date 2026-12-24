@@ -192,32 +192,70 @@ object ApkPackageInstaller {
       .toList()
   }
 
-  fun pickBestApk(folderPath: String, supportedAbis: Array<String> = Build.SUPPORTED_ABIS): File? {
-    return pickBestApkFromFiles(listApksInFolder(folderPath), supportedAbis)
+  fun pickBestApk(
+    folderPath: String,
+    supportedAbis: Array<String> = Build.SUPPORTED_ABIS,
+    preferredVariant: String = "",
+  ): File? {
+    return pickBestApkFromFiles(listApksInFolder(folderPath), supportedAbis, preferredVariant)
+  }
+
+  private val AUXILIARY_APK_TOKEN_REGEX =
+    Regex("""(^|[^a-z0-9])(bridge|companion|helper|plugin|stub|proxy|wear|androidtest)([^a-z0-9]|$)""")
+
+  internal fun scoreApkCandidateFile(
+    file: File,
+    supportedAbis: Array<String> = Build.SUPPORTED_ABIS,
+    preferredVariant: String = "",
+  ): Int {
+    val lower = file.name.lowercase(Locale.US)
+    var score = 0
+
+    if (lower.contains("androidtest") || lower.endsWith("-test.apk")) score -= 500
+    if (lower.contains("-unsigned") || lower.contains("_unsigned")) score -= 300
+    if (AUXILIARY_APK_TOKEN_REGEX.containsMatchIn(lower)) score -= 180
+
+    val isMainAppApkName =
+      Regex("""(^|[_-])app([-_](debug|release|universal|arm|x86)|\.apk$)""").containsMatchIn(lower)
+    if (isMainAppApkName) score += 140
+    if (lower.endsWith("-debug.apk") || lower.endsWith("_debug.apk") ||
+      lower.endsWith("-release.apk") || lower.endsWith("_release.apk")
+    ) {
+      score += 70
+    }
+
+    when (preferredVariant.trim().lowercase(Locale.US)) {
+      "debug" -> {
+        if (lower.contains("debug")) score += 45
+        if (lower.contains("release")) score += 10
+      }
+      "release" -> {
+        if (lower.contains("release")) score += 45
+        if (lower.contains("debug")) score += 10
+      }
+      else -> {
+        if (lower.contains("debug") || lower.contains("release")) score += 20
+      }
+    }
+
+    val preferredAbi = supportedAbis.firstOrNull()?.lowercase(Locale.US)
+    when {
+      !preferredAbi.isNullOrBlank() && lower.contains(preferredAbi) -> score += 35
+      lower.contains("universal") -> score += 30
+      ABI_TOKENS.none { lower.contains(it) } -> score += 20
+      supportedAbis.any { lower.contains(it.lowercase(Locale.US)) } -> score += 10
+    }
+    return score
   }
 
   fun pickBestApkFromFiles(
     apks: List<File>,
     supportedAbis: Array<String> = Build.SUPPORTED_ABIS,
+    preferredVariant: String = "",
   ): File? {
     if (apks.isEmpty()) return null
     if (apks.size == 1) return apks.first()
-
-    val preferredAbi = supportedAbis.firstOrNull()?.lowercase(Locale.US)
-    if (!preferredAbi.isNullOrBlank()) {
-      apks.firstOrNull { it.name.lowercase(Locale.US).contains(preferredAbi) }?.let { return it }
-    }
-    apks.firstOrNull { it.name.lowercase(Locale.US).contains("universal") }?.let { return it }
-    apks.firstOrNull { file ->
-      val lower = file.name.lowercase(Locale.US)
-      ABI_TOKENS.none { lower.contains(it) }
-    }?.let { return it }
-
-    for (abi in supportedAbis) {
-      val lowerAbi = abi.lowercase(Locale.US)
-      apks.firstOrNull { it.name.lowercase(Locale.US).contains(lowerAbi) }?.let { return it }
-    }
-    return apks.first()
+    return apks.maxByOrNull { scoreApkCandidateFile(it, supportedAbis, preferredVariant) } ?: apks.first()
   }
 
   fun computeFileSha256(file: File?): String? {

@@ -764,11 +764,21 @@ object TermuxApkBuilder {
           [ -e "${'$'}dest" ] && dest="${'$'}PROCESSED_DIR/${'$'}(date +%s)_${'$'}base"
           if mv -f "${'$'}z" "${'$'}dest"; then
             echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
-            if printf '%s\n' "${'$'}entries" | grep -qiE '\.apk${'$'}'; then
+            local has_gradle=0
+            printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)' && has_gradle=1
+            local has_primary_apk=0
+            if [ "${'$'}has_gradle" -eq 1 ]; then
+              printf '%s\n' "${'$'}entries" | grep -qiE '(/outputs/apk/.*\.apk$|(^|/|[_-])app[-_](debug|release|universal).*\.apk$)' && \
+                printf '%s\n' "${'$'}entries" | grep -viE '(bridge|companion|helper|plugin|stub|androidTest|-unsigned)' | grep -qiE '\.apk$' && has_primary_apk=1
+            elif printf '%s\n' "${'$'}entries" | grep -qiE '\.apk$'; then
+              has_primary_apk=1
+            fi
+            if [ "${'$'}has_primary_apk" -eq 1 ]; then
               local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}tmp_apk" && mkdir -p "${'$'}tmp_apk"
               unzip -q -o "${'$'}dest" "*.apk" "*.APK" -d "${'$'}tmp_apk" >/dev/null 2>&1 || unzip -q -o "${'$'}dest" -d "${'$'}tmp_apk" >/dev/null 2>&1 || true
-              local best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+              local best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*app*debug*.apk" -o -type f -iname "*app*release*.apk" | grep -viE '(androidTest|-unsigned|bridge|companion|helper|plugin|stub)' | sort | head -n1 || true)"
+              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" ! -iname "*companion*" ! -iname "*helper*" | sort | head -n1 || true)"
               [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
               if [ -n "${'$'}best_apk" ] && [ -f "${'$'}best_apk" ]; then
                 cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem.apk"
@@ -776,7 +786,7 @@ object TermuxApkBuilder {
                 produced=${'$'}((produced + 1))
               fi
               rm -rf "${'$'}tmp_apk"
-            elif printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)'; then
+            elif [ "${'$'}has_gradle" -eq 1 ]; then
               local work_dir="${'$'}HOME/aw_builds/${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}work_dir" && mkdir -p "${'$'}work_dir"
               if unzip -q -o "${'$'}dest" -d "${'$'}work_dir"; then
@@ -806,7 +816,8 @@ object TermuxApkBuilder {
                     exit 1
                   fi
                 ) >>"${'$'}log_file" 2>&1 && {
-                  local built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+                  local built_apk="${'$'}(find "${'$'}src_root" -path "*/app/build/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+                  [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" | sort | head -n1 || true)"
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
                     rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" 2>/dev/null || true
@@ -1017,7 +1028,8 @@ object TermuxApkBuilder {
         am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}SLUG — ${'$'}SHORT_ERR" >/dev/null 2>&1 || true
         exit 1
       fi
-      BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+      BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/app/build/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+      [ -z "${'$'}BUILT_APK" ] && BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" | sort | head -n1 || true)"
       [ -z "${'$'}BUILT_APK" ] && BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
       if [ -z "${'$'}BUILT_APK" ] || [ ! -f "${'$'}BUILT_APK" ]; then
         write_status ERROR "${'$'}SLUG" "Build finished but no APK output was found"

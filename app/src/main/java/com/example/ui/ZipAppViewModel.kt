@@ -1237,12 +1237,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val tempUri = Uri.fromFile(tempZip)
-        val containsApk =
+        val classification =
           withContext(Dispatchers.IO) {
-            tempZip.inputStream().use { stream -> ExportFolderWatcher.zipStreamContainsApk(stream) }
+            tempZip.inputStream().use { stream -> ExportFolderWatcher.inspectZipArchiveContents(stream) }
           }
 
-        if (containsApk) {
+        if (classification.shouldExtractApk) {
           val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
           val extracted =
             engine.extractArchive(
@@ -1263,11 +1263,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           return@launch
         }
 
-        val containsGradle =
-          withContext(Dispatchers.IO) {
-            tempZip.inputStream().use { stream -> ZipExtractionEngine.zipStreamContainsGradleProject(stream) }
-          }
-        if (!containsGradle) {
+        if (!classification.shouldBuildSourceProject) {
           emitMessage("$displayName contains neither an APK nor an Android Gradle project")
           return@launch
         }

@@ -279,22 +279,75 @@ object ExportFolderWatcher {
     prefs.edit().putStringSet(KEY_PROCESSED_ZIPS, trimmed).commit()
   }
 
-  fun zipStreamContainsApk(input: InputStream): Boolean {
+  data class ZipArchiveClassification(
+    val hasGradleProject: Boolean = false,
+    val apkEntries: List<String> = emptyList(),
+    val hasDirectInstallableAppApk: Boolean = false,
+  ) {
+    val shouldBuildSourceProject: Boolean
+      get() = hasGradleProject && !hasDirectInstallableAppApk
+
+    val shouldExtractApk: Boolean
+      get() = apkEntries.isNotEmpty() && !shouldBuildSourceProject
+  }
+
+  private val AUXILIARY_ZIP_APK_REGEX =
+    Regex("""(^|[^a-z0-9])(bridge|companion|helper|plugin|stub|proxy|wear|androidtest)([^a-z0-9]|$)""")
+
+  internal fun isPrimaryBuiltApkZipEntry(entryPath: String): Boolean {
+    val normalized = entryPath.replace('\\', '/').trimStart('/').lowercase(Locale.US)
+    if (!normalized.endsWith(".apk")) return false
+    val base = normalized.substringAfterLast('/')
+    if (base.contains("androidtest") || base.contains("-unsigned") || base.contains("_unsigned")) {
+      return false
+    }
+    if (AUXILIARY_ZIP_APK_REGEX.containsMatchIn(base)) {
+      return false
+    }
+    if (normalized.contains("/outputs/apk/")) return true
+    if (Regex("""(^|[_-])app([-_](debug|release|universal|arm|x86)|\.apk$)""").containsMatchIn(base)) {
+      return true
+    }
+    return base.endsWith("-debug.apk") || base.endsWith("-release.apk")
+  }
+
+  fun inspectZipArchiveContents(input: InputStream): ZipArchiveClassification {
     return runCatching {
       ZipInputStream(BufferedInputStream(input, 16 * 1024)).use { zis ->
         var checked = 0
+        var hasGradle = false
+        val apkEntries = mutableListOf<String>()
         while (checked < 4_000) {
           val entry = zis.nextEntry ?: break
           checked++
-          val name = entry.name.replace('\\', '/')
-          if (!entry.isDirectory && name.lowercase(Locale.US).endsWith(".apk")) {
-            return@use true
+          if (!entry.isDirectory) {
+            val name = entry.name.replace('\\', '/')
+            if (name.lowercase(Locale.US).endsWith(".apk")) {
+              apkEntries.add(name)
+            }
+            if (!hasGradle && ZipExtractionEngine.isGradleProjectEntryName(name)) {
+              hasGradle = true
+            }
           }
           zis.closeEntry()
         }
-        false
+        val hasPrimaryBuiltApk =
+          if (hasGradle) {
+            apkEntries.any { isPrimaryBuiltApkZipEntry(it) }
+          } else {
+            apkEntries.isNotEmpty()
+          }
+        ZipArchiveClassification(
+          hasGradleProject = hasGradle,
+          apkEntries = apkEntries,
+          hasDirectInstallableAppApk = hasPrimaryBuiltApk,
+        )
       }
-    }.getOrDefault(false)
+    }.getOrDefault(ZipArchiveClassification())
+  }
+
+  fun zipStreamContainsApk(input: InputStream): Boolean {
+    return inspectZipArchiveContents(input).apkEntries.isNotEmpty()
   }
 
   suspend fun scanExportFolder(
@@ -439,22 +492,15 @@ object ExportFolderWatcher {
 
       for (entry in candidatesToProcess) {
         val fingerprint = buildZipEntryFingerprint(entry.docId, entry.lastModified, entry.sizeBytes)
-        val hasApk =
+        val classification =
           runCatching {
             appCtx.contentResolver.openInputStream(entry.docUri)?.use { stream ->
-              zipStreamContainsApk(stream)
-            } ?: false
-          }.getOrDefault(false)
+              inspectZipArchiveContents(stream)
+            } ?: ZipArchiveClassification()
+          }.getOrDefault(ZipArchiveClassification())
 
-        if (!hasApk) {
-          val isGradleProject =
-            runCatching {
-              appCtx.contentResolver.openInputStream(entry.docUri)?.use { stream ->
-                ZipExtractionEngine.zipStreamContainsGradleProject(stream)
-              } ?: false
-            }.getOrDefault(false)
-
-          if (!isGradleProject) {
+        if (!classification.shouldExtractApk) {
+          if (!classification.shouldBuildSourceProject) {
             markZipProcessed(appCtx, fingerprint)
             skippedNoApkCount++
             continue
@@ -701,15 +747,10 @@ object ExportFolderWatcher {
     for (zipFile in pendingZips) {
       if (!isFileSizeStable(zipFile)) continue
       val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
-      val hasApk =
-        runCatching { zipFile.inputStream().use { zipStreamContainsApk(it) } }.getOrDefault(false)
-      val hasGradle =
-        if (!hasApk) {
-          runCatching { zipFile.inputStream().use { ZipExtractionEngine.zipStreamContainsGradleProject(it) } }.getOrDefault(false)
-        } else {
-          false
-        }
-      if (!hasApk && !hasGradle) {
+      val classification =
+        runCatching { zipFile.inputStream().use { inspectZipArchiveContents(it) } }
+          .getOrDefault(ZipArchiveClassification())
+      if (!classification.shouldExtractApk && !classification.shouldBuildSourceProject) {
         markZipProcessed(context, fp)
         skippedNoApkCount++
         continue
@@ -740,7 +781,7 @@ object ExportFolderWatcher {
       }
       val activeUri = Uri.fromFile(activeZipFile)
 
-      if (hasGradle && !hasApk) {
+      if (classification.shouldBuildSourceProject) {
         val stem = TermuxApkBuilder.sanitizeProjectSlug(activeZipFile.name)
         val srcExtracted =
           runCatching {

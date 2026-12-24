@@ -2205,4 +2205,72 @@ class ZipExtractionEngineTest {
     staged.apkFile.delete()
     outDir.deleteRecursively()
   }
+
+  @Test
+  fun bridgeApkInRootDoesNotOverrideAppDebugOrGradleBuild() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    // 1. Pre-built zip containing bridge.apk in root FIRST and app-debug.apk second -> picks app-debug.apk
+    val bridgeFile = File(context.cacheDir, "picked_demo_bridge.apk")
+    val appDebugFile = File(context.cacheDir, "picked_demo_app-debug.apk")
+    val picked =
+      ApkPackageInstaller.pickBestApkFromFiles(
+        apks = listOf(bridgeFile, appDebugFile),
+        supportedAbis = arrayOf("arm64-v8a"),
+      )
+    assertEquals(appDebugFile.name, picked?.name)
+
+    // 2. Gradle source export zip that bundles a root bridge.apk (no app-debug.apk yet) -> builds source in Termux!
+    val sourceWithBridgeZip = File(context.cacheDir, "src_with_bridge_${System.currentTimeMillis()}.zip")
+    ZipOutputStream(FileOutputStream(sourceWithBridgeZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("bridge.apk"))
+      zos.write("fake-bridge-apk".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("settings.gradle.kts"))
+      zos.write("rootProject.name = \"MyApp\"".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("app/build.gradle.kts"))
+      zos.write("android { defaultConfig { applicationId = \"com.example.myapp\" } }".toByteArray())
+      zos.closeEntry()
+    }
+    val srcClass =
+      sourceWithBridgeZip.inputStream().use { com.example.engine.ExportFolderWatcher.inspectZipArchiveContents(it) }
+    assertTrue(srcClass.hasGradleProject)
+    assertTrue(srcClass.shouldBuildSourceProject)
+    assertFalse(srcClass.shouldExtractApk)
+    sourceWithBridgeZip.delete()
+
+    // 3. Zip containing BOTH bridge.apk in root AND app/build/outputs/apk/debug/app-debug.apk -> extracts app-debug.apk
+    val bothApksZip = File(context.cacheDir, "both_apks_${System.currentTimeMillis()}.zip")
+    ZipOutputStream(FileOutputStream(bothApksZip)).use { zos ->
+      zos.putNextEntry(ZipEntry("bridge.apk"))
+      zos.write("fake-bridge-apk".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("app/build/outputs/apk/debug/app-debug.apk"))
+      zos.write("fake-app-debug".toByteArray())
+      zos.closeEntry()
+      zos.putNextEntry(ZipEntry("settings.gradle.kts"))
+      zos.write("rootProject.name = \"MyApp\"".toByteArray())
+      zos.closeEntry()
+    }
+    val bothClass =
+      bothApksZip.inputStream().use { com.example.engine.ExportFolderWatcher.inspectZipArchiveContents(it) }
+    assertTrue(bothClass.shouldExtractApk)
+    assertFalse(bothClass.shouldBuildSourceProject)
+    bothApksZip.delete()
+
+    // 4. Verify updated Termux downloads auto-pipeline bash script still passes bash -n
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      val proc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+      proc.outputStream.bufferedWriter().use { it.write(dlCmd) }
+      val stderr = proc.errorStream.bufferedReader().readText()
+      assertEquals("bash -n failed for downloads pipeline script: $stderr", 0, proc.waitFor())
+    }
+  }
 }
