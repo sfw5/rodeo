@@ -1719,10 +1719,12 @@ class ZipExtractionEngineTest {
         returnPackageName = context.packageName,
         projectSlug = "DemoApp",
       )
+    assertTrue(singleCmd.contains("AW_VERSION_CODE"))
+    assertTrue(singleCmd.contains("AW_VERSION_NAME"))
     assertTrue(singleCmd.contains("GITHUB_RUN_NUMBER"))
     assertTrue(singleCmd.contains("versionCode"))
     assertTrue(singleCmd.contains("versionName"))
-    assertTrue(singleCmd.contains("-v\$NEXT_SEQ-"))
+    assertTrue(singleCmd.contains("-v\$NEXT_VN-"))
 
     val dlCmd =
       com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
@@ -1730,8 +1732,9 @@ class ZipExtractionEngineTest {
         returnPackageName = context.packageName,
       )
     assertTrue(dlCmd.contains("bump_project_version"))
+    assertTrue(dlCmd.contains("AW_VERSION_CODE"))
     assertTrue(dlCmd.contains("GITHUB_RUN_NUMBER"))
-    assertTrue(dlCmd.contains("-v\$NEXT_SEQ-debug.apk"))
+    assertTrue(dlCmd.contains("-v\$NEXT_VN-debug.apk"))
     newApk.delete()
   }
 
@@ -2271,6 +2274,266 @@ class ZipExtractionEngineTest {
       proc.outputStream.bufferedWriter().use { it.write(dlCmd) }
       val stderr = proc.errorStream.bufferedReader().readText()
       assertEquals("bash -n failed for downloads pipeline script: $stderr", 0, proc.waitFor())
+    }
+  }
+
+  @Test
+  fun `simulated progress advances monotonically between syncs and never falsely reaches 100 percent`() {
+    WidgetSyncEngine.resetSimulatedProgressAnchors()
+
+    // 1. Pure curve for BUILDING advances over time and stays capped at <= 95%
+    val b0 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 0L)
+    val b10 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 10_000L)
+    val b60 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 60_000L)
+    val bLong = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 600_000L)
+    assertTrue("Expected building progress to advance: b0=$b0 b10=$b10", b10 > b0)
+    assertTrue("Expected building progress to keep advancing: b10=$b10 b60=$b60", b60 > b10)
+    assertTrue("Expected building progress to stay <= 0.95f: bLong=$bLong", bLong <= 0.95f && bLong >= 0.94f)
+
+    // 2. Pure curve for QUEUED advances and stays capped at <= 28%
+    val q0 = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 0L)
+    val q30 = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 30_000L)
+    val qLong = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 600_000L)
+    assertTrue(q30 > q0)
+    assertTrue("Expected queued progress <= 0.28f: qLong=$qLong", qLong <= 0.28f && qLong >= 0.27f)
+
+    // 3. Terminal stages return exact base progress unchanged
+    assertEquals(1f, WidgetSyncEngine.computeSimulatedProgressFloat(100, WidgetRepoStage.READY, 60_000L), 0.0001f)
+    assertEquals(1f, WidgetSyncEngine.computeSimulatedProgressFloat(100, WidgetRepoStage.INSTALLED, 60_000L), 0.0001f)
+    assertEquals(0f, WidgetSyncEngine.computeSimulatedProgressFloat(0, WidgetRepoStage.FAILED, 60_000L), 0.0001f)
+
+    // 4. Stateful resolver never jumps backward when a new sync reports the same or slightly lower percent
+    val t0 = 1_735_000_000_000L
+    val buildingItem =
+      RepoWidgetItem(
+        repoSlug = "sfw5/rodeo",
+        runId = 501L,
+        stage = WidgetRepoStage.BUILDING,
+        progressPercent = 40,
+      )
+    val pAt0 = WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0, nowMs = t0)
+    val pAt6s = WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0, nowMs = t0 + 6_000L)
+    // Next sync arrives at t0 + 6s with updated snapshotUpdatedAtMs but STILL 40%
+    val pAfterSameSync =
+      WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0 + 6_000L, nowMs = t0 + 12_000L)
+    assertTrue("Progress must advance across unchanged syncs: p0=$pAt0 p6=$pAt6s p12=$pAfterSameSync", pAfterSameSync > pAt6s && pAt6s > pAt0)
+
+    // Real sync jumps higher (e.g. to 80%) -> bar catches up immediately and keeps moving
+    val higherItem = buildingItem.copy(progressPercent = 80)
+    val pJump = WidgetSyncEngine.resolveSimulatedProgressFloat(higherItem, snapshotUpdatedAtMs = t0 + 12_000L, nowMs = t0 + 12_000L)
+    assertTrue("Expected bar to catch up to real 80%: $pJump", pJump >= 0.80f)
+    val pAfterJump = WidgetSyncEngine.resolveSimulatedProgressFloat(higherItem, snapshotUpdatedAtMs = t0 + 12_000L, nowMs = t0 + 20_000L)
+    assertTrue("Expected bar to continue creeping after catching up: $pAfterJump > $pJump", pAfterJump > pJump && pAfterJump <= 0.95f)
+
+    // Terminal READY clears anchor and hits 100%
+    val readyItem = buildingItem.copy(stage = WidgetRepoStage.READY, progressPercent = 100)
+    assertEquals(1f, WidgetSyncEngine.resolveSimulatedProgressFloat(readyItem, snapshotUpdatedAtMs = t0 + 25_000L, nowMs = t0 + 25_000L), 0.0001f)
+
+    // 5. Termux simulated progress advances while building, hits 1f when ready, 0f when failed
+    val tx0 = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 0L)
+    val tx20 = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 20_000L)
+    val txLong = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 600_000L)
+    assertTrue(tx20 > tx0)
+    assertTrue(txLong <= 0.94f)
+    assertEquals(1f, WidgetSyncEngine.computeTermuxSimulatedProgressFloat("APK ready (app-debug.apk)", 10_000L), 0.0001f)
+    assertEquals(0f, WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Failed: Gradle error", 10_000L), 0.0001f)
+  }
+
+  @Test
+  fun `installed via tracks GitHub vs Exports accurately and switches when reinstalled from other source`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    val ghStagedApk = File(context.cacheDir, "rodeo_run55_app-debug.apk").apply { writeText("gh-apk") }
+    val exportBuiltDir = File(context.cacheDir, "ai-studio/built_apks").apply { mkdirs() }
+    val exportApk = File(exportBuiltDir, "MyApp_app-debug.apk").apply { writeText("export-apk") }
+
+    // Stage GitHub repo in snapshot
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("sfw5/rodeo"))
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/rodeo",
+              runNumber = 55,
+              stage = WidgetRepoStage.STAGED,
+              stagedApkPath = ghStagedApk.absolutePath,
+              apkPackageName = "com.example.demoapp",
+            ),
+          ),
+      ),
+    )
+
+    // 1. Source detection classifies GitHub staged APK vs Export Termux APK
+    assertEquals(
+      com.example.widget.InstallSource.GITHUB,
+      WidgetSyncEngine.detectInstallSourceForApk(context, ghStagedApk),
+    )
+    assertEquals(
+      com.example.widget.InstallSource.EXPORTS,
+      WidgetSyncEngine.detectInstallSourceForApk(context, exportApk),
+    )
+
+    // 2. Recording a GitHub install resolves as GITHUB and persists through snapshot round-trip
+    val ghSha = "a".repeat(64)
+    WidgetSyncEngine.recordInstalledSource(
+      context,
+      com.example.widget.InstalledViaRecord(
+        displayName = "sfw5/rodeo",
+        packageName = "com.example.demoapp",
+        source = com.example.widget.InstallSource.GITHUB,
+        versionName = "1.0.55",
+        versionCode = 55L,
+        installedAtMs = 1_735_000_000_000L,
+        runNumber = 55,
+        apkSha256 = ghSha,
+        apkFileName = ghStagedApk.name,
+      ),
+    )
+    assertEquals(
+      com.example.widget.InstallSource.GITHUB,
+      WidgetSyncEngine.resolveInstalledViaForRepo(
+        context = context,
+        repoSlug = "sfw5/rodeo",
+        packageName = "com.example.demoapp",
+        liveApkSha256 = ghSha,
+      ),
+    )
+
+    // 3. Reinstalling same app from Exports with a new SHA switches source to EXPORTS
+    val expSha = "b".repeat(64)
+    WidgetSyncEngine.recordInstalledSource(
+      context,
+      com.example.widget.InstalledViaRecord(
+        displayName = "sfw5/rodeo",
+        packageName = "com.example.demoapp",
+        source = com.example.widget.InstallSource.EXPORTS,
+        versionName = "1.0.56",
+        versionCode = 56L,
+        installedAtMs = 1_735_010_000_000L,
+        apkSha256 = expSha,
+        apkFileName = exportApk.name,
+      ),
+    )
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/rodeo",
+              stage = WidgetRepoStage.INSTALLED,
+              apkPackageName = "com.example.demoapp",
+              isInstalledOnDevice = true,
+              installedApkSha256 = expSha,
+            ),
+          ),
+      ),
+    )
+    val loaded = WidgetSyncEngine.loadSnapshot(context).repos.first()
+    assertEquals(com.example.widget.InstallSource.EXPORTS, loaded.installedVia)
+    val details = WidgetSyncEngine.resolveInstalledViaDetails(context, loaded)
+    assertEquals(com.example.widget.InstallSource.EXPORTS, details.source)
+    assertEquals(exportApk.name, details.apkFileName)
+
+    ghStagedApk.delete()
+    exportApk.delete()
+  }
+
+  @Test
+  fun `unified version code system and foreground Termux window command work without pipe subshell loss`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/ai-studio/rodeo.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "rodeo",
+        minVersionCode = 83L,
+      )
+
+    // 1. Must NOT run bump_project_version inside a pipe subshell (which previously dropped NEXT_VC & env exports)
+    assertFalse(
+      "bump_project_version must not be piped into tee",
+      singleCmd.contains("bump_project_version \"\$SRC_ROOT\" \"\$SLUG\" \"\$FLOOR_VC\" | tee"),
+    )
+    assertTrue(singleCmd.contains("1704067200"))
+    assertTrue(singleCmd.contains("export AW_VERSION_CODE=\"\$NEXT_VC\""))
+    assertTrue(singleCmd.contains("export AW_VERSION_NAME=\"\$NEXT_VN\""))
+    assertTrue(singleCmd.contains("aw_version.init.gradle"))
+    assertTrue(singleCmd.contains("finalizeDsl"))
+
+    // 2. Foreground Termux window command tails live log and passes bash -n
+    val windowCmd =
+      com.example.engine.TermuxApkBuilder.buildOpenTermuxWindowCommand(
+        "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+      )
+    assertTrue(windowCmd.contains("last_build.log"))
+    assertTrue(windowCmd.contains(".build_status"))
+    assertTrue(windowCmd.contains("pipeline.lock/pid"))
+    assertTrue(windowCmd.contains("exec bash -l"))
+
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      // Syntax check both scripts
+      for ((label, script) in listOf("build" to singleCmd, "window" to windowCmd)) {
+        val proc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+        proc.outputStream.bufferedWriter().use { it.write(script) }
+        val stderr = proc.errorStream.bufferedReader().readText()
+        assertEquals("bash -n failed for $label script: $stderr", 0, proc.waitFor())
+      }
+
+      // 3. Execute bump_project_version in real bash against a project with the legacy if/else versionName
+      val tempHome = File(context.cacheDir, "aw_ver_home_${System.currentTimeMillis()}").apply { mkdirs() }
+      File(tempHome, ".archivewatcher").mkdirs()
+      val fakeProj = File(tempHome, "proj").apply { mkdirs() }
+      val fakeApp = File(fakeProj, "app").apply { mkdirs() }
+      File(fakeApp, "build.gradle.kts").writeText(
+        """
+        android {
+          defaultConfig {
+            applicationId = "com.aistudio.archivewatcher.zpvktm"
+            val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+            versionCode = if (ciRunNumber != null && ciRunNumber > 1) ciRunNumber else 2
+            versionName = if (ciRunNumber != null && ciRunNumber > 1) "1.1.${'$'}ciRunNumber" else "1.1.0"
+          }
+        }
+        """.trimIndent(),
+      )
+
+      val fnStart = singleCmd.indexOf("bump_project_version() {")
+      val fnEnd = singleCmd.indexOf("\n      sync_keystore", fnStart).takeIf { it > fnStart }
+        ?: singleCmd.indexOf("\nsync_keystore", fnStart)
+      assertTrue("Could not locate bump_project_version in script", fnStart >= 0 && fnEnd > fnStart)
+      val fnBody = singleCmd.substring(fnStart, fnEnd)
+      val testScript =
+        """
+        export HOME="${tempHome.absolutePath}"
+        $fnBody
+        bump_project_version "${fakeProj.absolutePath}" "rodeo" 83
+        printf 'RESULT|%s|%s|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME" "${'$'}GITHUB_RUN_NUMBER" "${'$'}AW_VERSION_INIT_SCRIPT"
+        """.trimIndent()
+
+      val runProc = ProcessBuilder(bashBin.absolutePath, "-c", testScript).start()
+      val stdout = runProc.inputStream.bufferedReader().readText()
+      val stderr = runProc.errorStream.bufferedReader().readText()
+      assertEquals("bump_project_version bash test failed: $stderr", 0, runProc.waitFor())
+      val resultLine = stdout.lines().firstOrNull { it.startsWith("RESULT|") }.orEmpty()
+      assertTrue("Expected RESULT line, got: $stdout", resultLine.isNotBlank())
+      val parts = resultLine.split("|")
+      val vc = parts[1].toLong()
+      val vn = parts[2]
+      val ghRun = parts[3].toLong()
+      val initScript = File(parts[4])
+      assertTrue("Expected unified epoch-offset versionCode > 83, got $vc", vc > 83L)
+      assertEquals(vc, ghRun)
+      assertTrue("Expected unified versionName 1.1.yyMMdd.HHmm, got $vn", Regex("""^1\.1\.\d{6}\.\d{4}$""").matches(vn))
+      assertTrue("Expected aw_version.init.gradle to be created", initScript.exists() && initScript.readText().contains("finalizeDsl"))
+
+      tempHome.deleteRecursively()
     }
   }
 }

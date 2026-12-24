@@ -69,6 +69,17 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Compute Unified Version Code
+        run: |
+          NOW_SEC=$(date -u +%s)
+          AW_VC=$((NOW_SEC - 1704067200))
+          [ "$AW_VC" -lt 2 ] && AW_VC=2
+          UTC_STAMP=$(date -u +%y%m%d.%H%M)
+          AW_VN="1.1.${UTC_STAMP}"
+          echo "AW_VERSION_CODE=${AW_VC}" >> "$GITHUB_ENV"
+          echo "AW_VERSION_NAME=${AW_VN}" >> "$GITHUB_ENV"
+          echo "Unified build version: v${AW_VN} (${AW_VC})"
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 

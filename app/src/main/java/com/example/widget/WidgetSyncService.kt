@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.FileObserver
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import androidx.glance.appwidget.updateAll
 import com.example.engine.ExportBuildPipeline
 import com.example.engine.ExportFolderWatcher
 import com.example.engine.TermuxApkBuilder
@@ -229,8 +230,21 @@ class WidgetSyncService : Service() {
             statusSummary = "Watching for GitHub builds & export .zips"
           }
           updateForegroundNotification(statusSummary)
-          val waitSec = WidgetSyncEngine.loadConfig(applicationContext).pollIntervalSeconds.coerceIn(15, 300)
-          delay(waitSec * 1000L)
+          val waitMs = WidgetSyncEngine.loadConfig(applicationContext).pollIntervalSeconds.coerceIn(15, 300) * 1000L
+          var remainingMs = waitMs
+          while (isActive && remainingMs > 0L) {
+            val hasActiveBuilds = WidgetSyncEngine.loadSnapshot(applicationContext).activeCount > 0
+            if (!hasActiveBuilds) {
+              delay(remainingMs)
+              break
+            }
+            val stepMs = minOf(remainingMs, 4_000L)
+            delay(stepMs)
+            remainingMs -= stepMs
+            if (isActive && remainingMs > 0L) {
+              runCatching { BuildProgressGlanceWidget().updateAll(applicationContext) }
+            }
+          }
         }
       }
   }

@@ -209,6 +209,16 @@ private fun BuildProgressWidgetContent(
             }
 
           val isEffectivelyInstalled = item.isEffectivelyInstalled
+          val displayProgress =
+            WidgetSyncEngine.resolveSimulatedProgressFloat(
+              item = item,
+              snapshotUpdatedAtMs = snapshot.updatedAt,
+            )
+          val displayPercent = (displayProgress * 100f).toInt().coerceIn(0, 100)
+          val isActiveBuild =
+            item.stage == WidgetRepoStage.BUILDING ||
+              item.stage == WidgetRepoStage.QUEUED ||
+              item.stage == WidgetRepoStage.DOWNLOADING
           val cardClickAction =
             when {
               !isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
@@ -334,7 +344,12 @@ private fun BuildProgressWidgetContent(
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                   ) {
                     Text(
-                      text = if (isEffectivelyInstalled) "INSTALLED" else item.badgeText,
+                      text =
+                        when {
+                          isEffectivelyInstalled -> "INSTALLED"
+                          isActiveBuild && item.badgeText.endsWith("%") -> "$displayPercent%"
+                          else -> item.badgeText
+                        },
                       style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),
                       maxLines = 1,
                     )
@@ -356,7 +371,7 @@ private fun BuildProgressWidgetContent(
                   )
                   Spacer(modifier = GlanceModifier.width(6.dp))
                   LinearProgressIndicator(
-                    progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
+                    progress = displayProgress,
                     modifier = GlanceModifier.defaultWeight().height(5.dp).cornerRadius(4.dp),
                     color = accent,
                     backgroundColor = trackColor,
@@ -364,7 +379,7 @@ private fun BuildProgressWidgetContent(
                 }
               } else {
                 LinearProgressIndicator(
-                  progress = (item.progressPercent / 100f).coerceIn(0f, 1f),
+                  progress = displayProgress,
                   modifier = GlanceModifier.fillMaxWidth().height(5.dp).cornerRadius(4.dp),
                   color = accent,
                   backgroundColor = trackColor,

@@ -17,12 +17,17 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -55,6 +60,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.engine.FormatUtils
 import com.example.engine.TermuxApkBuilder
+import com.example.ui.theme.LocalStatusColors
+import com.example.widget.InstallSource
 import com.example.widget.WidgetSyncEngine
 
 private enum class AssistantTab(val label: String) {
@@ -147,10 +154,12 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onInstallApk = { file -> viewModel.installApkFile(file) },
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onDismissInstallConfirmation = viewModel::dismissInstallConfirmation,
+            onOpenInstalledVia = viewModel::openInstalledViaDialog,
+            onOpenInstalledViaConfirmation = viewModel::openInstalledViaConfirmationDialog,
             onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,
             onInstallPickedApk = viewModel::installPickedApkUri,
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
-            onOpenTermux = viewModel::openTermuxApp,
+            onOpenTermux = { viewModel.openTermuxApp(context) },
             onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
@@ -223,6 +232,33 @@ fun MainScreen(viewModel: ZipAppViewModel) {
               style = MaterialTheme.typography.titleMedium,
               color = MaterialTheme.colorScheme.onSurface,
             )
+            if (pending.installSource != InstallSource.UNKNOWN) {
+              Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.testTag("install_confirm_source_badge"),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                  Icon(
+                    imageVector =
+                      if (pending.installSource == InstallSource.GITHUB) Icons.Outlined.CloudDownload
+                      else Icons.Outlined.FolderZip,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(16.dp),
+                  )
+                  Text(
+                    text = "Source: ${pending.installSource.label}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                  )
+                }
+              }
+            }
             if (info.packageName.isNotBlank()) {
               Text(
                 text = info.packageName,
@@ -301,6 +337,164 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             modifier = Modifier.height(48.dp).testTag("install_confirm_proceed_button"),
           ) {
             Text(if (info.isUpdate) "Confirm & Update" else "Confirm & Install")
+          }
+        },
+      )
+    }
+
+    state.installedViaDialog?.let { via ->
+      val statusColors = LocalStatusColors.current
+      val sourceIcon =
+        when (via.source) {
+          InstallSource.GITHUB -> Icons.Outlined.CloudDownload
+          InstallSource.EXPORTS -> Icons.Outlined.FolderZip
+          InstallSource.UNKNOWN -> Icons.Outlined.HelpOutline
+        }
+      val sourceBg =
+        when (via.source) {
+          InstallSource.GITHUB -> MaterialTheme.colorScheme.primaryContainer
+          InstallSource.EXPORTS -> statusColors.successContainer
+          InstallSource.UNKNOWN -> MaterialTheme.colorScheme.surfaceVariant
+        }
+      val sourceFg =
+        when (via.source) {
+          InstallSource.GITHUB -> MaterialTheme.colorScheme.onPrimaryContainer
+          InstallSource.EXPORTS -> statusColors.success
+          InstallSource.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+      val sourceSubtitle =
+        when (via.source) {
+          InstallSource.GITHUB -> "Installed from a GitHub Actions workflow artifact"
+          InstallSource.EXPORTS -> "Installed from an AI Studio export .zip / Termux build"
+          InstallSource.UNKNOWN -> "Installed outside Archive Watcher or before source tracking"
+        }
+      val launchIntent =
+        remember(via.packageName) {
+          via.packageName.takeIf { it.isNotBlank() }?.let { pkg ->
+            runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+          }
+        }
+      AlertDialog(
+        onDismissRequest = viewModel::dismissInstalledViaDialog,
+        modifier = Modifier.testTag("installed_via_dialog"),
+        title = { Text("Installed Via") },
+        text = {
+          Column(
+            modifier = Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Surface(
+              modifier = Modifier.fillMaxWidth().testTag("installed_via_source_badge"),
+              shape = MaterialTheme.shapes.medium,
+              color = sourceBg,
+            ) {
+              Row(
+                modifier = Modifier.padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+              ) {
+                Icon(
+                  imageVector = sourceIcon,
+                  contentDescription = null,
+                  tint = sourceFg,
+                  modifier = Modifier.size(26.dp),
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                  Text(
+                    text = via.source.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = sourceFg,
+                  )
+                  Text(
+                    text = sourceSubtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                }
+              }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Text(
+                text = via.displayName,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              if (via.packageName.isNotBlank()) {
+                Text(
+                  text = via.packageName,
+                  style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              val versionSummary =
+                when {
+                  via.versionName.isNotBlank() && via.versionCode > 0L -> "Version v${via.versionName} (${via.versionCode})"
+                  via.versionName.isNotBlank() -> "Version v${via.versionName}"
+                  via.versionCode > 0L -> "Version code ${via.versionCode}"
+                  else -> ""
+                }
+              if (versionSummary.isNotBlank()) {
+                Text(
+                  text = versionSummary,
+                  style = MaterialTheme.typography.bodyMedium,
+                  color = MaterialTheme.colorScheme.onSurface,
+                )
+              }
+              if (via.source == InstallSource.GITHUB && via.runNumber > 0) {
+                Text(
+                  text = "GitHub Workflow Run #${via.runNumber}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              if (via.apkFileName.isNotBlank()) {
+                Text(
+                  text = "APK: ${via.apkFileName}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              if (via.installedAtMs > 0L) {
+                Text(
+                  text = "Installed ${FormatUtils.formatInstallTimestamp(via.installedAtMs)}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              if (via.apkSha256.length >= 12) {
+                Text(
+                  text = "SHA-256: ${via.apkSha256.take(12).uppercase()}",
+                  style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+            }
+          }
+        },
+        dismissButton =
+          if (launchIntent != null) {
+            {
+              TextButton(
+                onClick = {
+                  viewModel.dismissInstalledViaDialog()
+                  runCatching { context.startActivity(launchIntent) }
+                    .onFailure { viewModel.emitMessage("Could not open ${via.packageName}") }
+                },
+                modifier = Modifier.height(48.dp).testTag("installed_via_open_button"),
+              ) {
+                Text("Open App")
+              }
+            }
+          } else {
+            null
+          },
+        confirmButton = {
+          Button(
+            onClick = viewModel::dismissInstalledViaDialog,
+            modifier = Modifier.height(48.dp).testTag("installed_via_done_button"),
+          ) {
+            Text("Done")
           }
         },
       )

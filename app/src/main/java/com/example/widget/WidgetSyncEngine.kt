@@ -52,6 +52,30 @@ enum class WidgetRepoStage(val wire: String, val sortRank: Int) {
   }
 }
 
+enum class InstallSource(val wire: String, val label: String) {
+  GITHUB("github", "GitHub"),
+  EXPORTS("exports", "Exports"),
+  UNKNOWN("unknown", "Unknown");
+
+  companion object {
+    fun fromWire(value: String?): InstallSource =
+      entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: UNKNOWN
+  }
+}
+
+data class InstalledViaRecord(
+  val displayName: String,
+  val packageName: String,
+  val source: InstallSource,
+  val versionName: String = "",
+  val versionCode: Long = 0L,
+  val installedAtMs: Long = 0L,
+  val runNumber: Int = 0,
+  val apkSha256: String = "",
+  val apkFileName: String = "",
+  val isUpdate: Boolean = false,
+)
+
 data class RepoWidgetItem(
   val repoSlug: String,
   val runId: Long = 0L,
@@ -82,6 +106,7 @@ data class RepoWidgetItem(
   val installedVersionName: String = "",
   val installedApkSha256: String = "",
   val runUpdatedAtMs: Long = 0L,
+  val installedVia: InstallSource = InstallSource.UNKNOWN,
 ) {
   val isSameApkAsInstalled: Boolean
     get() =
@@ -104,6 +129,7 @@ data class DeviceInstallRunStatus(
   val versionName: String = "",
   val apkSha256: String = "",
   val lastUpdateTime: Long = 0L,
+  val installedVia: InstallSource = InstallSource.UNKNOWN,
 )
 
 data class RunComparison(
@@ -184,6 +210,8 @@ data class PendingInstall(
   val startedAtMs: Long,
   val expectedVersionCode: Long = 0L,
   val isReinstall: Boolean = false,
+  val installSource: InstallSource = InstallSource.UNKNOWN,
+  val apkFileName: String = "",
 )
 
 data class InstallConfirmation(
@@ -193,6 +221,10 @@ data class InstallConfirmation(
   val versionName: String,
   val installedAtMs: Long,
   val isUpdate: Boolean = false,
+  val installedVia: InstallSource = InstallSource.UNKNOWN,
+  val apkFileName: String = "",
+  val apkSha256: String = "",
+  val versionCode: Long = 0L,
 )
 
 sealed interface AssistantEvent {
@@ -210,6 +242,10 @@ sealed interface AssistantEvent {
     val runNumber: Int = 0,
     val versionName: String = "",
     val isUpdate: Boolean = false,
+    val installedVia: InstallSource = InstallSource.UNKNOWN,
+    val apkFileName: String = "",
+    val apkSha256: String = "",
+    val versionCode: Long = 0L,
   ) : AssistantEvent
 
   data class DownloadFailed(
@@ -251,6 +287,7 @@ object WidgetSyncEngine {
   private const val KEY_AUTO_DOWNLOADED_RUNS = "auto_downloaded_runs"
   private const val KEY_NO_APK_RUNS = "no_apk_runs"
   private const val KEY_INSTALLED_RUNS = "installed_runs_json"
+  private const val KEY_INSTALLED_SOURCES = "installed_sources_json"
   private const val KEY_REPO_VARIANT_PREFS = "repo_variant_prefs_json"
   private const val KEY_SELF_REPO_SLUG = "self_repo_slug"
   private const val DEFAULT_SELF_REPO_SLUG = "sfw5/rodeo"
@@ -265,11 +302,177 @@ object WidgetSyncEngine {
   private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
   private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
   private val discoveredRepoPackageCache = ConcurrentHashMap<String, String>()
+  private data class SimulatedProgressAnchor(
+    val runId: Long,
+    val stage: WidgetRepoStage,
+    val lastRealPercent: Int,
+    val effectiveBaseFloat: Float,
+    val anchoredAtMs: Long,
+  )
+  private val simulatedProgressAnchors = ConcurrentHashMap<String, SimulatedProgressAnchor>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
 
   private val _events = MutableSharedFlow<AssistantEvent>(extraBufferCapacity = 16)
   val events: SharedFlow<AssistantEvent> = _events.asSharedFlow()
+
+  fun resetSimulatedProgressAnchors() {
+    simulatedProgressAnchors.clear()
+  }
+
+  /**
+   * Computes a smooth, asymptotically bounded simulated progress value in [0f, 1f]
+   * so active progress bars visibly advance between GitHub API / background syncs
+   * without ever falsely hitting 100% before completion.
+   */
+  fun computeSimulatedProgressFloat(
+    basePercent: Int,
+    stage: WidgetRepoStage,
+    elapsedMs: Long,
+  ): Float =
+    computeSimulatedProgressFromFloat(
+      baseFloat = basePercent.coerceIn(0, 100) / 100f,
+      stage = stage,
+      elapsedMs = elapsedMs,
+    )
+
+  /**
+   * Resolves a monotonic simulated progress value for [item] across repeated sync ticks.
+   * When a new sync arrives with the same real percentage, elapsed time continues smoothly
+   * instead of snapping backward; when real progress advances past the simulated bar, the
+   * bar seamlessly catches up and continues creeping toward the stage cap.
+   */
+  fun resolveSimulatedProgressFloat(
+    item: RepoWidgetItem,
+    snapshotUpdatedAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+  ): Float {
+    val key = item.repoSlug.lowercase(Locale.US)
+    val isActive =
+      item.stage == WidgetRepoStage.BUILDING ||
+        item.stage == WidgetRepoStage.QUEUED ||
+        item.stage == WidgetRepoStage.DOWNLOADING
+    if (!isActive) {
+      simulatedProgressAnchors.remove(key)
+      return (item.progressPercent.coerceIn(0, 100) / 100f)
+    }
+
+    val realFloat = (item.progressPercent.coerceIn(0, 100) / 100f)
+    val existing = simulatedProgressAnchors[key]
+
+    val anchor =
+      when {
+        existing == null || existing.runId != item.runId -> {
+          val initialAnchorTime =
+            if (snapshotUpdatedAtMs in 1L..nowMs) snapshotUpdatedAtMs else nowMs
+          SimulatedProgressAnchor(
+            runId = item.runId,
+            stage = item.stage,
+            lastRealPercent = item.progressPercent,
+            effectiveBaseFloat = realFloat,
+            anchoredAtMs = initialAnchorTime,
+          )
+        }
+        existing.stage != item.stage -> {
+          val prevSim =
+            computeSimulatedProgressFromFloat(
+              baseFloat = existing.effectiveBaseFloat,
+              stage = existing.stage,
+              elapsedMs = (nowMs - existing.anchoredAtMs).coerceAtLeast(0L),
+            )
+          val carriedBase =
+            if (existing.stage == WidgetRepoStage.QUEUED && item.stage == WidgetRepoStage.BUILDING) {
+              maxOf(realFloat, prevSim)
+            } else {
+              realFloat
+            }
+          SimulatedProgressAnchor(
+            runId = item.runId,
+            stage = item.stage,
+            lastRealPercent = item.progressPercent,
+            effectiveBaseFloat = carriedBase,
+            anchoredAtMs = nowMs,
+          )
+        }
+        item.progressPercent != existing.lastRealPercent -> {
+          val prevSim =
+            computeSimulatedProgressFromFloat(
+              baseFloat = existing.effectiveBaseFloat,
+              stage = existing.stage,
+              elapsedMs = (nowMs - existing.anchoredAtMs).coerceAtLeast(0L),
+            )
+          SimulatedProgressAnchor(
+            runId = item.runId,
+            stage = item.stage,
+            lastRealPercent = item.progressPercent,
+            effectiveBaseFloat = maxOf(realFloat, prevSim),
+            anchoredAtMs = nowMs,
+          )
+        }
+        else -> existing
+      }
+
+    simulatedProgressAnchors[key] = anchor
+    return computeSimulatedProgressFromFloat(
+      baseFloat = anchor.effectiveBaseFloat,
+      stage = anchor.stage,
+      elapsedMs = (nowMs - anchor.anchoredAtMs).coerceAtLeast(0L),
+    )
+  }
+
+  private fun computeSimulatedProgressFromFloat(
+    baseFloat: Float,
+    stage: WidgetRepoStage,
+    elapsedMs: Long,
+  ): Float {
+    val clampedBase = baseFloat.coerceIn(0f, 1f)
+    val safeElapsed = elapsedMs.coerceAtLeast(0L).toDouble()
+    return when (stage) {
+      WidgetRepoStage.QUEUED -> {
+        val start = maxOf(clampedBase, 0.04f)
+        val ceiling = maxOf(start, 0.28f)
+        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 45_000.0)).toFloat()
+        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
+      }
+      WidgetRepoStage.BUILDING -> {
+        val start = maxOf(clampedBase, 0.08f)
+        val ceiling = maxOf(start, 0.95f)
+        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 55_000.0)).toFloat()
+        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
+      }
+      WidgetRepoStage.DOWNLOADING -> {
+        val start = maxOf(clampedBase, 0.05f)
+        val ceiling = maxOf(start, 0.94f)
+        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 14_000.0)).toFloat()
+        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
+      }
+      else -> clampedBase
+    }
+  }
+
+  /**
+   * Computes simulated progress in [0f, 1f] for an active local Termux Gradle build job.
+   */
+  fun computeTermuxSimulatedProgressFloat(
+    statusText: String,
+    elapsedMs: Long,
+  ): Float {
+    val lower = statusText.lowercase(Locale.US)
+    if (lower.startsWith("failed") || lower.contains("error")) return 0f
+    if (lower.contains("apk ready") || lower.startsWith("finished")) return 1f
+    val safeElapsed = elapsedMs.coerceAtLeast(0L).toDouble()
+    val (floor, ceiling, tauMs) =
+      when {
+        lower.contains("verif") || lower.contains("copy") || lower.contains("install") ->
+          Triple(0.80f, 0.95f, 18_000.0)
+        lower.contains("compil") || lower.contains("gradle") || lower.contains("build") || lower.contains("assembl") ->
+          Triple(0.24f, 0.94f, 70_000.0)
+        else ->
+          Triple(0.10f, 0.92f, 80_000.0)
+      }
+    val factor = (1.0 - kotlin.math.exp(-safeElapsed / tauMs)).toFloat()
+    return (floor + (ceiling - floor) * factor).coerceIn(floor, ceiling)
+  }
 
   fun loadConfig(context: Context): WidgetConfig {
     val appCtx = context.applicationContext
@@ -668,6 +871,7 @@ object WidgetSyncEngine {
     artifactId: Long = 0L,
     zipSha256: String = "",
     artifactDigestSha256: String = "",
+    installSource: InstallSource = InstallSource.UNKNOWN,
   ) {
     if (repoSlug.isBlank()) return
     val appCtx = context.applicationContext
@@ -699,6 +903,14 @@ object WidgetSyncEngine {
         !apkChanged -> normalizeSha256Digest(prev?.optString("artifactDigestSha256"))
         else -> ""
       }
+    val prevSource = InstallSource.fromWire(prev?.optString("installedVia"))
+    val resolvedSource =
+      when {
+        installSource != InstallSource.UNKNOWN -> installSource
+        !apkChanged && prevSource != InstallSource.UNKNOWN -> prevSource
+        artifactId > 0L || runNumber > 0 -> InstallSource.GITHUB
+        else -> InstallSource.UNKNOWN
+      }
     val obj =
       JSONObject().apply {
         put("runNumber", if (runNumber > 0) runNumber else (prev?.optInt("runNumber", 0) ?: 0))
@@ -708,6 +920,7 @@ object WidgetSyncEngine {
         if (resolvedZipSha.isNotBlank()) put("zipSha256", resolvedZipSha)
         if (resolvedDigestSha.isNotBlank()) put("artifactDigestSha256", resolvedDigestSha)
         if (variant.isNotBlank()) put("variant", variant)
+        if (resolvedSource != InstallSource.UNKNOWN) put("installedVia", resolvedSource.wire)
         put("updatedAtMs", System.currentTimeMillis())
       }
     root.put(key, obj)
@@ -717,6 +930,195 @@ object WidgetSyncEngine {
       editor.putString(KEY_SELF_REPO_SLUG, repoSlug.lowercase(Locale.US))
     }
     editor.commit()
+  }
+
+  /**
+   * Detects whether [apkFile] came from a GitHub Actions workflow artifact or an AI Studio Export (.zip / Termux).
+   */
+  fun detectInstallSourceForApk(
+    context: Context,
+    apkFile: File,
+    explicitSource: InstallSource = InstallSource.UNKNOWN,
+  ): InstallSource {
+    if (explicitSource != InstallSource.UNKNOWN) return explicitSource
+    val appCtx = context.applicationContext
+    val apkAbs = runCatching { apkFile.canonicalPath }.getOrDefault(apkFile.absolutePath)
+    val snap = loadSnapshot(appCtx)
+    if (snap.repos.any { repo ->
+        repo.stagedApkPath.isNotBlank() &&
+          runCatching { File(repo.stagedApkPath).canonicalPath }.getOrDefault(repo.stagedApkPath) == apkAbs
+      }
+    ) {
+      return InstallSource.GITHUB
+    }
+    val lowerPath = apkAbs.lowercase(Locale.US)
+    val lowerName = apkFile.name.lowercase(Locale.US)
+    if (
+      lowerPath.contains("/built_apks/") ||
+      lowerPath.contains("/ai-studio") ||
+      lowerPath.contains("/export") ||
+      lowerPath.contains("/download/") ||
+      lowerName.startsWith("picked_") ||
+      lowerName.startsWith("export_")
+    ) {
+      return InstallSource.EXPORTS
+    }
+    val recentTermux = runCatching { com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx) }.getOrDefault(emptyList())
+    if (recentTermux.any { job ->
+        job.builtApkPath.isNotBlank() &&
+          runCatching { File(job.builtApkPath).canonicalPath }.getOrDefault(job.builtApkPath) == apkAbs
+      }
+    ) {
+      return InstallSource.EXPORTS
+    }
+    val centralDir = runCatching { ZipExtractionEngine(appCtx).getCentralOutputDir().canonicalPath }.getOrDefault("")
+    if (centralDir.isNotBlank() && apkAbs.startsWith(centralDir)) {
+      val matchesRepoPrefix =
+        loadConfig(appCtx).trackedRepos.any { slug ->
+          val repoShort = slug.substringAfter("/").replace(Regex("[^A-Za-z0-9._-]"), "_")
+          repoShort.isNotBlank() && lowerName.startsWith("${repoShort.lowercase(Locale.US)}_")
+        }
+      if (matchesRepoPrefix) return InstallSource.GITHUB
+    }
+    return InstallSource.EXPORTS
+  }
+
+  fun recordInstalledSource(context: Context, record: InstalledViaRecord) {
+    if (record.packageName.isBlank()) return
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_SOURCES, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    val key = record.packageName.lowercase(Locale.US)
+    val obj =
+      JSONObject().apply {
+        put("displayName", record.displayName)
+        put("packageName", record.packageName)
+        put("source", record.source.wire)
+        put("versionName", record.versionName)
+        put("versionCode", record.versionCode)
+        put("installedAtMs", record.installedAtMs)
+        put("runNumber", record.runNumber)
+        put("apkSha256", normalizeSha256Digest(record.apkSha256))
+        put("apkFileName", record.apkFileName)
+        put("isUpdate", record.isUpdate)
+      }
+    root.put(key, obj)
+    prefs.edit().putString(KEY_INSTALLED_SOURCES, root.toString()).commit()
+  }
+
+  fun loadInstalledSourceForPackage(context: Context, packageName: String): InstalledViaRecord? {
+    if (packageName.isBlank()) return null
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_SOURCES, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    val obj = root.optJSONObject(packageName.lowercase(Locale.US)) ?: return null
+    return InstalledViaRecord(
+      displayName = obj.optString("displayName").ifBlank { packageName },
+      packageName = obj.optString("packageName").ifBlank { packageName },
+      source = InstallSource.fromWire(obj.optString("source")),
+      versionName = obj.optString("versionName"),
+      versionCode = obj.optLong("versionCode", 0L),
+      installedAtMs = obj.optLong("installedAtMs", 0L),
+      runNumber = obj.optInt("runNumber", 0),
+      apkSha256 = normalizeSha256Digest(obj.optString("apkSha256")),
+      apkFileName = obj.optString("apkFileName"),
+      isUpdate = obj.optBoolean("isUpdate", false),
+    )
+  }
+
+  fun resolveInstalledViaForRepo(
+    context: Context,
+    repoSlug: String,
+    packageName: String = "",
+    liveApkSha256: String = "",
+  ): InstallSource {
+    val appCtx = context.applicationContext
+    val normLiveSha = normalizeSha256Digest(liveApkSha256)
+    val resolvedPkg = packageName.ifBlank { resolvePackageHintForRepo(appCtx, repoSlug, "") }
+    if (resolvedPkg.isNotBlank()) {
+      val pkgRec = loadInstalledSourceForPackage(appCtx, resolvedPkg)
+      if (pkgRec != null && pkgRec.source != InstallSource.UNKNOWN) {
+        val shaMatchesOrEmpty =
+          normLiveSha.isBlank() || pkgRec.apkSha256.isBlank() || pkgRec.apkSha256 == normLiveSha
+        if (shaMatchesOrEmpty) return pkgRec.source
+      }
+    }
+    if (repoSlug.isNotBlank()) {
+      val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+      val rec = root.optJSONObject(repoSlug.lowercase(Locale.US))
+      if (rec != null) {
+        val recSha = normalizeSha256Digest(rec.optString("sha256"))
+        val shaMatchesOrEmpty = normLiveSha.isBlank() || recSha.isBlank() || recSha == normLiveSha
+        if (shaMatchesOrEmpty) {
+          val explicit = InstallSource.fromWire(rec.optString("installedVia"))
+          if (explicit != InstallSource.UNKNOWN) return explicit
+          if (rec.optLong("artifactId", 0L) > 0L || rec.optInt("runNumber", 0) > 0) {
+            return InstallSource.GITHUB
+          }
+        }
+      }
+    }
+    return InstallSource.UNKNOWN
+  }
+
+  fun resolveInstalledViaDetails(
+    context: Context,
+    item: RepoWidgetItem,
+  ): InstalledViaRecord {
+    val appCtx = context.applicationContext
+    val pkg = resolvePackageHintForRepo(appCtx, item.repoSlug, item.apkPackageName)
+    val liveInfo = if (pkg.isNotBlank()) ApkPackageInstaller.getInstalledAppInfo(appCtx, pkg) else null
+    val liveSha = normalizeSha256Digest(liveInfo?.apkSha256).ifBlank { normalizeSha256Digest(item.installedApkSha256) }
+    val pkgRec = if (pkg.isNotBlank()) loadInstalledSourceForPackage(appCtx, pkg) else null
+    val source =
+      resolveInstalledViaForRepo(
+        context = appCtx,
+        repoSlug = item.repoSlug,
+        packageName = pkg,
+        liveApkSha256 = liveSha,
+      ).takeIf { it != InstallSource.UNKNOWN } ?: item.installedVia
+    return InstalledViaRecord(
+      displayName = item.repoSlug,
+      packageName = pkg,
+      source = source,
+      versionName = liveInfo?.versionName.orEmpty().ifBlank { item.installedVersionName.ifBlank { item.apkVersionName } },
+      versionCode = liveInfo?.versionCode?.takeIf { it > 0L } ?: item.installedVersionCode.takeIf { it > 0L } ?: item.apkVersionCode,
+      installedAtMs = liveInfo?.lastUpdateTime?.takeIf { it > 0L } ?: item.installedAtMs.takeIf { it > 0L } ?: (pkgRec?.installedAtMs ?: 0L),
+      runNumber =
+        if (source == InstallSource.GITHUB) {
+          item.installedRunNumber.takeIf { it > 0 } ?: item.runNumber.takeIf { it > 0 } ?: (pkgRec?.runNumber ?: 0)
+        } else {
+          0
+        },
+      apkSha256 = liveSha,
+      apkFileName = pkgRec?.apkFileName.orEmpty().ifBlank { item.assetName },
+    )
+  }
+
+  fun resolveInstalledViaDetails(
+    context: Context,
+    confirmation: InstallConfirmation,
+  ): InstalledViaRecord {
+    val appCtx = context.applicationContext
+    val liveInfo = if (confirmation.packageName.isNotBlank()) ApkPackageInstaller.getInstalledAppInfo(appCtx, confirmation.packageName) else null
+    val liveSha = normalizeSha256Digest(liveInfo?.apkSha256).ifBlank { normalizeSha256Digest(confirmation.apkSha256) }
+    val source =
+      confirmation.installedVia.takeIf { it != InstallSource.UNKNOWN }
+        ?: resolveInstalledViaForRepo(appCtx, confirmation.repoSlug, confirmation.packageName, liveSha)
+    val pkgRec = loadInstalledSourceForPackage(appCtx, confirmation.packageName)
+    return InstalledViaRecord(
+      displayName = confirmation.repoSlug.ifBlank { confirmation.packageName },
+      packageName = confirmation.packageName,
+      source = source,
+      versionName = confirmation.versionName.ifBlank { liveInfo?.versionName.orEmpty() },
+      versionCode = confirmation.versionCode.takeIf { it > 0L } ?: (liveInfo?.versionCode ?: 0L),
+      installedAtMs = confirmation.installedAtMs.takeIf { it > 0L } ?: (liveInfo?.lastUpdateTime ?: 0L),
+      runNumber = if (source == InstallSource.GITHUB) confirmation.runNumber else 0,
+      apkSha256 = liveSha,
+      apkFileName = confirmation.apkFileName.ifBlank { pkgRec?.apkFileName.orEmpty() },
+      isUpdate = confirmation.isUpdate,
+    )
   }
 
   internal fun resolvePackageHintForRepo(
@@ -874,6 +1276,13 @@ object WidgetSyncEngine {
     val liveSha = normalizeSha256Digest(installed.apkSha256)
     val shaMatched = savedSha.isNotBlank() && liveSha.isNotBlank() && savedSha == liveSha
     val resolvedRun = if (shaMatched && savedRun > 0) savedRun else 0
+    val resolvedVia =
+      resolveInstalledViaForRepo(
+        context = appCtx,
+        repoSlug = repoSlug,
+        packageName = pkg,
+        liveApkSha256 = liveSha,
+      )
     return DeviceInstallRunStatus(
       isInstalled = true,
       installedRunNumber = resolvedRun,
@@ -882,6 +1291,7 @@ object WidgetSyncEngine {
       versionName = installed.versionName,
       apkSha256 = liveSha,
       lastUpdateTime = installed.lastUpdateTime,
+      installedVia = resolvedVia,
     )
   }
 
@@ -1094,6 +1504,7 @@ object WidgetSyncEngine {
     context: Context,
     apkFile: File,
     isReinstall: Boolean = false,
+    installSource: InstallSource = InstallSource.UNKNOWN,
   ) {
     if (!apkFile.exists()) return
     val appCtx = context.applicationContext
@@ -1109,17 +1520,20 @@ object WidgetSyncEngine {
       } ?: snap.repos.firstOrNull {
         resolvePackageHintForRepo(appCtx, it.repoSlug, it.apkPackageName).equals(pkgInfo.packageName, ignoreCase = true)
       }
+    val resolvedSource = detectInstallSourceForApk(appCtx, apkFile, installSource)
     val json =
       JSONObject().apply {
         put("repoSlug", matchedRepo?.repoSlug ?: pkgInfo.packageName)
         put("packageName", pkgInfo.packageName)
-        put("runNumber", matchedRepo?.runNumber ?: 0)
+        put("runNumber", if (resolvedSource == InstallSource.GITHUB) (matchedRepo?.runNumber ?: 0) else 0)
         put("versionName", pkgInfo.versionName)
         put("expectedVersionCode", pkgInfo.versionCode)
         put("expectedSha256", sha)
         put("prevLastUpdateTime", prevInstalled?.lastUpdateTime ?: 0L)
         put("startedAtMs", System.currentTimeMillis())
         put("isReinstall", isReinstall)
+        put("installSource", resolvedSource.wire)
+        put("apkFileName", apkFile.name)
       }
     appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
@@ -1145,6 +1559,8 @@ object WidgetSyncEngine {
         startedAtMs = o.optLong("startedAtMs", 0L),
         expectedVersionCode = o.optLong("expectedVersionCode", 0L),
         isReinstall = o.optBoolean("isReinstall", false),
+        installSource = InstallSource.fromWire(o.optString("installSource")),
+        apkFileName = o.optString("apkFileName"),
       )
     }.getOrNull()
   }
@@ -1196,15 +1612,38 @@ object WidgetSyncEngine {
         val wasUpdate = pending.prevLastUpdateTime > 0L || pending.isReinstall
         val confirmedAt = installed.lastUpdateTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         val liveSha = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 }
+        val resolvedVersionName = installed.versionName.ifBlank { pending.versionName }
+        val resolvedVersionCode = installed.versionCode.takeIf { it > 0L } ?: pending.expectedVersionCode
+        val resolvedVia = pending.installSource
         val confirmation =
           InstallConfirmation(
             repoSlug = pending.repoSlug,
             packageName = pending.packageName,
             runNumber = pending.runNumber,
-            versionName = installed.versionName.ifBlank { pending.versionName },
+            versionName = resolvedVersionName,
             installedAtMs = confirmedAt,
             isUpdate = wasUpdate,
+            installedVia = resolvedVia,
+            apkFileName = pending.apkFileName,
+            apkSha256 = liveSha,
+            versionCode = resolvedVersionCode,
           )
+        recordInstalledSource(
+          context = appCtx,
+          record =
+            InstalledViaRecord(
+              displayName = pending.repoSlug,
+              packageName = pending.packageName,
+              source = resolvedVia,
+              versionName = resolvedVersionName,
+              versionCode = resolvedVersionCode,
+              installedAtMs = confirmedAt,
+              runNumber = if (resolvedVia == InstallSource.GITHUB) pending.runNumber else 0,
+              apkSha256 = liveSha,
+              apkFileName = pending.apkFileName,
+              isUpdate = wasUpdate,
+            ),
+        )
         val snap = loadSnapshot(appCtx)
         val updatedRepos =
           snap.repos.map { item ->
@@ -1212,7 +1651,9 @@ object WidgetSyncEngine {
               item.apkPackageName.equals(pending.packageName, ignoreCase = true) ||
               resolvePackageHintForRepo(appCtx, item.repoSlug, item.apkPackageName).equals(pending.packageName, ignoreCase = true)
             ) {
-              val installedRun = item.runNumber.takeIf { it > 0 } ?: pending.runNumber
+              val installedRun =
+                if (resolvedVia == InstallSource.GITHUB) (item.runNumber.takeIf { it > 0 } ?: pending.runNumber)
+                else 0
               val resolvedPkg = item.apkPackageName.ifBlank { pending.packageName }
               recordInstalledRun(
                 context = appCtx,
@@ -1220,9 +1661,10 @@ object WidgetSyncEngine {
                 runNumber = installedRun,
                 packageName = resolvedPkg,
                 sha256 = liveSha,
-                assetName = item.assetName,
-                artifactId = item.artifactId,
-                artifactDigestSha256 = item.artifactDigestSha256,
+                assetName = if (resolvedVia == InstallSource.GITHUB) item.assetName else pending.apkFileName,
+                artifactId = if (resolvedVia == InstallSource.GITHUB) item.artifactId else 0L,
+                artifactDigestSha256 = if (resolvedVia == InstallSource.GITHUB) item.artifactDigestSha256 else "",
+                installSource = resolvedVia,
               )
               val installedCode = installed.versionCode.takeIf { it > 0L } ?: item.apkVersionCode
               val installedName = installed.versionName.ifBlank { item.apkVersionName }
@@ -1247,6 +1689,7 @@ object WidgetSyncEngine {
                 installedVersionCode = installedCode,
                 installedVersionName = installedName,
                 installedApkSha256 = liveSha.ifBlank { item.installedApkSha256 },
+                installedVia = resolvedVia,
               )
             } else {
               item
@@ -1266,6 +1709,10 @@ object WidgetSyncEngine {
             runNumber = confirmation.runNumber,
             versionName = confirmation.versionName,
             isUpdate = confirmation.isUpdate,
+            installedVia = confirmation.installedVia,
+            apkFileName = confirmation.apkFileName,
+            apkSha256 = confirmation.apkSha256,
+            versionCode = confirmation.versionCode,
           ),
         )
         confirmation
@@ -1419,6 +1866,7 @@ object WidgetSyncEngine {
                     installedVersionName = o.optString("installedVersionName"),
                     installedApkSha256 = o.optString("installedApkSha256"),
                     runUpdatedAtMs = o.optLong("runUpdatedAtMs", 0L),
+                    installedVia = InstallSource.fromWire(o.optString("installedVia")),
                   ),
                 )
               }
@@ -1436,7 +1884,24 @@ object WidgetSyncEngine {
   }
 
   fun saveSnapshot(context: Context, snapshot: WidgetSnapshot) {
-    val sortedSnap = snapshot.copy(repos = sortReposForProductivity(snapshot.repos))
+    val appCtx = context.applicationContext
+    val enrichedRepos =
+      snapshot.repos.map { item ->
+        if (item.isInstalledOnDevice) {
+          val resolved =
+            resolveInstalledViaForRepo(
+              context = appCtx,
+              repoSlug = item.repoSlug,
+              packageName = item.apkPackageName,
+              liveApkSha256 = item.installedApkSha256,
+            )
+          val finalSource = if (resolved != InstallSource.UNKNOWN) resolved else item.installedVia
+          if (finalSource != item.installedVia) item.copy(installedVia = finalSource) else item
+        } else {
+          if (item.installedVia != InstallSource.UNKNOWN) item.copy(installedVia = InstallSource.UNKNOWN) else item
+        }
+      }
+    val sortedSnap = snapshot.copy(repos = sortReposForProductivity(enrichedRepos))
     val root = JSONObject().apply {
       put("isSyncing", sortedSnap.isSyncing)
       put("updatedAt", sortedSnap.updatedAt)
@@ -1474,12 +1939,15 @@ object WidgetSyncEngine {
             put("installedVersionName", item.installedVersionName)
             put("installedApkSha256", item.installedApkSha256)
             put("runUpdatedAtMs", item.runUpdatedAtMs)
+            if (item.installedVia != InstallSource.UNKNOWN) {
+              put("installedVia", item.installedVia.wire)
+            }
           },
         )
       }
       put("repos", arr)
     }
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putString(KEY_SNAPSHOT, root.toString())
       .apply()
@@ -2558,6 +3026,10 @@ object WidgetSyncEngine {
 
   suspend fun markPackageInstalled(context: Context, packageName: String) {
     val appCtx = context.applicationContext
+    val pendingBefore = loadPendingInstall(appCtx)
+    if (pendingBefore != null && pendingBefore.packageName.equals(packageName, ignoreCase = true)) {
+      if (verifyPendingInstall(appCtx) != null) return
+    }
     val before = loadSnapshot(appCtx)
     val snap = reconcileWithDevicePackages(appCtx, installedPkgHint = packageName)
     if (snap != before) return
@@ -2596,6 +3068,27 @@ object WidgetSyncEngine {
     val liveSha = normalizeSha256Digest(installedNow?.apkSha256).ifBlank { matched.apkSha256 }
     val installedCode = installedNow?.versionCode ?: matched.apkVersionCode
     val installedName = installedNow?.versionName.orEmpty().ifBlank { matched.apkVersionName }
+    val resolvedVia =
+      if (stagedFile != null && stagedFile.exists()) {
+        detectInstallSourceForApk(appCtx, stagedFile, InstallSource.GITHUB)
+      } else {
+        InstallSource.GITHUB
+      }
+    recordInstalledSource(
+      context = appCtx,
+      record =
+        InstalledViaRecord(
+          displayName = matched.repoSlug,
+          packageName = resolvedPkg,
+          source = resolvedVia,
+          versionName = installedName,
+          versionCode = installedCode,
+          installedAtMs = resolvedInstalledAt,
+          runNumber = matched.runNumber,
+          apkSha256 = liveSha,
+          apkFileName = matched.assetName,
+        ),
+    )
     recordInstalledRun(
       context = appCtx,
       repoSlug = matched.repoSlug,
@@ -2605,6 +3098,7 @@ object WidgetSyncEngine {
       assetName = matched.assetName,
       artifactId = matched.artifactId,
       artifactDigestSha256 = matched.artifactDigestSha256,
+      installSource = resolvedVia,
     )
     val updated =
       matched.copy(
@@ -2625,6 +3119,7 @@ object WidgetSyncEngine {
         installedVersionCode = installedCode,
         installedVersionName = installedName,
         installedApkSha256 = liveSha,
+        installedVia = resolvedVia,
       )
     updateRepoItem(appCtx, updated)
 
@@ -2634,7 +3129,18 @@ object WidgetSyncEngine {
     ) {
       WidgetNotificationHelper.showInstalledNotification(appCtx, packageName, matched.repoSlug, resolvedInstalledAt)
     }
-    _events.tryEmit(AssistantEvent.PackageInstalled(matched.repoSlug, packageName))
+    _events.tryEmit(
+      AssistantEvent.PackageInstalled(
+        repoSlug = matched.repoSlug,
+        packageName = packageName,
+        runNumber = matched.runNumber,
+        versionName = installedName,
+        installedVia = resolvedVia,
+        apkFileName = matched.assetName,
+        apkSha256 = liveSha,
+        versionCode = installedCode,
+      ),
+    )
   }
 
   private suspend fun updateRepoItem(context: Context, updated: RepoWidgetItem) {

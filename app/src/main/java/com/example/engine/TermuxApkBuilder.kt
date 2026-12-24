@@ -85,6 +85,7 @@ sealed interface TermuxLaunchResult {
  */
 object TermuxApkBuilder {
   const val TERMUX_PACKAGE = "com.termux"
+  const val TERMUX_ACTIVITY = "com.termux.app.TermuxActivity"
   const val TERMUX_RUN_COMMAND_SERVICE = "com.termux.app.RunCommandService"
   const val ACTION_TERMUX_RUN_COMMAND = "com.termux.RUN_COMMAND"
   const val PERMISSION_RUN_COMMAND = "com.termux.permission.RUN_COMMAND"
@@ -95,6 +96,8 @@ object TermuxApkBuilder {
   const val EXTRA_COMMAND_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
   const val EXTRA_SESSION_ACTION = "com.termux.RUN_COMMAND_SESSION_ACTION"
   const val EXTRA_PENDING_INTENT = "com.termux.RUN_COMMAND_PENDING_INTENT"
+
+  const val UNIFIED_VERSION_EPOCH_BASE_SEC = 1_704_067_200L
 
   const val BUILD_STATUS_FILENAME = ".build_status"
   const val BUILD_LOG_FILENAME = "last_build.log"
@@ -668,25 +671,49 @@ object TermuxApkBuilder {
           cur_vc="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9]+).*/\2/' || true)"
           case "${'$'}cur_vc" in ''|*[!0-9]*) cur_vc=1 ;; esac
         fi
-        # Ignore old timestamp-inflated saved codes (> 1,000,000) unless project itself already uses them
-        if [ "${'$'}prev_vc" -ge 1000000 ] && [ "${'$'}cur_vc" -lt 1000000 ] && [ "${'$'}floor_vc" -lt 1000000 ]; then
-          prev_vc="${'$'}cur_vc"
-        fi
+        local now_sec="${'$'}(date -u +%s 2>/dev/null || echo 1704067202)"
+        case "${'$'}now_sec" in ''|*[!0-9]*) now_sec=1704067202 ;; esac
+        local ts_vc=${'$'}((now_sec - $UNIFIED_VERSION_EPOCH_BASE_SEC))
+        [ "${'$'}ts_vc" -lt 2 ] && ts_vc=2
+        local utc_stamp="${'$'}(date -u +%y%m%d.%H%M 2>/dev/null || echo 260101.0000)"
         NEXT_SEQ=${'$'}((prev_seq + 1))
-        NEXT_VC=${'$'}((prev_vc + 1))
-        [ "${'$'}NEXT_VC" -le "${'$'}cur_vc" ] && NEXT_VC=${'$'}((cur_vc + 1))
+        NEXT_VC="${'$'}ts_vc"
+        [ "${'$'}prev_vc" -ge "${'$'}NEXT_VC" ] && NEXT_VC=${'$'}((prev_vc + 1))
+        [ "${'$'}cur_vc" -ge "${'$'}NEXT_VC" ] && NEXT_VC=${'$'}((cur_vc + 1))
         [ "${'$'}floor_vc" -gt 0 ] && [ "${'$'}NEXT_VC" -lt "${'$'}floor_vc" ] && NEXT_VC="${'$'}floor_vc"
+        [ "${'$'}NEXT_VC" -gt 2147000000 ] && NEXT_VC=2147000000
+        local major_minor=""
+        if [ -n "${'$'}gf" ]; then
+          major_minor="${'$'}(grep -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)' "${'$'}gf" | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+        fi
+        [ -n "${'$'}major_minor" ] || major_minor="1.0"
+        NEXT_VN="${'$'}{major_minor}.${'$'}{utc_stamp}"
         printf '%s:%s\n' "${'$'}NEXT_SEQ" "${'$'}NEXT_VC" > "${'$'}vfile"
+        export AW_VERSION_CODE="${'$'}NEXT_VC"
+        export AW_VERSION_NAME="${'$'}NEXT_VN"
         export GITHUB_RUN_NUMBER="${'$'}NEXT_VC"
+        AW_VERSION_INIT_SCRIPT="${'$'}HOME/.archivewatcher/aw_version.init.gradle"
+        printf '%s\n' \
+          'gradle.beforeProject { proj ->' \
+          '  def vcStr = System.getenv("AW_VERSION_CODE")' \
+          '  def vnStr = System.getenv("AW_VERSION_NAME")' \
+          '  if (!vcStr && !vnStr) return' \
+          '  proj.plugins.withId("com.android.application") {' \
+          '    try {' \
+          '      def comps = proj.extensions.findByName("androidComponents")' \
+          '      if (comps != null) {' \
+          '        comps.finalizeDsl { ext ->' \
+          '          if (vcStr) { try { ext.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
+          '          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
+          '        }' \
+          '      }' \
+          '    } catch (Throwable ignored) {}' \
+          '  }' \
+          '}' > "${'$'}AW_VERSION_INIT_SCRIPT" 2>/dev/null || AW_VERSION_INIT_SCRIPT=""
         if [ -n "${'$'}gf" ]; then
           sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1${'$'}{NEXT_VC}/" "${'$'}gf" 2>/dev/null || true
-          local cur_vn="${'$'}(grep -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)"[^"]+"' "${'$'}gf" | head -n1 | awk -F'"' '{print $2}' || true)"
-          local base_vn="${'$'}{cur_vn%%-b*}"
-          [ -n "${'$'}base_vn" ] || base_vn="1.0"
-          local new_vn="${'$'}{base_vn}-b${'$'}{NEXT_SEQ}"
-          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{new_vn}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{new_vn}\2/" "${'$'}gf" 2>/dev/null || true
+          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/" "${'$'}gf" 2>/dev/null || true
         fi
-        echo "[ArchiveWatcher] Build version: code=${'$'}NEXT_VC seq=b${'$'}NEXT_SEQ"
       }
     """.trimIndent()
   }
@@ -799,18 +826,23 @@ object TermuxApkBuilder {
                 sync_keystore "${'$'}src_root" "${'$'}TARGET_DIR/$KEYSTORE_VISIBLE_SUBFOLDER" >>"${'$'}log_file" 2>&1 || true
                 NEXT_SEQ=2
                 NEXT_VC=2
-                bump_project_version "${'$'}src_root" "${'$'}stem" 0 >>"${'$'}log_file" 2>&1 || true
+                NEXT_VN="1.0"
+                AW_VERSION_INIT_SCRIPT=""
+                bump_project_version "${'$'}src_root" "${'$'}stem" 0 || true
+                echo "[ArchiveWatcher] Build version: v${'$'}NEXT_VN (code=${'$'}NEXT_VC)" >>"${'$'}log_file"
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
                 local aapt_arg=""
                 [ -n "${'$'}AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
-                write_status BUILDING "${'$'}stem" "Compiling v${'$'}NEXT_SEQ (debug APK)…"
+                local init_arg=""
+                [ -n "${'$'}AW_VERSION_INIT_SCRIPT" ] && [ -f "${'$'}AW_VERSION_INIT_SCRIPT" ] && init_arg="-I ${'$'}AW_VERSION_INIT_SCRIPT"
+                write_status BUILDING "${'$'}stem" "Compiling v${'$'}NEXT_VN (debug APK)…"
                 (
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
                     sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
+                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --stacktrace
                   elif command -v gradle >/dev/null 2>&1; then
-                    gradle assembleDebug ${'$'}aapt_arg --no-daemon --stacktrace
+                    gradle assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --stacktrace
                   else
                     echo "Neither ./gradlew nor gradle is available in Termux"
                     exit 1
@@ -820,9 +852,9 @@ object TermuxApkBuilder {
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" | sort | head -n1 || true)"
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
-                    rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" 2>/dev/null || true
-                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk"
-                    write_status DONE "${'$'}stem" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk"
+                    rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" 2>/dev/null || true
+                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk"
+                    write_status DONE "${'$'}stem" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk"
                     printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
                     produced=${'$'}((produced + 1))
                   fi
@@ -987,7 +1019,10 @@ object TermuxApkBuilder {
       sync_keystore "${'$'}SRC_ROOT" "${'$'}(dirname "${'$'}OUT_DIR")/$KEYSTORE_VISIBLE_SUBFOLDER" | tee -a "${'$'}LOG_FILE"
       NEXT_SEQ=2
       NEXT_VC=2
-      bump_project_version "${'$'}SRC_ROOT" "${'$'}SLUG" "${'$'}FLOOR_VC" | tee -a "${'$'}LOG_FILE"
+      NEXT_VN="1.0"
+      AW_VERSION_INIT_SCRIPT=""
+      bump_project_version "${'$'}SRC_ROOT" "${'$'}SLUG" "${'$'}FLOOR_VC"
+      echo "[ArchiveWatcher] Build version: v${'$'}NEXT_VN (code=${'$'}NEXT_VC)" | tee -a "${'$'}LOG_FILE"
       if ! command -v java >/dev/null 2>&1; then
         echo "[ERROR] Java (openjdk-17) is not installed in Termux" | tee -a "${'$'}LOG_FILE" >&2
         write_status ERROR "${'$'}SLUG" "Java not installed — run Copy Setup (openjdk-17)"
@@ -1005,16 +1040,18 @@ object TermuxApkBuilder {
       AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
       AAPT_ARG=""
       [ -n "${'$'}AAPT2_BIN" ] && AAPT_ARG="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
-      echo "[ArchiveWatcher] Building ${'$'}SLUG v${'$'}NEXT_SEQ (code=${'$'}NEXT_VC, ${'$'}VARIANT)..."
-      write_status BUILDING "${'$'}SLUG" "Compiling v${'$'}NEXT_SEQ ($normVariant APK)…"
+      INIT_ARG=""
+      [ -n "${'$'}AW_VERSION_INIT_SCRIPT" ] && [ -f "${'$'}AW_VERSION_INIT_SCRIPT" ] && INIT_ARG="-I ${'$'}AW_VERSION_INIT_SCRIPT"
+      echo "[ArchiveWatcher] Building ${'$'}SLUG v${'$'}NEXT_VN (code=${'$'}NEXT_VC, ${'$'}VARIANT)..."
+      write_status BUILDING "${'$'}SLUG" "Compiling v${'$'}NEXT_VN ($normVariant APK)…"
       BUILD_OK=0
       (
         cd "${'$'}SRC_ROOT"
         if [ -f "./gradlew" ]; then
           sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
+          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --stacktrace
         elif command -v gradle >/dev/null 2>&1; then
-          gradle "${'$'}TASK" ${'$'}AAPT_ARG --no-daemon --stacktrace
+          gradle "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --stacktrace
         else
           echo "[ERROR] No ./gradlew or gradle found"
           exit 1
@@ -1036,7 +1073,7 @@ object TermuxApkBuilder {
         am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Build finished for ${'$'}SLUG but no APK output was found" >/dev/null 2>&1 || true
         exit 1
       fi
-      DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-v${'$'}NEXT_SEQ-${'$'}VARIANT.apk"
+      DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-v${'$'}NEXT_VN-${'$'}VARIANT.apk"
       rm -f "${'$'}OUT_DIR/${'$'}SLUG-"*"-${'$'}VARIANT.apk" "${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk" "${'$'}DEST_APK.tmp" 2>/dev/null || true
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK.tmp" && mv -f "${'$'}DEST_APK.tmp" "${'$'}DEST_APK"
       BUILD_FINISHED=1
@@ -1150,9 +1187,97 @@ object TermuxApkBuilder {
     )
   }
 
-  fun openTermuxApp(context: Context): Boolean {
+  /**
+   * Builds a foreground Termux shell command that attaches the actual Termux terminal window
+   * to the live Archive Watcher build log while a background build is running, or shows the
+   * most recent build log and drops into an interactive shell.
+   */
+  fun buildOpenTermuxWindowCommand(outputDir: String): String {
+    val qOut = shellSingleQuote(outputDir.ifBlank { "$DEFAULT_AI_STUDIO_FOLDER/$BUILT_APK_SUBFOLDER" })
+    return """
+      OUT_DIR=$qOut
+      LOG_FILE="${'$'}OUT_DIR/$BUILD_LOG_FILENAME"
+      STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
+      LOCK_PID_FILE="${'$'}HOME/.archivewatcher/pipeline.lock/pid"
+      clear 2>/dev/null || true
+      echo "=== Archive Watcher · Live Termux Build Window ==="
+      [ -f "${'$'}STATUS_FILE" ] && echo "Status: ${'$'}(cat "${'$'}STATUS_FILE" 2>/dev/null || true)"
+      LOCK_PID="${'$'}(cat "${'$'}LOCK_PID_FILE" 2>/dev/null || true)"
+      if [ -n "${'$'}LOCK_PID" ] && kill -0 "${'$'}LOCK_PID" 2>/dev/null; then
+        echo "Following live build log (${'$'}LOG_FILE)..."
+        echo "--------------------------------------------------"
+        touch "${'$'}LOG_FILE" 2>/dev/null || true
+        tail -n 60 -F "${'$'}LOG_FILE" &
+        TAIL_PID=${'$'}!
+        while kill -0 "${'$'}LOCK_PID" 2>/dev/null; do
+          sleep 1
+        done
+        sleep 1
+        kill "${'$'}TAIL_PID" 2>/dev/null || true
+        wait "${'$'}TAIL_PID" 2>/dev/null || true
+        echo "--------------------------------------------------"
+        [ -f "${'$'}STATUS_FILE" ] && echo "Final status: ${'$'}(cat "${'$'}STATUS_FILE" 2>/dev/null || true)"
+      elif [ -f "${'$'}LOG_FILE" ]; then
+        echo "Latest build log (${'$'}LOG_FILE):"
+        echo "--------------------------------------------------"
+        tail -n 60 "${'$'}LOG_FILE" 2>/dev/null || true
+        echo "--------------------------------------------------"
+      else
+        echo "No active build log yet in ${'$'}OUT_DIR"
+      fi
+      exec bash -l
+    """.trimIndent()
+  }
+
+  fun openTermuxApp(context: Context, outputDir: String = ""): Boolean {
+    if (!isTermuxInstalled(context)) return false
+    val appCtx = context.applicationContext
+
+    // When RUN_COMMAND permission is granted, open a foreground Termux session attached to the live build log.
+    if (outputDir.isNotBlank() && hasRunCommandPermission(appCtx)) {
+      val fgCmd = buildOpenTermuxWindowCommand(outputDir)
+      val serviceIntent =
+        Intent(ACTION_TERMUX_RUN_COMMAND).apply {
+          component = ComponentName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
+          putExtra(EXTRA_COMMAND_PATH, "/data/data/com.termux/files/usr/bin/bash")
+          putExtra(EXTRA_COMMAND_ARGUMENTS, arrayOf("-lc", fgCmd))
+          putExtra(EXTRA_COMMAND_WORKDIR, "/data/data/com.termux/files/home")
+          putExtra(EXTRA_COMMAND_BACKGROUND, false)
+          putExtra(EXTRA_SESSION_ACTION, "0")
+        }
+      runCatching {
+        if (appCtx.packageManager.resolveService(serviceIntent, 0) != null) {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            appCtx.startForegroundService(serviceIntent)
+          } else {
+            appCtx.startService(serviceIntent)
+          }
+        }
+      }
+    }
+
+    // Explicitly bring the actual TermuxActivity window to the foreground from the active Activity context.
+    val activityIntent =
+      Intent(Intent.ACTION_MAIN).apply {
+        addCategory(Intent.CATEGORY_LAUNCHER)
+        component = ComponentName(TERMUX_PACKAGE, TERMUX_ACTIVITY)
+        addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        if (context !is android.app.Activity) {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      }
+    val openedDirect =
+      runCatching {
+        context.startActivity(activityIntent)
+        true
+      }.getOrDefault(false)
+    if (openedDirect) return true
+
     val launchIntent = context.packageManager.getLaunchIntentForPackage(TERMUX_PACKAGE) ?: return false
-    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    launchIntent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+    if (context !is android.app.Activity) {
+      launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
     return runCatching {
       context.startActivity(launchIntent)
       true

@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -27,8 +29,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.Security
@@ -47,7 +51,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,10 +66,12 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.ui.theme.LocalStatusColors
 import com.example.widget.InstallConfirmation
+import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSyncEngine
 import java.io.File
+import kotlinx.coroutines.delay
 
 @Composable
 fun BuildsTab(
@@ -72,6 +82,8 @@ fun BuildsTab(
   onInstallApk: (File) -> Unit,
   onOpenInstallPermission: () -> Unit,
   onDismissInstallConfirmation: () -> Unit,
+  onOpenInstalledVia: (RepoWidgetItem) -> Unit,
+  onOpenInstalledViaConfirmation: (InstallConfirmation) -> Unit,
   onExtractAndBuildZip: (Uri) -> Unit,
   onInstallPickedApk: (Uri) -> Unit,
   onTermuxPermissionResult: (Boolean) -> Unit,
@@ -217,6 +229,7 @@ fun BuildsTab(
         state.lastInstallConfirmation?.let { confirmation ->
           InstallSuccessBanner(
             confirmation = confirmation,
+            onOpenDetails = { onOpenInstalledViaConfirmation(confirmation) },
             onOpenApp = {
               val launchIntent =
                 context.packageManager.getLaunchIntentForPackage(confirmation.packageName)
@@ -405,81 +418,161 @@ fun BuildsTab(
     // Recent Termux Build Status Card (shown when a Termux build has been triggered)
     state.termuxRecentJobs.firstOrNull()?.let { latestJob ->
       item {
+        val isFailed = latestJob.statusText.startsWith("Failed", ignoreCase = true)
+        val isReady = latestJob.statusText.contains("APK ready", ignoreCase = true)
+        val builtApkFile =
+          remember(latestJob.builtApkPath) {
+            latestJob.builtApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+          }
+        val isTermuxRunning =
+          !isFailed && !isReady && builtApkFile == null && !latestJob.statusText.startsWith("Finished", ignoreCase = true)
+        var simulatedTermuxProgress by remember(latestJob.id) {
+          mutableFloatStateOf(
+            if (isTermuxRunning) {
+              val started = latestJob.triggeredAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+              WidgetSyncEngine.computeTermuxSimulatedProgressFloat(
+                statusText = latestJob.statusText,
+                elapsedMs = (System.currentTimeMillis() - started).coerceAtLeast(0L),
+              )
+            } else if (isReady || builtApkFile != null) {
+              1f
+            } else {
+              0f
+            },
+          )
+        }
+        LaunchedEffect(latestJob.id, latestJob.statusText, latestJob.triggeredAtMs, isTermuxRunning) {
+          if (!isTermuxRunning) {
+            simulatedTermuxProgress = if (isReady || builtApkFile != null) 1f else 0f
+            return@LaunchedEffect
+          }
+          val started = latestJob.triggeredAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+          while (true) {
+            val next =
+              WidgetSyncEngine.computeTermuxSimulatedProgressFloat(
+                statusText = latestJob.statusText,
+                elapsedMs = (System.currentTimeMillis() - started).coerceAtLeast(0L),
+              )
+            simulatedTermuxProgress = maxOf(simulatedTermuxProgress, next)
+            delay(600L)
+          }
+        }
+        val animatedTermuxProgress by
+          animateFloatAsState(
+            targetValue = simulatedTermuxProgress.coerceIn(0f, 1f),
+            animationSpec = tween(durationMillis = 550),
+            label = "termux_simulated_progress",
+          )
+
         Surface(
           modifier = Modifier.fillMaxWidth().testTag("builds_termux_job_card"),
           shape = MaterialTheme.shapes.large,
           color = MaterialTheme.colorScheme.surface,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
-          Row(
+          Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            val isFailed = latestJob.statusText.startsWith("Failed", ignoreCase = true)
-            val isReady = latestJob.statusText.contains("APK ready", ignoreCase = true)
-            val jobTint =
-              when {
-                isFailed -> statusColors.error
-                isReady -> statusColors.success
-                else -> statusColors.active
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              val jobTint =
+                when {
+                  isFailed -> statusColors.error
+                  isReady -> statusColors.success
+                  else -> statusColors.active
+                }
+              Icon(
+                imageVector = Icons.Outlined.Terminal,
+                contentDescription = null,
+                tint = jobTint,
+                modifier = Modifier.size(20.dp),
+              )
+              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val queueSuffix =
+                  if (state.queuedTermuxBuildCount > 0) " (+${state.queuedTermuxBuildCount} queued)"
+                  else ""
+                Text(
+                  text = "Termux · ${latestJob.projectName}$queueSuffix",
+                  style = MaterialTheme.typography.titleSmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                val whenText =
+                  if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
+                  else ""
+                Text(
+                  text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (isFailed) statusColors.error else if (isReady) statusColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
               }
-            Icon(
-              imageVector = Icons.Outlined.Terminal,
-              contentDescription = null,
-              tint = jobTint,
-              modifier = Modifier.size(20.dp),
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              val queueSuffix =
-                if (state.queuedTermuxBuildCount > 0) " (+${state.queuedTermuxBuildCount} queued)"
-                else ""
-              Text(
-                text = "Termux · ${latestJob.projectName}$queueSuffix",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              val whenText =
-                if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
-                else ""
-              Text(
-                text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
-                style = MaterialTheme.typography.bodySmall,
-                color = if (isFailed) statusColors.error else if (isReady) statusColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
+              if (builtApkFile != null) {
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                  IconButton(
+                    onClick = onOpenTermux,
+                    modifier = Modifier.testTag("builds_open_termux_button"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Outlined.Terminal,
+                      contentDescription = "Open Termux window",
+                      modifier = Modifier.size(20.dp),
+                    )
+                  }
+                  Button(
+                    onClick = { onInstallApk(builtApkFile) },
+                    modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+                  ) {
+                    Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Install", maxLines = 1)
+                  }
+                }
+              } else if (!state.exportFolderConfig.isPipelineReady) {
+                FilledTonalButton(
+                  onClick = {
+                    pickApkLauncher.launch(arrayOf("*/*"))
+                  },
+                  modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+                ) {
+                  Text("Install APK", maxLines = 1)
+                }
+              } else {
+                OutlinedButton(
+                  onClick = onOpenTermux,
+                  modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+                ) {
+                  Text("Termux", maxLines = 1)
+                }
+              }
             }
-            val builtApkFile =
-              remember(latestJob.builtApkPath) {
-                latestJob.builtApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
-              }
-            if (builtApkFile != null) {
-              Button(
-                onClick = { onInstallApk(builtApkFile) },
-                modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+            if (isTermuxRunning) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Install", maxLines = 1)
-              }
-            } else if (!state.exportFolderConfig.isPipelineReady) {
-              FilledTonalButton(
-                onClick = {
-                  pickApkLauncher.launch(arrayOf("*/*"))
-                },
-                modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
-              ) {
-                Text("Install APK", maxLines = 1)
-              }
-            } else {
-              OutlinedButton(
-                onClick = onOpenTermux,
-                modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
-              ) {
-                Text("Termux", maxLines = 1)
+                Text(
+                  text = "${(animatedTermuxProgress * 100f).toInt().coerceIn(0, 99)}%",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = statusColors.active,
+                  maxLines = 1,
+                  modifier = Modifier.testTag("termux_progress_percent"),
+                )
+                LinearProgressIndicator(
+                  progress = { animatedTermuxProgress },
+                  color = statusColors.active,
+                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                  modifier = Modifier.weight(1f).height(6.dp).clip(CircleShape).testTag("termux_progress_bar"),
+                )
               }
             }
           }
@@ -542,6 +635,7 @@ fun BuildsTab(
       items(repoItems, key = { it.repoSlug }) { item ->
         RepoBuildCard(
           item = item,
+          snapshotUpdatedAt = state.widgetSnapshot.updatedAt,
           onInstall = {
             if (item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
               onInstallApk(File(item.stagedApkPath))
@@ -557,6 +651,7 @@ fun BuildsTab(
               }.onFailure { onMessage("No browser available") }
             }
           },
+          onOpenInstalledVia = { onOpenInstalledVia(item) },
         )
       }
     }
@@ -566,15 +661,20 @@ fun BuildsTab(
 @Composable
 private fun InstallSuccessBanner(
   confirmation: InstallConfirmation,
+  onOpenDetails: () -> Unit,
   onOpenApp: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val statusColors = LocalStatusColors.current
   val verb = if (confirmation.isUpdate) "Updated" else "Installed"
+  val viaPart =
+    if (confirmation.installedVia != InstallSource.UNKNOWN) " via ${confirmation.installedVia.label}"
+    else ""
   val runPart = if (confirmation.runNumber > 0) " #${confirmation.runNumber}" else ""
   val verPart = if (confirmation.versionName.isNotBlank()) " (v${confirmation.versionName})" else ""
 
   Surface(
+    onClick = onOpenDetails,
     modifier = Modifier.fillMaxWidth().testTag("install_success_banner"),
     shape = MaterialTheme.shapes.large,
     color = statusColors.successContainer,
@@ -593,7 +693,7 @@ private fun InstallSuccessBanner(
       )
       Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
-          text = "$verb successfully",
+          text = "$verb$viaPart",
           style = MaterialTheme.typography.titleSmall,
           color = statusColors.success,
         )
@@ -606,7 +706,7 @@ private fun InstallSuccessBanner(
         )
         if (confirmation.installedAtMs > 0L) {
           Text(
-            text = "Completed ${FormatUtils.formatInstallTimestamp(confirmation.installedAtMs)}",
+            text = "Completed ${FormatUtils.formatInstallTimestamp(confirmation.installedAtMs)} · Tap for details",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -640,9 +740,11 @@ private fun InstallSuccessBanner(
 @Composable
 private fun RepoBuildCard(
   item: RepoWidgetItem,
+  snapshotUpdatedAt: Long,
   onInstall: () -> Unit,
   onDownloadOrRetry: () -> Unit,
   onOpenLogs: () -> Unit,
+  onOpenInstalledVia: () -> Unit,
 ) {
   val statusColors = LocalStatusColors.current
   val isEffectivelyInstalled = item.isEffectivelyInstalled
@@ -674,6 +776,38 @@ private fun RepoBuildCard(
     item.stage == WidgetRepoStage.BUILDING ||
       item.stage == WidgetRepoStage.QUEUED ||
       item.stage == WidgetRepoStage.DOWNLOADING
+
+  var targetProgress by remember(item.repoSlug, item.runId) {
+    mutableFloatStateOf(
+      WidgetSyncEngine.resolveSimulatedProgressFloat(
+        item = item,
+        snapshotUpdatedAtMs = snapshotUpdatedAt,
+      ),
+    )
+  }
+  LaunchedEffect(item.repoSlug, item.runId, item.stage, item.progressPercent, snapshotUpdatedAt, showProgress) {
+    targetProgress =
+      WidgetSyncEngine.resolveSimulatedProgressFloat(
+        item = item,
+        snapshotUpdatedAtMs = snapshotUpdatedAt,
+      )
+    if (!showProgress) return@LaunchedEffect
+    while (true) {
+      delay(600L)
+      targetProgress =
+        WidgetSyncEngine.resolveSimulatedProgressFloat(
+          item = item,
+          snapshotUpdatedAtMs = snapshotUpdatedAt,
+        )
+    }
+  }
+  val animatedProgress by
+    animateFloatAsState(
+      targetValue = targetProgress.coerceIn(0f, 1f),
+      animationSpec = tween(durationMillis = 550),
+      label = "repo_simulated_progress",
+    )
+  val displayPercent = (animatedProgress * 100f).toInt().coerceIn(0, 100)
 
   Surface(
     modifier = Modifier.fillMaxWidth().testTag("repo_card_${item.repoSlug}"),
@@ -722,6 +856,7 @@ private fun RepoBuildCard(
           val displayBadge =
             when {
               isEffectivelyInstalled -> "INSTALLED"
+              showProgress && item.badgeText.endsWith("%") -> "$displayPercent%"
               item.isInstalledOnDevice && item.badgeText.equals("NEW", ignoreCase = true) -> "UPDATE"
               else -> item.badgeText
             }
@@ -794,7 +929,7 @@ private fun RepoBuildCard(
             )
           }
           LinearProgressIndicator(
-            progress = { (item.progressPercent / 100f).coerceIn(0f, 1f) },
+            progress = { animatedProgress },
             color = accent,
             trackColor = MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier.weight(1f).height(6.dp).clip(CircleShape),
@@ -847,6 +982,24 @@ private fun RepoBuildCard(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (item.isInstalledOnDevice && (isStagedApk || isReadyDownload)) {
+            IconButton(
+              onClick = onOpenInstalledVia,
+              modifier = Modifier.testTag("installed_via_repo_${item.repoSlug}"),
+            ) {
+              Icon(
+                imageVector =
+                  when (item.installedVia) {
+                    InstallSource.GITHUB -> Icons.Outlined.CloudDownload
+                    InstallSource.EXPORTS -> Icons.Outlined.FolderZip
+                    InstallSource.UNKNOWN -> Icons.Outlined.Info
+                  },
+                contentDescription = "Installed via details for ${item.repoSlug}",
+                modifier = Modifier.size(20.dp),
+              )
+            }
+          }
+
           if (item.htmlUrl.isNotBlank()) {
             IconButton(
               onClick = onOpenLogs,
@@ -880,6 +1033,29 @@ private fun RepoBuildCard(
                 Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(if (isFailedDownload) "Retry" else "Download", maxLines = 1)
+              }
+            }
+
+            item.isInstalledOnDevice -> {
+              val viaLabel =
+                when (item.installedVia) {
+                  InstallSource.GITHUB -> "Via GitHub"
+                  InstallSource.EXPORTS -> "Via Exports"
+                  InstallSource.UNKNOWN -> "Installed Via"
+                }
+              val viaIcon =
+                when (item.installedVia) {
+                  InstallSource.GITHUB -> Icons.Outlined.CloudDownload
+                  InstallSource.EXPORTS -> Icons.Outlined.FolderZip
+                  InstallSource.UNKNOWN -> Icons.Outlined.Info
+                }
+              OutlinedButton(
+                onClick = onOpenInstalledVia,
+                modifier = Modifier.height(48.dp).testTag("installed_via_repo_${item.repoSlug}"),
+              ) {
+                Icon(viaIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(viaLabel, maxLines = 1)
               }
             }
           }
