@@ -10,6 +10,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +27,7 @@ import kotlinx.coroutines.launch
 class WidgetSyncService : Service() {
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var monitorJob: Job? = null
+  private val activeWatchJobs = ConcurrentHashMap<String, Job>()
   private var activeOneShotTasks = 0
   private var packageReceiverRegistered = false
 
@@ -72,6 +75,36 @@ class WidgetSyncService : Service() {
         startForegroundCompat("Monitoring GitHub builds…", isMonitorMode = true)
         startMonitorLoop()
         return START_STICKY
+      }
+
+      ACTION_WATCH_TERMUX_BUILD -> {
+        val jobId = intent?.getStringExtra(EXTRA_TERMUX_JOB_ID).orEmpty()
+        val projectName = intent?.getStringExtra(EXTRA_TERMUX_PROJECT_NAME).orEmpty().ifBlank { "Export" }
+        val outputDir = intent?.getStringExtra(EXTRA_TERMUX_OUTPUT_DIR).orEmpty()
+        val startedAtMs = intent?.getLongExtra(EXTRA_TERMUX_STARTED_AT_MS, System.currentTimeMillis()) ?: System.currentTimeMillis()
+        val watchKey = outputDir.ifBlank { jobId.ifBlank { projectName } }
+        startForegroundCompat("Building $projectName in Termux…", isMonitorMode = _isMonitorRunning.value)
+        synchronized(this) { activeOneShotTasks++ }
+        val previous = activeWatchJobs[watchKey]
+        val watchJob =
+          scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+              watchTermuxBuild(
+                jobId = jobId,
+                projectName = projectName,
+                outputDir = outputDir,
+                startedAtMs = startedAtMs,
+              )
+            } finally {
+              val self = coroutineContext[Job]
+              if (self != null) activeWatchJobs.remove(watchKey, self)
+              finishOneShotTask()
+            }
+          }
+        activeWatchJobs[watchKey] = watchJob
+        previous?.cancel()
+        watchJob.start()
+        return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
       }
 
       else -> {
@@ -328,6 +361,271 @@ class WidgetSyncService : Service() {
       }
   }
 
+  private suspend fun watchTermuxBuild(
+    jobId: String,
+    projectName: String,
+    outputDir: String,
+    startedAtMs: Long,
+  ) {
+    if (outputDir.isBlank()) return
+    val maxWaitMs = 15L * 60L * 1000L
+    val silentDropTimeoutMs = 15_000L
+    val deadlineMs = startedAtMs + maxWaitMs
+    var lastReportedStatus = ""
+    var sawAnyStatus = false
+
+    while (scope.isActive && System.currentTimeMillis() < deadlineMs) {
+      if (com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) {
+        return
+      }
+
+      val liveStatus =
+        com.example.engine.TermuxApkBuilder.readLiveBuildStatus(outputDir)
+          ?.takeIf { it.updatedAtMs >= startedAtMs - 2_000L }
+
+      val freshApk =
+        runCatching {
+          File(outputDir).listFiles()
+            ?.filter {
+              it.isFile &&
+                it.name.endsWith(".apk", ignoreCase = true) &&
+                !it.name.endsWith(".tmp", ignoreCase = true) &&
+                it.length() > 0L &&
+                it.lastModified() >= startedAtMs - 1_500L
+            }
+            ?.maxByOrNull { it.lastModified() }
+        }.getOrNull()
+
+      if (liveStatus != null) {
+        sawAnyStatus = true
+        when (liveStatus.state) {
+          "ERROR" -> {
+            val reason =
+              liveStatus.detail.ifBlank {
+                com.example.engine.TermuxApkBuilder.readLastBuildErrorLine(outputDir)
+                  .ifBlank { "Termux build failed — check ArchiveWatcher_Built/last_build.log" }
+              }
+            val needsSetup =
+              reason.contains("allow-external-apps", ignoreCase = true) ||
+                reason.contains("not installed", ignoreCase = true) ||
+                reason.contains("SDK", ignoreCase = true) ||
+                reason.contains("storage", ignoreCase = true) ||
+                reason.contains("permission", ignoreCase = true) ||
+                reason.contains("Java", ignoreCase = true) ||
+                reason.contains("unzip", ignoreCase = true)
+            com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
+            com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
+            com.example.engine.TermuxApkBuilder.emitStatusEvent(
+              com.example.engine.TermuxStatusEvent.Failed(
+                jobId = jobId,
+                projectName = projectName,
+                outputDir = outputDir,
+                message = reason,
+                needsSetup = needsSetup,
+              ),
+            )
+            AutoPipelineWidgetEngine.saveAndUpdateWidget(
+              applicationContext,
+              if (needsSetup) AutoPipelineStatus.SETUP else AutoPipelineStatus.READY,
+              if (needsSetup) "Termux setup" else "Build failed",
+            )
+            WidgetNotificationHelper.showInstallErrorNotification(
+              context = applicationContext,
+              title = "Build Failed · $projectName",
+              message = reason,
+              uniqueKey = "termux_build_$projectName",
+            )
+            return
+          }
+
+          "DONE" -> {
+            handleWatchedBuildReady(jobId, projectName, outputDir, liveStatus.detail)
+            return
+          }
+
+          else -> {
+            val statusText = liveStatus.detail.ifBlank { "Building $projectName in Termux…" }
+            if (statusText != lastReportedStatus) {
+              lastReportedStatus = statusText
+              updateForegroundNotification("$projectName · $statusText")
+              com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, statusText)
+              com.example.engine.TermuxApkBuilder.emitStatusEvent(
+                com.example.engine.TermuxStatusEvent.Progress(
+                  jobId = jobId,
+                  projectName = projectName,
+                  statusText = statusText,
+                ),
+              )
+            }
+          }
+        }
+      } else if (freshApk != null) {
+        delay(1_000L)
+        if (com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) return
+        handleWatchedBuildReady(jobId, projectName, outputDir, freshApk.absolutePath)
+        return
+      } else if (!sawAnyStatus && System.currentTimeMillis() - startedAtMs >= silentDropTimeoutMs) {
+        val reason =
+          "Termux did not start the build — enable 'allow-external-apps = true' in ~/.termux/termux.properties and disable battery optimization for Termux, or tap Cmd to run manually."
+        com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
+        com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
+        com.example.engine.TermuxApkBuilder.emitStatusEvent(
+          com.example.engine.TermuxStatusEvent.Failed(
+            jobId = jobId,
+            projectName = projectName,
+            outputDir = outputDir,
+            message = reason,
+            needsSetup = true,
+          ),
+        )
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(
+          applicationContext,
+          AutoPipelineStatus.SETUP,
+          "Termux setup",
+        )
+        WidgetNotificationHelper.showInstallErrorNotification(
+          context = applicationContext,
+          title = "Termux Didn't Start · $projectName",
+          message = reason,
+          uniqueKey = "termux_silent_drop_$projectName",
+        )
+        return
+      }
+
+      val elapsedMs = System.currentTimeMillis() - startedAtMs
+      delay(if (elapsedMs < 30_000L) 3_000L else 5_000L)
+    }
+
+    if (!com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outputDir, startedAtMs)) {
+      val reason = "Timed out waiting for Termux build — check Termux or tap Cmd to view the command."
+      com.example.engine.TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, "Failed: $reason")
+      com.example.engine.TermuxApkBuilder.emitStatusEvent(
+        com.example.engine.TermuxStatusEvent.Failed(
+          jobId = jobId,
+          projectName = projectName,
+          outputDir = outputDir,
+          message = reason,
+          needsSetup = false,
+        ),
+      )
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(applicationContext, AutoPipelineStatus.READY)
+      WidgetNotificationHelper.showInstallErrorNotification(
+        context = applicationContext,
+        title = "Build Timed Out · $projectName",
+        message = reason,
+        uniqueKey = "termux_timeout_$projectName",
+      )
+    }
+  }
+
+  private suspend fun handleWatchedBuildReady(
+    jobId: String,
+    projectName: String,
+    outputDir: String,
+    doneDetailPath: String,
+  ) {
+    com.example.engine.TermuxApkBuilder.markWatchFinished(outputDir)
+    val scanResult =
+      com.example.engine.ExportFolderWatcher.scanExportFolder(
+        applicationContext,
+        ignoreProcessed = false,
+      )
+    if (scanResult.readyToInstall.isNotEmpty()) {
+      val first = scanResult.readyToInstall.first()
+      com.example.engine.TermuxApkBuilder.updateJobStatus(
+        applicationContext,
+        jobId,
+        projectName,
+        "APK ready — confirm to install (${first.zipName})",
+      )
+      AutoPipelineWidgetEngine.saveAndUpdateWidget(
+        applicationContext,
+        AutoPipelineStatus.DONE,
+        "${scanResult.readyToInstall.size} APK",
+      )
+      if (!WidgetNotificationHelper.isAppInForeground()) {
+        scanResult.readyToInstall.forEach { candidate ->
+          val info =
+            com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
+              context = applicationContext,
+              apkFile = candidate.apkFile,
+              displayLabel = candidate.zipName,
+            )
+          val compat =
+            com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
+              context = applicationContext,
+              apkFile = candidate.apkFile,
+            )
+          WidgetNotificationHelper.showInstallConfirmationNotification(
+            context = applicationContext,
+            apkFile = candidate.apkFile,
+            displayLabel = info.displayLabel,
+            isUpdate = info.isUpdate,
+            packageName = info.packageName,
+            versionName = info.newVersionName,
+            fileSizeBytes = info.fileSizeBytes,
+            hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
+            hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
+          )
+        }
+      }
+      scanResult.readyToInstall.forEach { candidate ->
+        com.example.engine.TermuxApkBuilder.emitStatusEvent(
+          com.example.engine.TermuxStatusEvent.ApkReady(
+            jobId = jobId,
+            projectName = candidate.zipName,
+            apkPath = candidate.apkFile.absolutePath,
+            displayLabel = candidate.zipName,
+          ),
+        )
+      }
+    } else {
+      val fallbackApk =
+        doneDetailPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+      if (fallbackApk != null) {
+        com.example.engine.TermuxApkBuilder.updateJobStatus(
+          applicationContext,
+          jobId,
+          projectName,
+          "APK ready — ${fallbackApk.name}",
+        )
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(applicationContext, AutoPipelineStatus.DONE, "1 APK")
+        if (!WidgetNotificationHelper.isAppInForeground()) {
+          val info =
+            com.example.engine.ApkPackageInstaller.inspectInstallConfirmation(
+              context = applicationContext,
+              apkFile = fallbackApk,
+              displayLabel = fallbackApk.name,
+            )
+          val compat =
+            com.example.engine.ApkPackageInstaller.checkInstallCompatibility(
+              context = applicationContext,
+              apkFile = fallbackApk,
+            )
+          WidgetNotificationHelper.showInstallConfirmationNotification(
+            context = applicationContext,
+            apkFile = fallbackApk,
+            displayLabel = info.displayLabel,
+            isUpdate = info.isUpdate,
+            packageName = info.packageName,
+            versionName = info.newVersionName,
+            fileSizeBytes = info.fileSizeBytes,
+            hasSignatureMismatch = compat is com.example.engine.InstallCompatibility.SignatureMismatch,
+            hasVersionDowngrade = compat is com.example.engine.InstallCompatibility.VersionDowngrade,
+          )
+        }
+        com.example.engine.TermuxApkBuilder.emitStatusEvent(
+          com.example.engine.TermuxStatusEvent.ApkReady(
+            jobId = jobId,
+            projectName = projectName,
+            apkPath = fallbackApk.absolutePath,
+            displayLabel = fallbackApk.name,
+          ),
+        )
+      }
+    }
+  }
+
   private fun stopMonitorLoop() {
     monitorJob?.cancel()
     monitorJob = null
@@ -404,9 +702,14 @@ class WidgetSyncService : Service() {
     const val ACTION_DOWNLOAD_REPO = "com.example.widget.ACTION_DOWNLOAD_REPO"
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
     const val ACTION_RUN_AUTO_PIPELINE = "com.example.widget.ACTION_RUN_AUTO_PIPELINE"
+    const val ACTION_WATCH_TERMUX_BUILD = "com.example.widget.ACTION_WATCH_TERMUX_BUILD"
     const val EXTRA_REPO_SLUG = "extra_repo_slug"
     const val EXTRA_FORCE_INSTALL = "extra_force_install"
     const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
+    const val EXTRA_TERMUX_JOB_ID = "extra_termux_job_id"
+    const val EXTRA_TERMUX_PROJECT_NAME = "extra_termux_project_name"
+    const val EXTRA_TERMUX_OUTPUT_DIR = "extra_termux_output_dir"
+    const val EXTRA_TERMUX_STARTED_AT_MS = "extra_termux_started_at_ms"
 
     private val _isMonitorRunning = MutableStateFlow(false)
     val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()
@@ -424,6 +727,27 @@ class WidgetSyncService : Service() {
           if (forceInstall) putExtra(EXTRA_FORCE_INSTALL, true)
         }
       ContextCompat.startForegroundService(context, intent)
+    }
+
+    fun startWatchTermuxBuild(
+      context: Context,
+      jobId: String,
+      projectName: String,
+      outputDir: String,
+      startedAtMs: Long,
+    ) {
+      if (outputDir.isBlank()) return
+      val intent =
+        Intent(context, WidgetSyncService::class.java).apply {
+          action = ACTION_WATCH_TERMUX_BUILD
+          putExtra(EXTRA_TERMUX_JOB_ID, jobId)
+          putExtra(EXTRA_TERMUX_PROJECT_NAME, projectName)
+          putExtra(EXTRA_TERMUX_OUTPUT_DIR, outputDir)
+          putExtra(EXTRA_TERMUX_STARTED_AT_MS, startedAtMs)
+        }
+      runCatching {
+        ContextCompat.startForegroundService(context, intent)
+      }
     }
   }
 }

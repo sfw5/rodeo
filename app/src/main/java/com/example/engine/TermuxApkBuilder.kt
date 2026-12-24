@@ -14,6 +14,11 @@ import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import java.util.concurrent.ConcurrentHashMap
+
 data class TermuxConfig(
   val autoBuildSourceZipsEnabled: Boolean = true,
   val buildVariant: String = "debug",
@@ -33,6 +38,36 @@ data class TermuxBuildJob(
   val triggeredAtMs: Long,
   val command: String = "",
 )
+
+data class TermuxLiveBuildStatus(
+  val state: String,
+  val slug: String,
+  val detail: String,
+  val updatedAtMs: Long,
+)
+
+sealed interface TermuxStatusEvent {
+  data class Progress(
+    val jobId: String,
+    val projectName: String,
+    val statusText: String,
+  ) : TermuxStatusEvent
+
+  data class ApkReady(
+    val jobId: String,
+    val projectName: String,
+    val apkPath: String,
+    val displayLabel: String,
+  ) : TermuxStatusEvent
+
+  data class Failed(
+    val jobId: String,
+    val projectName: String,
+    val outputDir: String,
+    val message: String,
+    val needsSetup: Boolean = false,
+  ) : TermuxStatusEvent
+}
 
 sealed interface TermuxLaunchResult {
   data class Started(val job: TermuxBuildJob, val command: String) : TermuxLaunchResult
@@ -58,6 +93,10 @@ object TermuxApkBuilder {
   const val EXTRA_COMMAND_WORKDIR = "com.termux.RUN_COMMAND_WORKDIR"
   const val EXTRA_COMMAND_BACKGROUND = "com.termux.RUN_COMMAND_BACKGROUND"
   const val EXTRA_SESSION_ACTION = "com.termux.RUN_COMMAND_SESSION_ACTION"
+  const val EXTRA_PENDING_INTENT = "com.termux.RUN_COMMAND_PENDING_INTENT"
+
+  const val BUILD_STATUS_FILENAME = ".build_status"
+  const val BUILD_LOG_FILENAME = "last_build.log"
 
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
@@ -159,6 +198,160 @@ object TermuxApkBuilder {
       .putString(KEY_RECENT_JOBS, arr.toString())
       .commit()
     return updated
+  }
+
+  private val _statusEvents = MutableSharedFlow<TermuxStatusEvent>(extraBufferCapacity = 24)
+  val statusEvents: SharedFlow<TermuxStatusEvent> = _statusEvents.asSharedFlow()
+  private val finishedWatchDirs = ConcurrentHashMap<String, Long>()
+
+  fun emitStatusEvent(event: TermuxStatusEvent) {
+    _statusEvents.tryEmit(event)
+  }
+
+  fun markWatchFinished(outputDir: String) {
+    if (outputDir.isNotBlank()) {
+      finishedWatchDirs[outputDir] = System.currentTimeMillis()
+    }
+  }
+
+  fun isWatchFinishedSince(outputDir: String, startedAtMs: Long): Boolean {
+    val finishedAt = finishedWatchDirs[outputDir] ?: return false
+    return finishedAt >= startedAtMs
+  }
+
+  fun updateJobStatus(
+    context: Context,
+    jobId: String,
+    projectName: String,
+    statusText: String,
+  ): List<TermuxBuildJob> {
+    val appCtx = context.applicationContext
+    val jobs = loadRecentJobs(appCtx)
+    if (jobs.isEmpty()) return jobs
+    var matched = false
+    val updated =
+      jobs.map { item ->
+        val isMatch =
+          (jobId.isNotBlank() && item.id == jobId) ||
+            (!matched && jobId.isBlank() && projectName.isNotBlank() && item.projectName.equals(projectName, ignoreCase = true))
+        if (isMatch) {
+          matched = true
+          item.copy(statusText = statusText)
+        } else {
+          item
+        }
+      }
+    if (!matched) return jobs
+    val arr = JSONArray()
+    updated.forEach { item ->
+      arr.put(
+        JSONObject().apply {
+          put("id", item.id)
+          put("projectName", item.projectName)
+          put("zipName", item.zipName)
+          put("extractedSourceDir", item.extractedSourceDir)
+          put("sharedInputPath", item.sharedInputPath)
+          put("sharedOutputDir", item.sharedOutputDir)
+          put("variant", item.variant)
+          put("statusText", item.statusText)
+          put("triggeredAtMs", item.triggeredAtMs)
+          if (item.command.isNotBlank()) put("command", item.command)
+        },
+      )
+    }
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_RECENT_JOBS, arr.toString())
+      .commit()
+    return updated
+  }
+
+  fun parseBuildStatusLine(raw: String?): TermuxLiveBuildStatus? {
+    val line = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val parts = line.split("|", limit = 4)
+    if (parts.size < 3) return null
+    val state = parts[0].trim().uppercase(Locale.US)
+    val slug = parts[1].trim()
+    val detail = parts[2].trim()
+    val tsSec = parts.getOrNull(3)?.trim()?.toLongOrNull() ?: 0L
+    val tsMs = if (tsSec in 1L..9_999_999_999L) tsSec * 1000L else tsSec
+    return TermuxLiveBuildStatus(state = state, slug = slug, detail = detail, updatedAtMs = tsMs)
+  }
+
+  fun readLiveBuildStatus(outputDir: String): TermuxLiveBuildStatus? {
+    if (outputDir.isBlank()) return null
+    val statusFile = File(outputDir, BUILD_STATUS_FILENAME)
+    return runCatching {
+      if (!statusFile.exists() || !statusFile.isFile) return@runCatching null
+      val line = statusFile.readText(Charsets.UTF_8)
+      val parsed = parseBuildStatusLine(line) ?: return@runCatching null
+      if (parsed.updatedAtMs > 0L) parsed else parsed.copy(updatedAtMs = statusFile.lastModified())
+    }.getOrNull()
+  }
+
+  fun readLastBuildErrorLine(outputDir: String): String {
+    if (outputDir.isBlank()) return ""
+    val logFile = File(outputDir, BUILD_LOG_FILENAME)
+    return runCatching {
+      if (!logFile.exists() || !logFile.isFile) return@runCatching ""
+      val lines = logFile.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
+      val interesting =
+        lines.lastOrNull {
+          it.contains("What went wrong", ignoreCase = true) ||
+            it.contains("ERROR:", ignoreCase = true) ||
+            it.contains("FAILURE:", ignoreCase = true) ||
+            it.contains("not found", ignoreCase = true) ||
+            it.contains("Permission denied", ignoreCase = true) ||
+            it.contains("SDK location", ignoreCase = true)
+        }
+      (interesting ?: lines.lastOrNull().orEmpty()).trim().take(180)
+    }.getOrDefault("")
+  }
+
+  private fun buildStatusHelperFunction(): String {
+    return """
+      write_status() {
+        local st="${'$'}{1:-BUILDING}"
+        local sl="${'$'}{2:-app}"
+        local dt="${'$'}{3:-}"
+        dt="${'$'}(printf '%s' "${'$'}dt" | tr '\r\n|' '   ' | cut -c1-180)"
+        local ts="${'$'}(date +%s 2>/dev/null || echo 0)"
+        if [ -n "${'$'}{STATUS_FILE:-}" ]; then
+          printf '%s|%s|%s|%s\n' "${'$'}st" "${'$'}sl" "${'$'}dt" "${'$'}ts" > "${'$'}STATUS_FILE.tmp" 2>/dev/null && mv -f "${'$'}STATUS_FILE.tmp" "${'$'}STATUS_FILE" 2>/dev/null || true
+        fi
+      }
+      extract_short_err() {
+        local lf="${'$'}{1:-}"
+        if [ -n "${'$'}lf" ] && [ -f "${'$'}lf" ]; then
+          grep -E '(\[ERROR\]|FAILURE:|What went wrong|SDK location not found|Permission denied|command not found|Could not find)' "${'$'}lf" | tail -n1 | tr '\r\n|' '   ' | cut -c1-160 || true
+        fi
+      }
+    """.trimIndent()
+  }
+
+  private fun createTermuxResultPendingIntent(
+    context: Context,
+    jobId: String,
+    projectName: String,
+    outputDir: String,
+  ): android.app.PendingIntent {
+    val cbIntent =
+      Intent(context, TermuxResultReceiver::class.java).apply {
+        action = TermuxResultReceiver.ACTION_TERMUX_RESULT
+        data = Uri.parse("archivewatcher://termux/$jobId")
+        putExtra(TermuxResultReceiver.EXTRA_JOB_ID, jobId)
+        putExtra(TermuxResultReceiver.EXTRA_PROJECT_NAME, projectName)
+        putExtra(TermuxResultReceiver.EXTRA_OUTPUT_DIR, outputDir)
+      }
+    val flags =
+      android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) android.app.PendingIntent.FLAG_MUTABLE else 0
+    return android.app.PendingIntent.getBroadcast(
+      context,
+      (jobId.hashCode() and 0x7FFF) + 9100,
+      cbIntent,
+      flags,
+    )
   }
 
   fun buildDownloadsInitialTreeUri(): Uri =
@@ -471,7 +664,9 @@ object TermuxApkBuilder {
       PROCESSED_DIR="${'$'}TARGET_DIR/ArchiveWatcher_Processed"
       BUILT_DIR="${'$'}TARGET_DIR/$BUILT_APK_SUBFOLDER"
       DL_DIR="/storage/emulated/0/Download"
+      STATUS_FILE="${'$'}BUILT_DIR/$BUILD_STATUS_FILENAME"
       mkdir -p "${'$'}TARGET_DIR" "${'$'}PROCESSED_DIR" "${'$'}BUILT_DIR" "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android"
+      ${buildStatusHelperFunction()}
       LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
       if [ -d "${'$'}LOCK_DIR" ]; then
         OLD_PID="${'$'}(cat "${'$'}LOCK_DIR/pid" 2>/dev/null || true)"
@@ -482,6 +677,7 @@ object TermuxApkBuilder {
       mkdir "${'$'}LOCK_DIR" 2>/dev/null || exit 0
       printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
       trap 'rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
+      write_status STARTED "pipeline" "Scanning Download/*.zip…"
       SEEN_FILE="${'$'}HOME/.archivewatcher/seen_downloads.txt"
       touch "${'$'}SEEN_FILE"
       command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
@@ -549,6 +745,7 @@ object TermuxApkBuilder {
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}src_root/local.properties" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
                 local aapt_arg=""
                 [ -n "${'$'}AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
+                write_status BUILDING "${'$'}stem" "Compiling v${'$'}NEXT_SEQ (debug APK)…"
                 (
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
@@ -565,12 +762,16 @@ object TermuxApkBuilder {
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
                     rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" 2>/dev/null || true
                     cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk"
+                    write_status DONE "${'$'}stem" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_SEQ-debug.apk"
                     printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
                     produced=${'$'}((produced + 1))
                   fi
                 } || {
+                  local short_err="${'$'}(extract_short_err "${'$'}log_file")"
+                  [ -n "${'$'}short_err" ] || short_err="Termux Gradle build failed for ${'$'}base — check ArchiveWatcher_Built/last_build.log"
+                  write_status ERROR "${'$'}stem" "${'$'}short_err"
                   if command -v am >/dev/null 2>&1; then
-                    am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}base — check ArchiveWatcher_Built/last_build.log" >/dev/null 2>&1 || true
+                    am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}base — ${'$'}short_err" >/dev/null 2>&1 || true
                   fi
                 }
               fi
@@ -654,7 +855,27 @@ object TermuxApkBuilder {
       TASK=$qTask
       RETURN_PKG=$qPkg
       FLOOR_VC=$floorVc
+      STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
+      LOG_FILE="${'$'}OUT_DIR/$BUILD_LOG_FILENAME"
+      BUILD_FINISHED=0
+      ${buildStatusHelperFunction()}
       mkdir -p "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}OUT_DIR"
+      on_exit() {
+        local rc=${'$'}?
+        rm -rf "${'$'}HOME/.archivewatcher/pipeline.lock" 2>/dev/null || true
+        if [ "${'$'}BUILD_FINISHED" -ne 1 ] && [ "${'$'}rc" -ne 0 ]; then
+          local e="${'$'}(extract_short_err "${'$'}LOG_FILE")"
+          [ -n "${'$'}e" ] || e="Build stopped (exit ${'$'}rc) — check ArchiveWatcher_Built/last_build.log"
+          write_status ERROR "${'$'}SLUG" "${'$'}e"
+        fi
+      }
+      trap on_exit EXIT
+      write_status STARTED "${'$'}SLUG" "Preparing Termux build…"
+      if [ ! -e "${'$'}IN_PATH" ]; then
+        echo "[ERROR] Cannot read ${'$'}IN_PATH (run termux-setup-storage)" | tee -a "${'$'}LOG_FILE" >&2
+        write_status ERROR "${'$'}SLUG" "Termux cannot read zip — run termux-setup-storage"
+        exit 1
+      fi
       LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
       WAITED=0
       while ! mkdir "${'$'}LOCK_DIR" 2>/dev/null; do
@@ -663,15 +884,16 @@ object TermuxApkBuilder {
           rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true
           continue
         fi
+        write_status QUEUED "${'$'}SLUG" "Waiting for previous Termux build…"
         sleep 1
         WAITED=${'$'}((WAITED + 1))
         if [ "${'$'}WAITED" -ge 120 ]; then
           echo "[ERROR] Timed out waiting for another ArchiveWatcher Termux build" >&2
+          write_status ERROR "${'$'}SLUG" "Timed out waiting for another Termux build"
           exit 1
         fi
       done
       printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
-      trap 'rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
       echo "[ArchiveWatcher] Building ${'$'}SLUG (${'$'}VARIANT)..."
       for cand in "${'$'}{ANDROID_SDK_ROOT:-}" "${'$'}{ANDROID_HOME:-}" "${'$'}HOME/android-sdk" "${'$'}HOME/Android/Sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/opt/android-sdk" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/share/android-sdk"; do
         if [ -n "${'$'}cand" ] && [ -d "${'$'}cand" ]; then
@@ -680,12 +902,17 @@ object TermuxApkBuilder {
           break
         fi
       done
+      : > "${'$'}LOG_FILE"
+      write_status UNZIPPING "${'$'}SLUG" "Extracting source project…"
       WORK_DIR="${'$'}HOME/aw_builds/${'$'}SLUG"
       rm -rf "${'$'}WORK_DIR" && mkdir -p "${'$'}WORK_DIR"
       if [ -d "${'$'}IN_PATH" ]; then
         cp -a "${'$'}IN_PATH/." "${'$'}WORK_DIR/"
       else
-        command -v unzip >/dev/null 2>&1 || pkg install -y unzip
+        if ! command -v unzip >/dev/null 2>&1; then
+          pkg install -y unzip >>"${'$'}LOG_FILE" 2>&1 || true
+        fi
+        command -v unzip >/dev/null 2>&1 || { write_status ERROR "${'$'}SLUG" "unzip missing — run Copy Setup in Termux"; exit 1; }
         unzip -q -o "${'$'}IN_PATH" -d "${'$'}WORK_DIR"
       fi
       TOP_ITEMS="${'$'}(find "${'$'}WORK_DIR" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
@@ -694,15 +921,22 @@ object TermuxApkBuilder {
       else
         SRC_ROOT="${'$'}WORK_DIR"
       fi
-      LOG_FILE="${'$'}OUT_DIR/last_build.log"
-      : > "${'$'}LOG_FILE"
       ${buildSyncKeystoreFunction()}
       ${buildBumpVersionFunction()}
       sync_keystore "${'$'}SRC_ROOT" "${'$'}(dirname "${'$'}OUT_DIR")/$KEYSTORE_VISIBLE_SUBFOLDER" | tee -a "${'$'}LOG_FILE"
       NEXT_SEQ=2
       NEXT_VC=2
       bump_project_version "${'$'}SRC_ROOT" "${'$'}SLUG" "${'$'}FLOOR_VC" | tee -a "${'$'}LOG_FILE"
-      echo "[ArchiveWatcher] Building ${'$'}SLUG v${'$'}NEXT_SEQ (code=${'$'}NEXT_VC, ${'$'}VARIANT)..."
+      if ! command -v java >/dev/null 2>&1; then
+        echo "[ERROR] Java (openjdk-17) is not installed in Termux" | tee -a "${'$'}LOG_FILE" >&2
+        write_status ERROR "${'$'}SLUG" "Java not installed — run Copy Setup (openjdk-17)"
+        exit 1
+      fi
+      if [ -z "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}SRC_ROOT/local.properties" ]; then
+        echo "[ERROR] Android SDK not found in Termux (ANDROID_SDK_ROOT unset)" | tee -a "${'$'}LOG_FILE" >&2
+        write_status ERROR "${'$'}SLUG" "Android SDK missing in Termux (set ANDROID_SDK_ROOT)"
+        exit 1
+      fi
       if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && [ ! -f "${'$'}SRC_ROOT/local.properties" ]; then
         printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}SRC_ROOT/local.properties"
       fi
@@ -710,6 +944,8 @@ object TermuxApkBuilder {
       AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
       AAPT_ARG=""
       [ -n "${'$'}AAPT2_BIN" ] && AAPT_ARG="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
+      echo "[ArchiveWatcher] Building ${'$'}SLUG v${'$'}NEXT_SEQ (code=${'$'}NEXT_VC, ${'$'}VARIANT)..."
+      write_status BUILDING "${'$'}SLUG" "Compiling v${'$'}NEXT_SEQ ($normVariant APK)…"
       BUILD_OK=0
       (
         cd "${'$'}SRC_ROOT"
@@ -723,19 +959,25 @@ object TermuxApkBuilder {
         fi
       ) >>"${'$'}LOG_FILE" 2>&1 && BUILD_OK=1 || BUILD_OK=0
       if [ "${'$'}BUILD_OK" -ne 1 ]; then
+        SHORT_ERR="${'$'}(extract_short_err "${'$'}LOG_FILE")"
+        [ -n "${'$'}SHORT_ERR" ] || SHORT_ERR="Gradle build failed — see ArchiveWatcher_Built/last_build.log"
         echo "[ERROR] Termux Gradle build failed (see ${'$'}LOG_FILE)" >&2
-        am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}SLUG — see ArchiveWatcher_Built/last_build.log" >/dev/null 2>&1 || true
+        write_status ERROR "${'$'}SLUG" "${'$'}SHORT_ERR"
+        am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Termux Gradle build failed for ${'$'}SLUG — ${'$'}SHORT_ERR" >/dev/null 2>&1 || true
         exit 1
       fi
       BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
       [ -z "${'$'}BUILT_APK" ] && BUILT_APK="${'$'}(find "${'$'}SRC_ROOT" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
       if [ -z "${'$'}BUILT_APK" ] || [ ! -f "${'$'}BUILT_APK" ]; then
+        write_status ERROR "${'$'}SLUG" "Build finished but no APK output was found"
         am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --es termux_build_error "Build finished for ${'$'}SLUG but no APK output was found" >/dev/null 2>&1 || true
         exit 1
       fi
       DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-v${'$'}NEXT_SEQ-${'$'}VARIANT.apk"
       rm -f "${'$'}OUT_DIR/${'$'}SLUG-"*"-${'$'}VARIANT.apk" "${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk" "${'$'}DEST_APK.tmp" 2>/dev/null || true
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK.tmp" && mv -f "${'$'}DEST_APK.tmp" "${'$'}DEST_APK"
+      BUILD_FINISHED=1
+      write_status DONE "${'$'}SLUG" "${'$'}DEST_APK"
       echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
       am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
     """.trimIndent()
@@ -770,6 +1012,14 @@ object TermuxApkBuilder {
       return TermuxLaunchResult.PermissionRequired(cmd)
     }
 
+    val jobId = "${slug}_${System.currentTimeMillis()}"
+    val resultPi =
+      createTermuxResultPendingIntent(
+        context = appCtx,
+        jobId = jobId,
+        projectName = projectName.ifBlank { slug },
+        outputDir = sharedOutputDir,
+      )
     val intent =
       Intent(ACTION_TERMUX_RUN_COMMAND).apply {
         component = ComponentName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
@@ -778,6 +1028,7 @@ object TermuxApkBuilder {
         putExtra(EXTRA_COMMAND_WORKDIR, "/data/data/com.termux/files/home")
         putExtra(EXTRA_COMMAND_BACKGROUND, background)
         putExtra(EXTRA_SESSION_ACTION, "0")
+        putExtra(EXTRA_PENDING_INTENT, resultPi)
       }
 
     val serviceInfo = runCatching { appCtx.packageManager.resolveService(intent, 0) }.getOrNull()
@@ -798,20 +1049,28 @@ object TermuxApkBuilder {
       }
     return launched.fold(
       onSuccess = {
+        val nowMs = System.currentTimeMillis()
         val job =
           TermuxBuildJob(
-            id = "${slug}_${System.currentTimeMillis()}",
+            id = jobId,
             projectName = projectName.ifBlank { slug },
             zipName = zipName,
             extractedSourceDir = extractedSourceDir,
             sharedInputPath = sharedInputPath,
             sharedOutputDir = sharedOutputDir,
             variant = variant,
-            statusText = "Building $variant APK in Termux…",
-            triggeredAtMs = System.currentTimeMillis(),
+            statusText = "Starting background build in Termux…",
+            triggeredAtMs = nowMs,
             command = cmd,
           )
         recordJob(appCtx, job)
+        com.example.widget.WidgetSyncService.startWatchTermuxBuild(
+          context = appCtx,
+          jobId = jobId,
+          projectName = job.projectName,
+          outputDir = sharedOutputDir,
+          startedAtMs = nowMs,
+        )
         TermuxLaunchResult.Started(job, cmd)
       },
       onFailure = { err ->
@@ -857,6 +1116,15 @@ object TermuxApkBuilder {
       return TermuxLaunchResult.PermissionRequired(cmd)
     }
 
+    val jobId = "dl_pipeline_${System.currentTimeMillis()}"
+    val builtDir = "$targetDir/$BUILT_APK_SUBFOLDER"
+    val resultPi =
+      createTermuxResultPendingIntent(
+        context = appCtx,
+        jobId = jobId,
+        projectName = "Downloads Auto-Pipeline",
+        outputDir = builtDir,
+      )
     val intent =
       Intent(ACTION_TERMUX_RUN_COMMAND).apply {
         component = ComponentName(TERMUX_PACKAGE, TERMUX_RUN_COMMAND_SERVICE)
@@ -865,6 +1133,7 @@ object TermuxApkBuilder {
         putExtra(EXTRA_COMMAND_WORKDIR, "/data/data/com.termux/files/home")
         putExtra(EXTRA_COMMAND_BACKGROUND, background)
         putExtra(EXTRA_SESSION_ACTION, "0")
+        putExtra(EXTRA_PENDING_INTENT, resultPi)
       }
 
     val serviceInfo = runCatching { appCtx.packageManager.resolveService(intent, 0) }.getOrNull()
@@ -885,20 +1154,30 @@ object TermuxApkBuilder {
       }
     return launched.fold(
       onSuccess = {
+        val nowMs = System.currentTimeMillis()
         val job =
           TermuxBuildJob(
-            id = "dl_pipeline_${System.currentTimeMillis()}",
+            id = jobId,
             projectName = "Downloads Auto-Pipeline",
             zipName = "Download/*.zip",
             extractedSourceDir = targetDir,
             sharedInputPath = "/storage/emulated/0/Download",
-            sharedOutputDir = "$targetDir/$BUILT_APK_SUBFOLDER",
+            sharedOutputDir = builtDir,
             variant = "debug",
             statusText = "Sweeping Download/*.zip → Build → Install",
-            triggeredAtMs = System.currentTimeMillis(),
+            triggeredAtMs = nowMs,
+            command = cmd,
           )
         if (!background) {
           recordJob(appCtx, job)
+        } else if (!continuousWatch) {
+          com.example.widget.WidgetSyncService.startWatchTermuxBuild(
+            context = appCtx,
+            jobId = jobId,
+            projectName = job.projectName,
+            outputDir = builtDir,
+            startedAtMs = nowMs,
+          )
         }
         TermuxLaunchResult.Started(job, cmd)
       },

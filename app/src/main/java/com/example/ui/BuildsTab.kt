@@ -417,10 +417,18 @@ fun BuildsTab(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
+            val isFailed = latestJob.statusText.startsWith("Failed", ignoreCase = true)
+            val isReady = latestJob.statusText.contains("APK ready", ignoreCase = true)
+            val jobTint =
+              when {
+                isFailed -> statusColors.error
+                isReady -> statusColors.success
+                else -> statusColors.active
+              }
             Icon(
               imageVector = Icons.Outlined.Terminal,
               contentDescription = null,
-              tint = statusColors.active,
+              tint = jobTint,
               modifier = Modifier.size(20.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -437,8 +445,8 @@ fun BuildsTab(
               Text(
                 text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                color = if (isFailed) statusColors.error else if (isReady) statusColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
               )
             }
@@ -446,7 +454,7 @@ fun BuildsTab(
               onClick = { onShowTermuxCommand(latestJob) },
               modifier = Modifier.height(48.dp).testTag("builds_termux_cmd_button"),
             ) {
-              Text("Cmd", maxLines = 1)
+              Text(if (isFailed) "Fix" else "Cmd", maxLines = 1)
             }
             if (!state.exportFolderConfig.isPipelineReady) {
               FilledTonalButton(

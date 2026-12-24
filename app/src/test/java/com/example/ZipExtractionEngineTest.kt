@@ -15,6 +15,8 @@ import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1783,5 +1785,139 @@ class ZipExtractionEngineTest {
     )
     assertEquals(2, shadowNotifMgr.allNotifications.size)
     sampleApk.delete()
+  }
+
+  @Test
+  fun termuxBackgroundCallbackAndLiveStatusWorkCorrectly() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    assertEquals(
+      "com.termux.RUN_COMMAND_PENDING_INTENT",
+      com.example.engine.TermuxApkBuilder.EXTRA_PENDING_INTENT,
+    )
+
+    // parseBuildStatusLine handles seconds and milliseconds timestamps, rejects invalid lines
+    val parsedSec =
+      com.example.engine.TermuxApkBuilder.parseBuildStatusLine("BUILDING|demo_app|Compiling v3 (debug APK)…|1735000000")
+    assertNotNull(parsedSec)
+    assertEquals("BUILDING", parsedSec!!.state)
+    assertEquals("demo_app", parsedSec.slug)
+    assertEquals("Compiling v3 (debug APK)…", parsedSec.detail)
+    assertEquals(1_735_000_000_000L, parsedSec.updatedAtMs)
+    assertNull(com.example.engine.TermuxApkBuilder.parseBuildStatusLine("invalid_line"))
+
+    // readLiveBuildStatus and readLastBuildErrorLine read files accurately
+    val outDir = File(context.cacheDir, "termux_live_status_${System.currentTimeMillis()}").apply { mkdirs() }
+    File(outDir, com.example.engine.TermuxApkBuilder.BUILD_STATUS_FILENAME)
+      .writeText("ERROR|demo_app|Java not installed — run Copy Setup (openjdk-17)|1735000010\n")
+    val live = com.example.engine.TermuxApkBuilder.readLiveBuildStatus(outDir.absolutePath)
+    assertNotNull(live)
+    assertEquals("ERROR", live!!.state)
+    assertTrue(live.detail.contains("openjdk-17"))
+
+    File(outDir, com.example.engine.TermuxApkBuilder.BUILD_LOG_FILENAME)
+      .writeText(
+        "Starting Gradle...\n" +
+          "FAILURE: Build failed with an exception.\n" +
+          "SDK location not found. Define a valid SDK location.\n" +
+          "Some trailing noise\n",
+      )
+    val errLine = com.example.engine.TermuxApkBuilder.readLastBuildErrorLine(outDir.absolutePath)
+    assertTrue(errLine.contains("SDK location"))
+
+    // Verify TermuxResultReceiver is registered in AndroidManifest with exported=false
+    val receiverCn = android.content.ComponentName(context, com.example.engine.TermuxResultReceiver::class.java)
+    val receiverInfo = context.packageManager.getReceiverInfo(receiverCn, 0)
+    assertFalse(receiverInfo.exported)
+
+    // updateJobStatus updates matching job without losing its saved command
+    val jobId = "bg_job_123"
+    com.example.engine.TermuxApkBuilder.recordJob(
+      context,
+      com.example.engine.TermuxBuildJob(
+        id = jobId,
+        projectName = "DemoBg",
+        zipName = "demo-bg.zip",
+        extractedSourceDir = "/tmp/demo-bg",
+        sharedInputPath = "/storage/emulated/0/Download/demo-bg.zip",
+        sharedOutputDir = outDir.absolutePath,
+        variant = "debug",
+        statusText = "Starting background build in Termux…",
+        triggeredAtMs = 1_735_000_000_000L,
+        command = "echo build",
+      ),
+    )
+    com.example.engine.TermuxApkBuilder.updateJobStatus(context, jobId, "DemoBg", "Compiling v2…")
+    val updatedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).first { it.id == jobId }
+    assertEquals("Compiling v2…", updatedJob.statusText)
+    assertEquals("echo build", updatedJob.command)
+
+    // Build scripts include live status hooks, preflight checks, and pass bash -n
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/demo.zip",
+        outputDir = outDir.absolutePath,
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "DemoBg",
+      )
+    assertTrue(singleCmd.contains("write_status"))
+    assertTrue(singleCmd.contains("on_exit"))
+    assertTrue(singleCmd.contains("command -v java"))
+    assertTrue(singleCmd.contains("ANDROID_SDK_ROOT"))
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("write_status"))
+    assertTrue(dlCmd.contains(com.example.engine.TermuxApkBuilder.BUILD_STATUS_FILENAME))
+
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      listOf("single_bg" to singleCmd, "dl_bg" to dlCmd).forEach { (label, script) ->
+        val proc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+        proc.outputStream.bufferedWriter().use { it.write(script) }
+        val stderr = proc.errorStream.bufferedReader().readText()
+        assertEquals("bash -n failed for $label script: $stderr", 0, proc.waitFor())
+      }
+    }
+
+    // TermuxResultReceiver handles failure callback bundle, updates job status, and notifies when backgrounded
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    val beforeMs = System.currentTimeMillis()
+    val resultBundle =
+      android.os.Bundle().apply {
+        putInt("exitCode", -1)
+        putInt("err", 1)
+        putString("errmsg", "allow-external-apps = true required")
+      }
+    val cbIntent =
+      android.content.Intent(context, com.example.engine.TermuxResultReceiver::class.java).apply {
+        action = com.example.engine.TermuxResultReceiver.ACTION_TERMUX_RESULT
+        putExtra(com.example.engine.TermuxResultReceiver.EXTRA_JOB_ID, jobId)
+        putExtra(com.example.engine.TermuxResultReceiver.EXTRA_PROJECT_NAME, "DemoBg")
+        putExtra(com.example.engine.TermuxResultReceiver.EXTRA_OUTPUT_DIR, outDir.absolutePath)
+        putExtra("result", resultBundle)
+      }
+    com.example.engine.TermuxResultReceiver().onReceive(context, cbIntent)
+
+    // Wait briefly for the IO coroutine in TermuxResultReceiver
+    val deadline = System.currentTimeMillis() + 3_000L
+    while (System.currentTimeMillis() < deadline && shadowNotifMgr.allNotifications.isEmpty()) {
+      Thread.sleep(50L)
+    }
+    assertTrue(com.example.engine.TermuxApkBuilder.isWatchFinishedSince(outDir.absolutePath, beforeMs))
+    val failedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).first { it.id == jobId }
+    assertTrue(failedJob.statusText.startsWith("Failed:"))
+    assertTrue(failedJob.statusText.contains("allow-external-apps"))
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+
+    outDir.deleteRecursively()
   }
 }

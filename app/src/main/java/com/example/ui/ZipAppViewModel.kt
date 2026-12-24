@@ -14,6 +14,7 @@ import com.example.engine.TermuxApkBuilder
 import com.example.engine.TermuxBuildJob
 import com.example.engine.TermuxConfig
 import com.example.engine.TermuxLaunchResult
+import com.example.engine.TermuxStatusEvent
 import com.example.engine.UsedZipEntry
 import com.example.engine.ZipExtractionEngine
 import com.example.widget.AssistantEvent
@@ -206,6 +207,59 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch {
       WidgetSyncService.isMonitorRunning.collect { running ->
         _uiState.update { it.copy(isMonitorRunning = running) }
+      }
+    }
+    viewModelScope.launch {
+      TermuxApkBuilder.statusEvents.collect { event ->
+        when (event) {
+          is TermuxStatusEvent.Progress -> {
+            _uiState.update {
+              it.copy(
+                termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
+                lastExportScanStatus = "${event.projectName}: ${event.statusText}",
+              )
+            }
+          }
+
+          is TermuxStatusEvent.ApkReady -> {
+            _uiState.update {
+              it.copy(
+                termuxRecentJobs = TermuxApkBuilder.loadRecentJobs(appContext),
+                lastExportScanStatus = "APK ready: ${event.displayLabel}",
+              )
+            }
+            refreshLocalStorage()
+            if (isAppInForeground) {
+              enqueueOrLaunchInstall(
+                apkFile = File(event.apkPath),
+                fromAutoTrigger = false,
+                displayLabel = event.displayLabel,
+              )
+            }
+          }
+
+          is TermuxStatusEvent.Failed -> {
+            val jobs = TermuxApkBuilder.loadRecentJobs(appContext)
+            val matchingCmd =
+              jobs.firstOrNull { event.jobId.isNotBlank() && it.id == event.jobId }?.command
+                ?.takeIf { it.isNotBlank() }
+                ?: jobs.firstOrNull { it.projectName.equals(event.projectName, ignoreCase = true) }?.command
+                  ?.takeIf { it.isNotBlank() }
+                ?: jobs.firstOrNull()?.command.orEmpty()
+            _uiState.update {
+              it.copy(
+                termuxRecentJobs = jobs,
+                lastExportScanStatus = "Build failed (${event.projectName}): ${event.message}",
+                pendingTermuxPrompt =
+                  TermuxFallbackPrompt(
+                    title = if (event.needsSetup) "Termux Setup Needed" else "Termux Build Failed",
+                    message = event.message,
+                    command = matchingCmd,
+                  ),
+              )
+            }
+          }
+        }
       }
     }
     viewModelScope.launch {
@@ -1431,7 +1485,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
     when (result) {
       is TermuxLaunchResult.Started -> {
-        emitMessage("Extracted $zipName — building $variant APK in Termux…")
+        emitMessage("Building $zipName in Termux (background) — will notify when ready to install")
       }
       is TermuxLaunchResult.TermuxNotInstalled -> {
         val msg = "Extracted $zipName, but Termux is not installed. Install Termux or build on GitHub/PC."
@@ -1502,7 +1556,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           }
         val srcNames = result.sourceProjectsToBuild.joinToString(", ") { it.projectName }
         _uiState.update {
-          it.copy(lastExportScanStatus = "Extracted source project(s)$movedNote · building in Termux: $srcNames")
+          it.copy(lastExportScanStatus = "Building in Termux (background)$movedNote: $srcNames — will prompt when APK is ready")
         }
         val missingPathNames = mutableListOf<String>()
         result.sourceProjectsToBuild.forEach { project ->
