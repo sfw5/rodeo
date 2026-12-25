@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Threading;
 using System.Windows.Forms;
@@ -27,8 +28,23 @@ namespace ArchiveWatcherLauncher
             const string AppTitle = "Archive Watcher Desktop";
             const bool UseSta = true;
 #endif
+            Mutex desktopMutex = null;
             try
             {
+#if !MODE_WEB
+                bool createdNew;
+                desktopMutex = new Mutex(true, @"Local\ArchiveWatcherDesktopLauncher", out createdNew);
+                if (!createdNew)
+                {
+                    MessageBox.Show(
+                        "Windows APK Manager is already running.",
+                        AppTitle,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                    return;
+                }
+#endif
                 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string runtimeDir = Path.Combine(localAppData, "ArchiveWatcher", "runtime", Mode);
                 string cacheDir = Path.Combine(localAppData, "ArchiveWatcher", "cache");
@@ -37,10 +53,16 @@ namespace ArchiveWatcherLauncher
 
                 string errorLogPath = Path.Combine(cacheDir, ErrorLogName);
                 string readyFilePath = Path.Combine(cacheDir, "web-ready.txt");
-                TryDeleteFile(errorLogPath);
 #if MODE_WEB
+                string existingUrl = FindRunningWebApp(readyFilePath);
+                if (!string.IsNullOrEmpty(existingUrl))
+                {
+                    OpenBrowserApp(existingUrl);
+                    return;
+                }
                 TryDeleteFile(readyFilePath);
 #endif
+                TryDeleteFile(errorLogPath);
 
                 Assembly asm = Assembly.GetExecutingAssembly();
                 string scriptPath = Path.Combine(runtimeDir, ScriptName);
@@ -156,7 +178,113 @@ namespace ArchiveWatcherLauncher
                     MessageBoxIcon.Error
                 );
             }
+            finally
+            {
+                if (desktopMutex != null)
+                {
+                    try { desktopMutex.ReleaseMutex(); } catch { }
+                    try { desktopMutex.Dispose(); } catch { }
+                }
+            }
         }
+
+#if MODE_WEB
+        static string FindRunningWebApp(string readyFilePath)
+        {
+            string[] candidates = new string[2];
+            int count = 0;
+            try
+            {
+                if (File.Exists(readyFilePath))
+                {
+                    string cached = File.ReadAllText(readyFilePath).Trim();
+                    if (cached.Length > 0)
+                    {
+                        candidates[count++] = cached;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            candidates[count++] = "http://127.0.0.1:47831/";
+
+            for (int i = 0; i < count; i++)
+            {
+                string baseUrl = candidates[i].TrimEnd('/');
+                if (IsArchiveWatcherAlive(baseUrl))
+                {
+                    return baseUrl + "/";
+                }
+            }
+            return null;
+        }
+
+        static bool IsArchiveWatcherAlive(string baseUrl)
+        {
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(baseUrl + "/api/ping");
+                req.Method = "GET";
+                req.Timeout = 450;
+                req.ReadWriteTimeout = 450;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    if ((int)resp.StatusCode != 200) return false;
+                    Stream stream = resp.GetResponseStream();
+                    if (stream == null) return false;
+                    using (StreamReader sr = new StreamReader(stream))
+                    {
+                        string body = sr.ReadToEnd();
+                        return body.IndexOf("archive-watcher-web", StringComparison.OrdinalIgnoreCase) >= 0;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static void OpenBrowserApp(string url)
+        {
+            string[] browsers = new string[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), @"Google\Chrome\Application\chrome.exe")
+            };
+            try
+            {
+                for (int i = 0; i < browsers.Length; i++)
+                {
+                    if (!string.IsNullOrEmpty(browsers[i]) && File.Exists(browsers[i]))
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = browsers[i];
+                        psi.Arguments = "--app=" + url;
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                ProcessStartInfo fallback = new ProcessStartInfo();
+                fallback.FileName = url;
+                fallback.UseShellExecute = true;
+                Process.Start(fallback);
+            }
+            catch
+            {
+            }
+        }
+#endif
 
         static void TryDeleteFile(string path)
         {

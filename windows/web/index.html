@@ -434,8 +434,10 @@
       </div>
       <p>Repos are loaded automatically from your local <code>repos.conf</code> or your GitHub account.</p>
       <p id="settingsError" style="color:var(--danger);display:none"></p>
+      <p id="settingsInfo" style="color:var(--ok);display:none"></p>
       <div class="modal-actions">
-        <button id="btnClearToken" style="margin-right:auto;display:none">Clear Saved Token</button>
+        <button id="btnCreateShortcuts" type="button" style="margin-right:auto">Create Shortcuts</button>
+        <button id="btnClearToken" style="display:none">Clear Saved Token</button>
         <button id="btnSaveSettings" class="primary">Save</button>
         <button id="btnCloseSettings">Cancel</button>
       </div>
@@ -929,6 +931,7 @@
       $("cfgToken").value = "";
       $("settingsError").textContent = "";
       $("settingsError").style.display = "none";
+      $("settingsInfo").style.display = "none";
       const src = state.tokenSource ? ` (source: ${state.tokenSource})` : "";
       $("tokenHint").textContent = state.hasToken
         ? `A GitHub token is active${src}. Leave blank to keep it, or paste a new one to verify and replace it.`
@@ -939,6 +942,27 @@
 
     $("btnSettings").addEventListener("click", openSettings);
     $("btnCloseSettings").addEventListener("click", () => $("settingsModal").classList.remove("open"));
+
+    $("btnCreateShortcuts").addEventListener("click", async () => {
+      const btn = $("btnCreateShortcuts");
+      const errEl = $("settingsError");
+      const infoEl = $("settingsInfo");
+      errEl.style.display = "none";
+      infoEl.style.display = "none";
+      btn.disabled = true;
+      btn.textContent = "Creating…";
+      try {
+        const res = await api("/api/create-shortcuts", "POST", {});
+        infoEl.textContent = res.message || "Created Desktop and Start Menu shortcuts.";
+        infoEl.style.display = "block";
+      } catch (err) {
+        errEl.textContent = err.message || "Could not create shortcuts.";
+        errEl.style.display = "block";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Create Shortcuts";
+      }
+    });
 
     $("btnClearToken").addEventListener("click", async () => {
       const errEl = $("settingsError");

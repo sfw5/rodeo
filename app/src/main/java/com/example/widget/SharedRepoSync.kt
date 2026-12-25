@@ -235,6 +235,12 @@ object SharedRepoSync {
         putExtra(Intent.EXTRA_SUBJECT, "Windows-APK-Manager.ps1")
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
-    context.startActivity(Intent.createChooser(intent, "Share Windows APK Manager script"))
+    val chooser =
+      Intent.createChooser(intent, "Share Windows APK Manager script").apply {
+        if (context !is android.app.Activity) {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      }
+    context.startActivity(chooser)
   }
 }

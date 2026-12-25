@@ -11,6 +11,7 @@ import com.example.engine.*
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
+import com.example.widget.SharedRepoSync
 import com.example.widget.WidgetConfig
 import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetRepoStage
@@ -782,23 +783,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun shareWindowsScript() {
     viewModelScope.launch(Dispatchers.IO) {
-      val scriptContent =
-        "# Windows APK Manager / Archive Watcher Companion\n" +
-          "# Place in your local GitHub repo or workspace root to push builds.\n" +
-          "Write-Output 'Archive Watcher Windows Companion ready.'"
-      val file = File(appCtx.cacheDir, "Windows-APK-Manager.ps1")
-      runCatching { file.writeText(scriptContent) }
-      if (file.exists()) {
-        val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-          type = "text/plain"
-          putExtra(Intent.EXTRA_STREAM, uri)
-          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val chooser = Intent.createChooser(intent, "Share Windows-APK-Manager.ps1").apply {
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { appCtx.startActivity(chooser) }
+      SharedRepoSync.shareWindowsCompanionScript(appCtx).onFailure { err ->
+        emitMessage("Could not share Windows script: ${err.message}")
       }
     }
   }

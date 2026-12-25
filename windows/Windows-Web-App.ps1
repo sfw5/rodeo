@@ -1096,6 +1096,104 @@ function Resolve-Repos([string]$Tok) {
   return @($apiRepos | ForEach-Object { $_.full_name } | Where-Object { $_ })
 }
 
+function Open-WebAppWindow([string]$Url) {
+  $browserExe = @(
+    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+    "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
+    "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
+    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  try {
+    if ($browserExe) {
+      Start-Process -FilePath $browserExe -ArgumentList "--app=$Url" -WindowStyle Normal | Out-Null
+    } else {
+      Start-Process -FilePath $Url -WindowStyle Normal | Out-Null
+    }
+  } catch {
+    try { Start-Process $Url | Out-Null } catch {}
+  }
+}
+
+function Test-WebAppRunning([string]$BaseUrl) {
+  if ([string]::IsNullOrWhiteSpace($BaseUrl)) { return $false }
+  $trimmed = $BaseUrl.TrimEnd('/')
+  try {
+    $resp = Invoke-RestMethod -Uri "$trimmed/api/ping" -Method GET -TimeoutSec 1 -ErrorAction Stop
+    return ($null -ne $resp -and $resp.app -eq "archive-watcher-web")
+  } catch {
+    return $false
+  }
+}
+
+function New-DesktopShortcuts {
+  $desktopDir = [Environment]::GetFolderPath("Desktop")
+  $startMenuDir = Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs\Archive Watcher"
+  New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+  $installScript = Join-Path $PSScriptRoot "Install-Shortcuts.ps1"
+  if (Test-Path $installScript) {
+    & $installScript -Quiet
+    return "Created Desktop and Start Menu shortcuts for Windows APK Manager."
+  }
+  $shell = New-Object -ComObject WScript.Shell
+  $target = ""
+  $workDir = $PSScriptRoot
+  $winStyle = 1
+  if ($env:ARCHIVE_WATCHER_EXE_DIR) {
+    $exeCand = Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "ArchiveWatcher-Web.exe"
+    if (Test-Path $exeCand) {
+      $target = $exeCand
+      $workDir = $env:ARCHIVE_WATCHER_EXE_DIR
+    }
+  }
+  if (-not $target) {
+    $batCand = Join-Path $PSScriptRoot "Start-Windows-Web-App.bat"
+    if (Test-Path $batCand) {
+      $target = $batCand
+      $winStyle = 7
+    } else {
+      $target = Join-Path $PSScriptRoot "Windows-Web-App.ps1"
+    }
+  }
+  foreach ($lnkPath in @((Join-Path $desktopDir "Windows APK Manager (Web).lnk"), (Join-Path $startMenuDir "Windows APK Manager (Web).lnk"))) {
+    $lnk = $shell.CreateShortcut($lnkPath)
+    if ($target.EndsWith(".ps1")) {
+      $lnk.TargetPath = "powershell.exe"
+      $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`" -NoPause"
+    } else {
+      $lnk.TargetPath = $target
+      $lnk.Arguments = ""
+    }
+    $lnk.WorkingDirectory = $workDir
+    $lnk.Description = "Launch Windows APK Manager Web App"
+    $lnk.WindowStyle = $winStyle
+    $lnk.IconLocation = "shell32.dll,21"
+    $lnk.Save()
+  }
+  return "Created Desktop and Start Menu shortcuts."
+}
+
+# Reuse an already-running instance instead of starting a duplicate background server.
+$ExistingCandidates = New-Object System.Collections.Generic.List[string]
+$ReadyFileCache = Join-Path $CacheDir "web-ready.txt"
+if (Test-Path $ReadyFileCache) {
+  try {
+    $cachedUrl = (Get-Content -Raw -Path $ReadyFileCache).Trim()
+    if ($cachedUrl) { $ExistingCandidates.Add($cachedUrl) }
+  } catch {}
+}
+$ExistingCandidates.Add("http://127.0.0.1:${Port}/")
+foreach ($candUrl in ($ExistingCandidates | Select-Object -Unique)) {
+  if (Test-WebAppRunning $candUrl) {
+    if ($env:ARCHIVE_WATCHER_READY_FILE) {
+      try { Set-Content -Path $env:ARCHIVE_WATCHER_READY_FILE -Value $candUrl -Encoding ASCII -NoNewline } catch {}
+    }
+    if (-not $NoBrowser) {
+      Open-WebAppWindow $candUrl
+    }
+    exit 0
+  }
+}
+
 $Listener = $null
 $Prefix = ""
 foreach ($tryPort in ($Port..($Port + 10))) {
@@ -1141,21 +1239,7 @@ Write-Host "Windows APK Manager Web App running at $Prefix" -ForegroundColor Cya
 Write-Host "Keep this window open while using the app. Press Ctrl+C to stop." -ForegroundColor DarkGray
 
 if (-not $NoBrowser) {
-  $browserExe = @(
-    "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-    "${env:ProgramFiles}\Microsoft\Edge\Application\msedge.exe",
-    "${env:ProgramFiles}\Google\Chrome\Application\chrome.exe",
-    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe"
-  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-  try {
-    if ($browserExe) {
-      Start-Process -FilePath $browserExe -ArgumentList "--app=$Prefix" -WindowStyle Normal | Out-Null
-    } else {
-      Start-Process -FilePath $Prefix -WindowStyle Normal | Out-Null
-    }
-  } catch {
-    try { Start-Process $Prefix | Out-Null } catch {}
-  }
+  Open-WebAppWindow $Prefix
 }
 
 try {
@@ -1181,6 +1265,14 @@ try {
         $resp.ContentLength64 = $html.Length
         $resp.OutputStream.Write($html, 0, $html.Length)
         $resp.OutputStream.Close()
+      }
+      elseif ($req.HttpMethod -eq "GET" -and $path -eq "/api/ping") {
+        Send-Json $resp 200 @{ app = "archive-watcher-web"; ok = $true; port = $Port }
+      }
+      elseif ($req.HttpMethod -eq "POST" -and $path -eq "/api/create-shortcuts") {
+        $msg = New-DesktopShortcuts
+        $script:State.status = $msg
+        Send-Json $resp 200 @{ ok = $true; message = $msg }
       }
       elseif ($req.HttpMethod -eq "GET" -and $path -eq "/api/state") {
         Send-Json $resp 200 (Get-PublicState)

@@ -1487,6 +1487,18 @@ if ($Headless -or $AutoInstall) {
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
+$script:SingleInstanceMutex = $null
+$script:OwnsMutex = $false
+try {
+  $created = $false
+  $script:SingleInstanceMutex = New-Object System.Threading.Mutex($true, "Local\ArchiveWatcherDesktopGui", [ref]$created)
+  $script:OwnsMutex = $created
+  if (-not $created) {
+    [System.Windows.Forms.MessageBox]::Show("Windows APK Manager is already running.", "Windows APK Manager", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    exit 0
+  }
+} catch {}
+
 $script:AdbPath = Find-Adb
 $script:Token = Read-SavedToken
 $script:Devices = New-Object System.Collections.Generic.List[hashtable]
@@ -2067,6 +2079,55 @@ function Show-SettingsDialog {
   $lblErr.Location = New-Object System.Drawing.Point(16, 94)
   $lblErr.Size = New-Object System.Drawing.Size(392, 22)
 
+  $btnShortcut = New-DarkButton "Create Shortcuts" 135
+  $btnShortcut.Location = New-Object System.Drawing.Point(16, 124)
+  $btnShortcut.Add_Click({
+    try {
+      $installScript = Join-Path $PSScriptRoot "Install-Shortcuts.ps1"
+      if (Test-Path $installScript) {
+        & $installScript -Quiet
+      } else {
+        $shell = New-Object -ComObject WScript.Shell
+        $desktopDir = [Environment]::GetFolderPath("Desktop")
+        $startMenuDir = Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs\Archive Watcher"
+        New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
+        $target = ""
+        $workDir = $PSScriptRoot
+        $winStyle = 1
+        if ($env:ARCHIVE_WATCHER_EXE_DIR) {
+          $exeCand = Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "ArchiveWatcher-Desktop.exe"
+          if (Test-Path $exeCand) { $target = $exeCand; $workDir = $env:ARCHIVE_WATCHER_EXE_DIR }
+        }
+        if (-not $target) {
+          $batCand = Join-Path $PSScriptRoot "Start-Windows-APK-Manager.bat"
+          if (Test-Path $batCand) { $target = $batCand; $winStyle = 7 }
+          else { $target = Join-Path $PSScriptRoot "Windows-APK-Manager.ps1" }
+        }
+        foreach ($lp in @((Join-Path $desktopDir "Windows APK Manager.lnk"), (Join-Path $startMenuDir "Windows APK Manager.lnk"))) {
+          $lnk = $shell.CreateShortcut($lp)
+          if ($target.EndsWith(".ps1")) {
+            $lnk.TargetPath = "powershell.exe"
+            $lnk.Arguments = "-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`" -NoPause"
+          } else {
+            $lnk.TargetPath = $target
+            $lnk.Arguments = ""
+          }
+          $lnk.WorkingDirectory = $workDir
+          $lnk.Description = "Launch Windows APK Manager (Archive Watcher)"
+          $lnk.WindowStyle = $winStyle
+          $lnk.IconLocation = "shell32.dll,21"
+          $lnk.Save()
+        }
+      }
+      $lblErr.ForeColor = $SuccessCol
+      $lblErr.Text = "Created Desktop & Start Menu shortcuts."
+      Set-Status "Created Desktop and Start Menu shortcuts."
+    } catch {
+      $lblErr.ForeColor = [System.Drawing.Color]::FromArgb(245, 108, 108)
+      $lblErr.Text = "Shortcut failed: $($_.Exception.Message)"
+    }
+  })
+
   $btnSave = New-DarkButton "Save" 100 ([System.Drawing.Color]::FromArgb(36, 98, 178))
   $btnSave.Location = New-Object System.Drawing.Point(200, 124)
   $btnSave.Add_Click({
@@ -2099,7 +2160,7 @@ function Show-SettingsDialog {
 
   $dlg.AcceptButton = $btnSave
   $dlg.CancelButton = $btnCancel
-  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblHint, $lblErr, $btnSave, $btnCancel))
+  $dlg.Controls.AddRange(@($lblTok, $txtTok, $lblHint, $lblErr, $btnShortcut, $btnSave, $btnCancel))
   $res = $dlg.ShowDialog($Form)
   if ($res -eq [System.Windows.Forms.DialogResult]::OK -and -not [string]::IsNullOrWhiteSpace($script:Token)) {
     $Form.BeginInvoke([Action]{
@@ -2266,6 +2327,13 @@ $Form.Add_Shown({
   }) | Out-Null
 })
 
-[void]$Form.ShowDialog()
+try {
+  [void]$Form.ShowDialog()
+} finally {
+  if ($script:SingleInstanceMutex -and $script:OwnsMutex) {
+    try { $script:SingleInstanceMutex.ReleaseMutex() } catch {}
+    try { $script:SingleInstanceMutex.Dispose() } catch {}
+  }
+}
 
 #endregion
