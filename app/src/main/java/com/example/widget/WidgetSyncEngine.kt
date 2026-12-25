@@ -184,7 +184,7 @@ data class WidgetConfig(
   val trackedRepos: List<String> = emptyList(),
   val githubToken: String = "",
   val notificationsEnabled: Boolean = true,
-  val autoWatchEnabled: Boolean = false,
+  val autoWatchEnabled: Boolean = true,
   val autoDownloadEnabled: Boolean = false,
   val autoInstallEnabled: Boolean = false,
   val confirmBeforeInstall: Boolean = true,
@@ -508,7 +508,7 @@ object WidgetSyncEngine {
       trackedRepos = repos,
       githubToken = storedToken,
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFS, true),
-      autoWatchEnabled = prefs.getBoolean(KEY_AUTO_WATCH, false),
+      autoWatchEnabled = prefs.getBoolean(KEY_AUTO_WATCH, true),
       autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, false),
       autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, false),
       confirmBeforeInstall = prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true),
@@ -594,7 +594,7 @@ object WidgetSyncEngine {
           put("token", token)
           put("repos", prefs.getString(KEY_REPOS, ""))
           put("notifs", prefs.getBoolean(KEY_NOTIFS, true))
-          put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, false))
+          put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, true))
           put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, false))
           put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, false))
           put("confirmBeforeInstall", prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true))

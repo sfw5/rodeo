@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import com.example.engine.ExportBuildPipeline
 import com.example.engine.ExportFolderWatcher
+import com.example.engine.ZipExtractionEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,6 +39,7 @@ class WidgetPeriodicSyncJobService : JobService() {
             WidgetSyncEngine.syncIfStale(applicationContext, minIntervalMs = 60_000L)
           }
           if (exportReady) {
+            ZipExtractionEngine(applicationContext).cleanExportsPredatingInstalls()
             ExportBuildPipeline.runFullExportSweep(
               context = applicationContext,
               ignoreProcessed = false,
@@ -75,11 +77,17 @@ class WidgetPeriodicSyncJobService : JobService() {
         scheduler.cancel(JOB_ID)
         return
       }
-      if (scheduler.allPendingJobs.any { it.id == JOB_ID }) return
+      val requiredNetwork =
+        if (shouldWatchGitHub) JobInfo.NETWORK_TYPE_ANY else JobInfo.NETWORK_TYPE_NONE
+      val existing = scheduler.allPendingJobs.firstOrNull { it.id == JOB_ID }
+      if (existing != null && existing.networkType == requiredNetwork) return
+      if (existing != null) {
+        scheduler.cancel(JOB_ID)
+      }
       val component = ComponentName(appCtx, WidgetPeriodicSyncJobService::class.java)
       val info =
         JobInfo.Builder(JOB_ID, component)
-          .setRequiredNetworkType(if (shouldWatchGitHub) JobInfo.NETWORK_TYPE_ANY else JobInfo.NETWORK_TYPE_NONE)
+          .setRequiredNetworkType(requiredNetwork)
           .setPeriodic(INTERVAL_MS)
           .build()
       runCatching { scheduler.schedule(info) }

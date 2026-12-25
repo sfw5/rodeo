@@ -651,26 +651,27 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun `autoWatch is disabled by default and notifications are muted while app is open`() {
+  fun `autoWatch is enabled by default and notifications are muted while app is open`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
 
-    // Auto-watch must default to OFF and not schedule periodic JobScheduler sync
+    // Auto-watch must default to ON and schedule periodic JobScheduler sync once a repo is tracked
     val defaultCfg = WidgetSyncEngine.loadConfig(context)
-    assertFalse(defaultCfg.autoWatchEnabled)
+    assertTrue(defaultCfg.autoWatchEnabled)
     WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/demo"))
     com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
     val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
-    assertTrue(scheduler.allPendingJobs.none { it.id == 7010 })
+    assertTrue(scheduler.allPendingJobs.any { it.id == 7010 })
 
-    // Enabling auto-watch schedules the periodic job; disabling cancels it
+    // Disabling auto-watch cancels the periodic job; re-enabling schedules it again
+    WidgetSyncEngine.saveAutoWatchEnabled(context, false)
+    assertFalse(WidgetSyncEngine.loadConfig(context).autoWatchEnabled)
+    com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
+    assertTrue(scheduler.allPendingJobs.none { it.id == 7010 })
     WidgetSyncEngine.saveAutoWatchEnabled(context, true)
     assertTrue(WidgetSyncEngine.loadConfig(context).autoWatchEnabled)
     com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
     assertTrue(scheduler.allPendingJobs.any { it.id == 7010 })
-    WidgetSyncEngine.saveAutoWatchEnabled(context, false)
-    com.example.widget.WidgetPeriodicSyncJobService.ensureScheduled(context)
-    assertTrue(scheduler.allPendingJobs.none { it.id == 7010 })
 
     // Notifications must NOT post while the app is open in the foreground
     val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
