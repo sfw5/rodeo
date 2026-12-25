@@ -25,7 +25,7 @@ object SharedRepoSync {
   private const val KEY_SYNC_PATH = "shared_sync_path"
   private const val KEY_SYNC_UPDATED_AT = "shared_sync_updated_at"
   private const val USER_AGENT = "GitHubAssistant-Android/1.0"
-  private const val WINDOWS_SCRIPT_ASSET = "windows-apk-manager.ps1"
+  private const val WINDOWS_SCRIPT_ASSET = "Windows-APK-Manager.ps1"
 
   fun loadConfig(context: Context): SharedSyncConfig {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

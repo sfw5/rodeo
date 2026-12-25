@@ -58,18 +58,72 @@ New-Item -ItemType Directory -Force -Path $ConfigDir, $CacheDir, $WinAppsDir, $O
 
 #region Shared helpers (GitHub, repos.conf, APK, ADB)
 
-function Invoke-Native([string]$Exe, [string[]]$CmdArgs) {
-  $prev = $ErrorActionPreference
-  $ErrorActionPreference = "Continue"
+function Format-WinArg([string]$Arg) {
+  if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+  if ($Arg -notmatch '[\s"]') { return $Arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bs = 0
+  for ($i = 0; $i -lt $Arg.Length; $i++) {
+    $c = $Arg[$i]
+    if ($c -eq '\') {
+      $bs++
+    } elseif ($c -eq '"') {
+      [void]$sb.Append('\', ($bs * 2 + 1))
+      [void]$sb.Append('"')
+      $bs = 0
+    } else {
+      if ($bs -gt 0) { [void]$sb.Append('\', $bs); $bs = 0 }
+      [void]$sb.Append($c)
+    }
+  }
+  if ($bs -gt 0) { [void]$sb.Append('\', ($bs * 2)) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-Native([string]$Exe, [string[]]$CmdArgs, [int]$TimeoutMs = 15000) {
+  $proc = $null
   try {
-    $raw = @(& $Exe @CmdArgs 2>&1 | ForEach-Object { "$_" })
-    $code = $LASTEXITCODE
-    if ($null -eq $code) { $code = 0 }
-    return @{ lines = $raw; text = ($raw -join "`n"); exitCode = $code }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (@($CmdArgs | ForEach-Object { Format-WinArg ([string]$_) }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    if (-not $proc.Start()) {
+      return @{ lines = @("Failed to start $Exe"); text = "Failed to start $Exe"; exitCode = 1 }
+    }
+    try { $proc.StandardInput.Close() } catch {}
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+
+    $exited = $proc.WaitForExit($TimeoutMs)
+    if (-not $exited) {
+      try { $proc.Kill() } catch {}
+      $sec = [Math]::Max([Math]::Round($TimeoutMs / 1000.0, 1), 1)
+      $msg = "Timed out after ${sec}s running $Exe"
+      return @{ lines = @($msg); text = $msg; exitCode = 124 }
+    }
+    # Bound pipe-drain wait so background child daemons (e.g. adb server) can never hang the caller.
+    [void]$outTask.Wait(1500)
+    [void]$errTask.Wait(1500)
+    $stdout = if ($outTask.IsCompleted -and -not $outTask.IsFaulted -and $outTask.Result) { [string]$outTask.Result } else { "" }
+    $stderr = if ($errTask.IsCompleted -and -not $errTask.IsFaulted -and $errTask.Result) { [string]$errTask.Result } else { "" }
+    $combined = if ($stdout -and $stderr) { "$stdout`n$stderr" } elseif ($stdout) { $stdout } else { $stderr }
+    $lines = if ($combined) { @($combined -split "`r?`n") } else { @() }
+    return @{ lines = $lines; text = $combined; exitCode = $proc.ExitCode }
   } catch {
     return @{ lines = @("$($_.Exception.Message)"); text = "$($_.Exception.Message)"; exitCode = 1 }
   } finally {
-    $ErrorActionPreference = $prev
+    if ($null -ne $proc) {
+      try { $proc.Dispose() } catch {}
+    }
   }
 }
 
@@ -186,24 +240,24 @@ function Extract-RepoSlug([string]$Raw) {
   return $null
 }
 
-function Get-TokenInfo {
+function Get-TokenInfo([switch]$SkipGhCli) {
   if (Test-Path $TokenFile) {
     $fTok = Normalize-Token (Get-Content -Raw -Path $TokenFile)
     if (-not [string]::IsNullOrWhiteSpace($fTok)) { return @{ token = $fTok; source = "saved token" } }
   }
   $t = Normalize-Token $env:GITHUB_TOKEN
   if (-not [string]::IsNullOrWhiteSpace($t)) { return @{ token = $t; source = "GITHUB_TOKEN env" } }
-  if (Get-Command gh -ErrorAction SilentlyContinue) {
+  if (-not $SkipGhCli -and (Get-Command gh -ErrorAction SilentlyContinue)) {
     try {
-      $r = Invoke-Native "gh" @("auth", "token"); $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
+      $r = Invoke-Native "gh" @("auth", "token") 4000; $ghTok = if ($r.exitCode -eq 0) { Normalize-Token $r.text } else { "" }
       if (-not [string]::IsNullOrWhiteSpace($ghTok)) { return @{ token = $ghTok; source = "gh CLI" } }
     } catch {}
   }
   return @{ token = ""; source = "" }
 }
 
-function Read-SavedToken {
-  return (Get-TokenInfo).token
+function Read-SavedToken([switch]$SkipGhCli) {
+  return (Get-TokenInfo -SkipGhCli:$SkipGhCli).token
 }
 
 function Save-TokenValue([string]$Raw) {
@@ -331,7 +385,7 @@ function Get-ConnectedAdbDevices([string]$Adb) {
   $list = New-Object System.Collections.Generic.List[hashtable]
   if (-not $Adb) { return $list }
   $rawItems = New-Object System.Collections.Generic.List[hashtable]
-  $lines = (Invoke-Native $Adb @("devices", "-l")).lines
+  $lines = (Invoke-Native $Adb @("devices", "-l") 8000).lines
   foreach ($l in $lines) {
     if ($l -match '^(\S+)\s+device\b(.*)$') {
       $serial = $matches[1]
@@ -339,7 +393,7 @@ function Get-ConnectedAdbDevices([string]$Adb) {
       $model = ""
       if ($meta -match 'model:(\S+)') { $model = ($matches[1] -replace '_', ' ') }
       $hwSerial = ""; $bootSerial = ""; $abi = ""
-      $propLines = (Invoke-Native $Adb @("-s", $serial, "shell", 'echo HW=$(getprop ro.serialno); echo BHW=$(getprop ro.boot.serialno); echo ABI=$(getprop ro.product.cpu.abi); echo MOD=$(getprop ro.product.model)')).lines
+      $propLines = (Invoke-Native $Adb @("-s", $serial, "shell", 'echo HW=$(getprop ro.serialno); echo BHW=$(getprop ro.boot.serialno); echo ABI=$(getprop ro.product.cpu.abi); echo MOD=$(getprop ro.product.model)') 6000).lines
       foreach ($pl in $propLines) {
         if ($pl -match '^HW=(.*)$') { $hwSerial = $matches[1].Trim() }
         elseif ($pl -match '^BHW=(.*)$') { $bootSerial = $matches[1].Trim() }
@@ -636,7 +690,7 @@ function Get-DevicePackageInfo([string]$Adb, [string]$Serial, [string]$Pkg) {
   if (-not $Adb -or -not $Serial -or -not $Pkg) { return $res }
   if ($Pkg -notmatch '^[A-Za-z0-9_.]+$') { return $res }
   $cmd = 'p=$(pm path ' + $Pkg + ' 2>/dev/null | sed -n ''s/^package://p'' | head -n 1); if [ -n "$p" ]; then echo INSTALLED=1; sha256sum "$p" 2>/dev/null; dumpsys package ' + $Pkg + ' 2>/dev/null | grep -m 1 ''versionCode=''; fi'
-  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", $cmd)).text
+  $out = (Invoke-Native $Adb @("-s", $Serial, "shell", $cmd) 8000).text
   if ($out -match 'INSTALLED=1') { $res.installed = $true }
   if ($out -match '([0-9a-fA-F]{64})\b') {
     $res.sha = $matches[1].ToLowerInvariant()
@@ -741,11 +795,12 @@ function Format-RunCompare([string]$InstalledRun, [string]$LatestRun, [string]$S
 }
 
 function Load-RepoList([string]$Token) {
-  $localCandidates = @(
-    $ReposFile,
-    (Join-Path $PSScriptRoot "repos.conf"),
-    (Join-Path $PSScriptRoot "..\repos.conf")
-  )
+  $baseScriptRoot = if ($PSScriptRoot) { $PSScriptRoot } elseif ($script:ScriptRootDir) { $script:ScriptRootDir } else { "" }
+  $localCandidates = @($ReposFile)
+  if ($baseScriptRoot) {
+    $localCandidates += (Join-Path $baseScriptRoot "repos.conf")
+    $localCandidates += (Join-Path $baseScriptRoot "..\repos.conf")
+  }
   if ($env:ARCHIVE_WATCHER_EXE_DIR) {
     $localCandidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "repos.conf")
     $localCandidates += (Join-Path $env:ARCHIVE_WATCHER_EXE_DIR "..\repos.conf")
@@ -1388,13 +1443,13 @@ function Install-BuildsToDevices {
       if ($OnProgress) { & $OnProgress "Installing $($item.repo) ($($item.run)) -> $($dev.model) ($step/$totalSteps)..." $step $totalSteps }
       # 1. Standard in-place overwrite (preserves all app data & token cache for both release and debug APKs).
       #    Do NOT pass -d initially because Android 10+ rejects -d on non-debuggable release APKs.
-      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath)
+      $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath) 120000
       $out = ($ir.text | Out-String).Trim()
       $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
       $overwrote = $false
       # 2. Only retry in-place with -d if Android reported a version downgrade (preserves data for debuggable APKs).
       if (-not $succeeded -and $out -match 'INSTALL_FAILED_VERSION_DOWNGRADE') {
-        $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath)
+        $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-d", "-t", $item.apkPath) 120000
         $out = ($ir.text | Out-String).Trim()
         $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
       }
@@ -1403,8 +1458,8 @@ function Install-BuildsToDevices {
         $pkgToReplace = if ($item.pkg) { $item.pkg } else { Read-ApkPackageName $item.apkPath }
         if ($pkgToReplace) {
           if ($OnProgress) { & $OnProgress "Reinstalling $($pkgToReplace) after conflict on $($dev.model)..." $step $totalSteps }
-          [void](Invoke-Native $Adb @("-s", $serial, "uninstall", $pkgToReplace))
-          $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath)
+          [void](Invoke-Native $Adb @("-s", $serial, "uninstall", $pkgToReplace) 20000)
+          $ir = Invoke-Native $Adb @("-s", $serial, "install", "-r", "-t", $item.apkPath) 120000
           $out = ($ir.text | Out-String).Trim()
           $succeeded = ($ir.exitCode -eq 0 -and $out -match '\bSuccess\b' -and $out -notmatch 'Failure\s*\[')
           if ($succeeded) { $overwrote = $true }
@@ -1500,7 +1555,10 @@ try {
 } catch {}
 
 $script:AdbPath = Find-Adb
-$script:Token = Read-SavedToken
+$script:Token = Read-SavedToken -SkipGhCli
+$script:ScriptRootDir = $PSScriptRoot
+$script:SuppressItemCheck = $false
+$script:ActiveBg = $null
 $script:Devices = New-Object System.Collections.Generic.List[hashtable]
 $script:InstalledDb = Load-JsonMap $InstalledDbFile
 $script:ArtifactCache = Load-JsonMap $ArtifactCacheFile
@@ -1705,8 +1763,156 @@ function Set-Status([string]$Text, [int]$Val = -1, [int]$Max = -1) {
   } elseif ($Val -eq 0) {
     $Progress.Value = 0
   }
-  [System.Windows.Forms.Application]::DoEvents()
 }
+
+$script:SharedHelperNames = @(
+  "Format-WinArg", "Invoke-Native", "Load-JsonMap", "Save-JsonMap",
+  "Load-BuildsState", "Save-BuildsState", "Normalize-Token", "Extract-RepoSlug",
+  "Get-TokenInfo", "Read-SavedToken", "Save-TokenValue", "Invoke-GitHubApi",
+  "Parse-ReposConf", "Format-ReposConf", "Find-Adb", "Get-ConnectedAdbDevices",
+  "Load-WinReposConfig", "Save-WinReposConfig", "Get-LocalWindowsDevice",
+  "Get-AllTargetDevices", "Get-FileSha256Lower", "Get-WinRepoInstallDir",
+  "Get-FolderExeDigest", "Score-Artifact", "Score-WinArtifact", "Pick-BestApk",
+  "Read-ApkPackageName", "Get-DevicePackageInfo", "Get-DeviceApkSha256",
+  "Get-KnownApkPackageForRepo", "Resolve-InstalledApkRun", "Resolve-InstalledWinRun",
+  "Format-RunCompare", "Load-RepoList", "Compare-BuildWithDevices",
+  "Compare-WinBuildWithDevice", "Sync-BuildsData", "Install-BuildsToDevices"
+)
+
+$script:BgTimer = New-Object System.Windows.Forms.Timer
+$script:BgTimer.Interval = 100
+
+function Stop-BgTask {
+  try { $script:BgTimer.Stop() } catch {}
+  $bg = $script:ActiveBg
+  $script:ActiveBg = $null
+  if ($null -ne $bg) {
+    try { if ($bg.ps) { $bg.ps.Stop() } } catch {}
+    try { if ($bg.ps) { $bg.ps.Dispose() } } catch {}
+    try { if ($bg.runspace) { $bg.runspace.Close() } } catch {}
+    try { if ($bg.runspace) { $bg.runspace.Dispose() } } catch {}
+  }
+}
+
+function Set-BusyUi([bool]$Busy) {
+  $BtnSync.Enabled = -not $Busy
+  $BtnRefreshDevs.Enabled = -not $Busy
+  $BtnRemoveDev.Enabled = -not $Busy
+  $BtnWinRepos.Enabled = -not $Busy
+  if ($Busy) {
+    $BtnInstallAll.Enabled = $false
+  } else {
+    Update-InstallAllButton
+  }
+}
+
+function Start-BgTask([string]$ScriptBody, [hashtable]$Params, [scriptblock]$OnComplete, $Context = $null) {
+  if ($null -ne $script:ActiveBg) {
+    Set-Status "Another task is already running - please wait."
+    return $false
+  }
+  $sync = [hashtable]::Synchronized(@{
+    msg = ""
+    val = -1
+    max = -1
+  })
+  $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+  foreach ($fnName in $script:SharedHelperNames) {
+    $fn = Get-Item "Function:\$fnName" -ErrorAction SilentlyContinue
+    if ($null -ne $fn) {
+      $entry = New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($fn.Name, $fn.Definition)
+      $iss.Commands.Add($entry)
+    }
+  }
+  $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+  $rs.ApartmentState = [System.Threading.ApartmentState]::MTA
+  $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+  $rs.Open()
+
+  $rs.SessionStateProxy.SetVariable("ConfigDir", $ConfigDir)
+  $rs.SessionStateProxy.SetVariable("CacheDir", $CacheDir)
+  $rs.SessionStateProxy.SetVariable("WinAppsDir", $WinAppsDir)
+  $rs.SessionStateProxy.SetVariable("OutDir", $OutDir)
+  $rs.SessionStateProxy.SetVariable("TokenFile", $TokenFile)
+  $rs.SessionStateProxy.SetVariable("ReposFile", $ReposFile)
+  $rs.SessionStateProxy.SetVariable("WinReposFile", $WinReposFile)
+  $rs.SessionStateProxy.SetVariable("HiddenDevicesFile", $HiddenDevicesFile)
+  $rs.SessionStateProxy.SetVariable("InstalledDbFile", $InstalledDbFile)
+  $rs.SessionStateProxy.SetVariable("ArtifactCacheFile", $ArtifactCacheFile)
+  $rs.SessionStateProxy.SetVariable("BuildsStateFile", $BuildsStateFile)
+  $rs.SessionStateProxy.SetVariable("WinDeviceSerial", $WinDeviceSerial)
+  $rs.SessionStateProxy.SetVariable("ScriptRootDir", $script:ScriptRootDir)
+  $hiddenClone = @{}
+  if ($script:HiddenDevices) { foreach ($k in $script:HiddenDevices.Keys) { $hiddenClone[$k] = $script:HiddenDevices[$k] } }
+  $rs.SessionStateProxy.SetVariable("HiddenDevices", $hiddenClone)
+  $rs.SessionStateProxy.SetVariable("BgProgress", $sync)
+  if ($Params) {
+    foreach ($k in $Params.Keys) {
+      $rs.SessionStateProxy.SetVariable($k, $Params[$k])
+    }
+  }
+
+  $ps = [System.Management.Automation.PowerShell]::Create()
+  $ps.Runspace = $rs
+  [void]$ps.AddScript($ScriptBody)
+  $handle = $ps.BeginInvoke()
+
+  $script:ActiveBg = @{
+    ps         = $ps
+    runspace   = $rs
+    handle     = $handle
+    sync       = $sync
+    onComplete = $OnComplete
+    context    = $Context
+    lastMsg    = ""
+  }
+  Set-BusyUi $true
+  $script:BgTimer.Start()
+  return $true
+}
+
+$script:BgTimer.Add_Tick({
+  $bg = $script:ActiveBg
+  if ($null -eq $bg) {
+    $script:BgTimer.Stop()
+    return
+  }
+  $msg = [string]$bg.sync.msg
+  $val = [int]$bg.sync.val
+  $max = [int]$bg.sync.max
+  if ($msg -and $msg -ne $bg.lastMsg) {
+    $bg.lastMsg = $msg
+    Set-Status $msg $val $max
+  } elseif ($max -gt 0 -and $val -ge 0) {
+    $Progress.Maximum = $max
+    $Progress.Value = [Math]::Min($val, $max)
+  }
+  if ($bg.handle.IsCompleted) {
+    $script:BgTimer.Stop()
+    $script:ActiveBg = $null
+    $result = $null
+    $errText = ""
+    try {
+      $output = $bg.ps.EndInvoke($bg.handle)
+      if ($output -and $output.Count -gt 0) {
+        $result = $output[$output.Count - 1]
+      }
+      if ($bg.ps.HadErrors -and $bg.ps.Streams.Error.Count -gt 0) {
+        $errText = [string]$bg.ps.Streams.Error[0].Exception.Message
+      }
+    } catch {
+      $errText = $_.Exception.Message
+    } finally {
+      try { $bg.ps.Dispose() } catch {}
+      try { $bg.runspace.Close() } catch {}
+      try { $bg.runspace.Dispose() } catch {}
+    }
+    Set-BusyUi $false
+    if ($bg.onComplete) {
+      & $bg.onComplete $result $errText $bg.context
+    }
+  }
+})
 
 function Get-CheckedDevices {
   $picked = New-Object System.Collections.Generic.List[hashtable]
@@ -1772,7 +1978,7 @@ function Render-Builds {
   Update-InstallAllButton
 }
 
-function Refresh-DeviceList {
+function Apply-DeviceList([string]$AdbPath, $NewDevices) {
   if ($null -eq $script:KnownDeviceSerials) { $script:KnownDeviceSerials = @{} }
   $prevChecked = @{}
   foreach ($d in @(Get-CheckedDevices)) {
@@ -1780,25 +1986,79 @@ function Refresh-DeviceList {
   }
   $firstLoad = ($DevList.Items.Count -eq 0)
 
-  $script:AdbPath = Find-Adb
-  $script:Devices = @(Get-AllTargetDevices -Adb $script:AdbPath)
-  $DevList.Items.Clear()
-  if ($script:Devices.Count -eq 0) {
-    $DevEmptyLabel.Text = "No devices available - click Delete Device with none selected to restore hidden devices."
-    $DevEmptyLabel.Visible = $true
-  } else {
-    $DevEmptyLabel.Visible = $false
-    for ($i = 0; $i -lt $script:Devices.Count; $i++) {
-      $d = $script:Devices[$i]
-      $isNewDevice = -not $script:KnownDeviceSerials.ContainsKey($d.serial)
-      $script:KnownDeviceSerials[$d.serial] = $true
-      $isChecked = if ($firstLoad -or $isNewDevice) { $true } else { $prevChecked.ContainsKey($d.serial) }
-      if ($Device -and $d.serial -eq $Device) { $isChecked = $true }
-      $itemLabel = if (-not [string]::IsNullOrWhiteSpace([string]$d.label)) { [string]$d.label } else { [string]$d.serial }
-      [void]$DevList.Items.Add($itemLabel, $isChecked)
-    }
+  $script:AdbPath = $AdbPath
+  $script:Devices = New-Object System.Collections.Generic.List[hashtable]
+  if ($NewDevices) {
+    foreach ($d in @($NewDevices)) { $script:Devices.Add($d) }
   }
-  Update-InstallAllButton
+  $script:SuppressItemCheck = $true
+  try {
+    $DevList.BeginUpdate()
+    $DevList.Items.Clear()
+    if ($script:Devices.Count -eq 0) {
+      $DevEmptyLabel.Text = "No devices available - click Delete Device with none selected to restore hidden devices."
+      $DevEmptyLabel.Visible = $true
+    } else {
+      $DevEmptyLabel.Visible = $false
+      for ($i = 0; $i -lt $script:Devices.Count; $i++) {
+        $d = $script:Devices[$i]
+        $isNewDevice = -not $script:KnownDeviceSerials.ContainsKey($d.serial)
+        $script:KnownDeviceSerials[$d.serial] = $true
+        $isChecked = if ($firstLoad -or $isNewDevice) { $true } else { $prevChecked.ContainsKey($d.serial) }
+        if ($Device -and $d.serial -eq $Device) { $isChecked = $true }
+        $itemLabel = if (-not [string]::IsNullOrWhiteSpace([string]$d.label)) { [string]$d.label } else { [string]$d.serial }
+        [void]$DevList.Items.Add($itemLabel, $isChecked)
+      }
+    }
+  } finally {
+    $DevList.EndUpdate()
+    $script:SuppressItemCheck = $false
+  }
+  Render-Builds
+}
+
+function Refresh-DeviceList {
+  $adb = Find-Adb
+  $devs = @(Get-AllTargetDevices -Adb $adb)
+  Apply-DeviceList -AdbPath $adb -NewDevices $devs
+}
+
+function Refresh-DeviceListAsync([switch]$ThenSyncIfToken, [switch]$ProbeGhCli) {
+  Set-Status "Scanning devices..."
+  $body = @'
+$ErrorActionPreference = "Stop"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+$adb = Find-Adb
+$devs = @(Get-AllTargetDevices -Adb $adb)
+$tok = $CurrentToken
+if (-not $tok -and $DoProbeGh) {
+  $tok = Read-SavedToken
+}
+return @{ adb = $adb; devices = $devs; token = $tok }
+'@
+  [void](Start-BgTask -ScriptBody $body -Params @{
+    CurrentToken = $script:Token
+    DoProbeGh    = [bool]$ProbeGhCli
+  } -Context @{
+    thenSync = [bool]$ThenSyncIfToken
+  } -OnComplete {
+    param($res, $err, $ctx)
+    if ($err) {
+      Set-Status "Device scan failed: $err"
+      return
+    }
+    if ($res) {
+      if (-not $script:Token -and $res.token) { $script:Token = [string]$res.token }
+      Apply-DeviceList -AdbPath ([string]$res.adb) -NewDevices $res.devices
+      Set-Status "Found $($script:Devices.Count) target device(s)."
+      $shouldSync = ($null -ne $ctx -and [bool]$ctx.thenSync)
+      if ($shouldSync -and $script:Token) {
+        Run-Sync
+      } elseif ($shouldSync -and $script:Builds.Count -eq 0) {
+        Set-Status "Click Settings to save your GitHub token, then Sync Builds."
+      }
+    }
+  })
 }
 
 function Show-WinReposDialog {
@@ -2174,33 +2434,82 @@ function Run-Sync {
     Show-SettingsDialog
     if ([string]::IsNullOrWhiteSpace($script:Token)) { return }
   }
-  $BtnSync.Enabled = $false
-  $BtnInstallAll.Enabled = $false
-  try {
-    Refresh-DeviceList
-    $checked = @(Get-CheckedDevices)
-    $loaded = Load-RepoList -Token $script:Token
-    $script:WinConfig = Load-WinReposConfig
-    $script:Repos = $loaded.repos
-    Set-Status "Loaded $($script:Repos.Count) repos from $($loaded.source)..." 0 1
-    $script:Builds = @(Sync-BuildsData -Token $script:Token -Repos $script:Repos -Adb $script:AdbPath -TargetDevices $checked -InstalledDb $script:InstalledDb -ArtifactCache $script:ArtifactCache -WinConfig $script:WinConfig -OnProgress {
-      param($msg, $cur, $tot)
-      Set-Status $msg $cur ([Math]::Max($tot, 1))
-    })
-    Save-BuildsState $script:Builds
-    Render-Builds
-    $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
-    $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
-    Set-Status "Synced $($script:Builds.Count) build item(s) | $sameN up to date | $outN ready to install" $Progress.Maximum $Progress.Maximum
-  } finally {
-    $BtnSync.Enabled = $true
-    Update-InstallAllButton
-  }
+  $checkedSerials = @(Get-CheckedDevices | ForEach-Object { [string]$_.serial })
+  $firstLoad = ($DevList.Items.Count -eq 0)
+  $instClone = @{}
+  if ($script:InstalledDb) { foreach ($k in $script:InstalledDb.Keys) { $instClone[$k] = $script:InstalledDb[$k] } }
+  $artClone = @{}
+  if ($script:ArtifactCache) { foreach ($k in $script:ArtifactCache.Keys) { $artClone[$k] = $script:ArtifactCache[$k] } }
+  $BgProgressInit = "Refreshing devices & syncing GitHub Actions builds..."
+  Set-Status $BgProgressInit 0 1
+
+  $body = @'
+$ErrorActionPreference = "Stop"
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$BgProgress.msg = "Refreshing target devices..."
+$adb = Find-Adb
+$devs = @(Get-AllTargetDevices -Adb $adb)
+$targetDevs = @()
+if ($FirstLoad -or $CheckedSerials.Count -eq 0) {
+  $targetDevs = $devs
+} else {
+  $sel = @{}
+  foreach ($s in $CheckedSerials) { $sel[$s] = $true }
+  $targetDevs = @($devs | Where-Object { $sel.ContainsKey([string]$_.serial) })
+}
+$BgProgress.msg = "Loading repository list..."
+$loaded = Load-RepoList -Token $Tok
+$winCfg = Load-WinReposConfig
+$BgProgress.msg = "Loaded $($loaded.repos.Count) repos from $($loaded.source)..."
+$builds = @(Sync-BuildsData -Token $Tok -Repos $loaded.repos -Adb $adb -TargetDevices $targetDevs -InstalledDb $InstDb -ArtifactCache $ArtCache -WinConfig $winCfg -OnProgress {
+  param($msg, $cur, $tot)
+  $BgProgress.msg = [string]$msg
+  $BgProgress.val = [int]$cur
+  $BgProgress.max = [Math]::Max([int]$tot, 1)
+})
+Save-BuildsState $builds
+return @{
+  adb      = $adb
+  devices  = $devs
+  repos    = $loaded.repos
+  winCfg   = $winCfg
+  builds   = $builds
+  instDb   = $InstDb
+  artCache = $ArtCache
+}
+'@
+  [void](Start-BgTask -ScriptBody $body -Params @{
+    Tok            = $script:Token
+    CheckedSerials = $checkedSerials
+    FirstLoad      = $firstLoad
+    InstDb         = $instClone
+    ArtCache       = $artClone
+  } -OnComplete {
+    param($res, $err)
+    if ($err) {
+      Set-Status "Sync failed: $err"
+      return
+    }
+    if ($res) {
+      $script:Repos = @($res.repos)
+      $script:WinConfig = $res.winCfg
+      $script:Builds = New-Object System.Collections.Generic.List[hashtable]
+      if ($res.builds) { foreach ($b in @($res.builds)) { $script:Builds.Add($b) } }
+      $script:InstalledDb = $res.instDb
+      $script:ArtifactCache = $res.artCache
+      Apply-DeviceList -AdbPath ([string]$res.adb) -NewDevices $res.devices
+      $outN = @($script:Builds | Where-Object { $_.status -eq "NEW" -or $_.status -eq "DIFF" }).Count
+      $sameN = @($script:Builds | Where-Object { $_.status -eq "SAME" }).Count
+      Set-Status "Synced $($script:Builds.Count) build item(s) | $sameN up to date | $outN ready to install" $Progress.Maximum $Progress.Maximum
+    }
+  })
 }
 
 $DevList.Add_ItemCheck({
+  if ($script:SuppressItemCheck) { return }
   $Form.BeginInvoke([Action]{
-    Render-Builds
+    if (-not $script:SuppressItemCheck) { Render-Builds }
   }) | Out-Null
 })
 
@@ -2216,8 +2525,7 @@ $BuildView.Add_DoubleClick({
 })
 
 $BtnRefreshDevs.Add_Click({
-  Refresh-DeviceList
-  Set-Status "Found $($script:Devices.Count) target device(s)."
+  Refresh-DeviceListAsync
 })
 
 $BtnWinRepos.Add_Click({ Show-WinReposDialog })
@@ -2228,10 +2536,15 @@ $BtnCheckAllDevs.Add_Click({
   for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
     if (-not $DevList.GetItemChecked($i)) { $anyUnchecked = $true; break }
   }
-  for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
-    $DevList.SetItemChecked($i, $anyUnchecked)
+  $script:SuppressItemCheck = $true
+  try {
+    for ($i = 0; $i -lt $DevList.Items.Count; $i++) {
+      $DevList.SetItemChecked($i, $anyUnchecked)
+    }
+  } finally {
+    $script:SuppressItemCheck = $false
   }
-  Update-InstallAllButton
+  Render-Builds
 })
 
 $BtnRemoveDev.Add_Click({
@@ -2245,8 +2558,7 @@ $BtnRemoveDev.Add_Click({
     if ($script:HiddenDevices.Count -gt 0) {
       $script:HiddenDevices = @{}
       Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
-      Refresh-DeviceList
-      Set-Status "Restored hidden devices. Found $($script:Devices.Count) target device(s)."
+      Refresh-DeviceListAsync
     } else {
       Set-Status "Select or check a device to delete/hide."
     }
@@ -2254,13 +2566,12 @@ $BtnRemoveDev.Add_Click({
   }
   foreach ($d in $targets) {
     if (-not $d.isWindows -and $script:AdbPath -and ($d.serial -match ':\d+$' -or $d.serial -match '_adb-tls-connect\._tcp')) {
-      [void](Invoke-Native $script:AdbPath @("disconnect", $d.serial))
+      [void](Invoke-Native $script:AdbPath @("disconnect", $d.serial) 5000)
     }
     $script:HiddenDevices[$d.serial] = $true
   }
   Save-JsonMap $HiddenDevicesFile $script:HiddenDevices
-  Refresh-DeviceList
-  Set-Status "Removed $($targets.Count) device(s). Click Delete Device with none selected to restore hidden devices."
+  Refresh-DeviceListAsync
 })
 
 $BtnPairDevice.Add_Click({ Show-PairDeviceDialog })
@@ -2279,57 +2590,80 @@ $BtnInstallAll.Add_Click({
     Set-Status "adb.exe not found - install Android SDK Platform Tools or check This PC for .exe updates."
     return
   }
-  $BtnInstallAll.Enabled = $false
-  $BtnSync.Enabled = $false
-  try {
-    $res = Install-BuildsToDevices -Adb $script:AdbPath -BuildItems $script:Builds -SelectedDevices $checked -InstalledDb $script:InstalledDb -OnProgress {
-      param($msg, $cur, $tot)
-      Set-Status $msg $cur ([Math]::Max($tot, 1))
-    }
-    foreach ($b in $script:Builds) {
-      if ($b.kind -ne "exe" -and $adbChecked.Count -gt 0 -and $b.status -ne "FAILED" -and ($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
-        $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -LatestRun $b.run -Adb $script:AdbPath -TargetDevices $adbChecked -InstalledDb $script:InstalledDb
-        $b.status = $cmp.status
-        $b.detail = $cmp.detail
-        $b.installedRun = $cmp.installedRun
-      }
-    }
-    Save-BuildsState $script:Builds
-    Render-Builds
-    $summary = "Install All complete | $($res.ok) succeeded, $($res.failed) failed across $($checked.Count) device(s)."
-    if ($res.firstError) { $summary = "$summary $($res.firstError)" }
-    Set-Status $summary $Progress.Maximum $Progress.Maximum
-  } finally {
-    $BtnSync.Enabled = $true
-    Update-InstallAllButton
+  $buildsSnapshot = @($script:Builds | ForEach-Object { $_.Clone() })
+  $instClone = @{}
+  if ($script:InstalledDb) { foreach ($k in $script:InstalledDb.Keys) { $instClone[$k] = $script:InstalledDb[$k] } }
+  Set-Status "Starting install across $($checked.Count) device(s)..." 0 1
+
+  $body = @'
+$ErrorActionPreference = "Stop"
+$res = Install-BuildsToDevices -Adb $AdbPath -BuildItems $Builds -SelectedDevices $CheckedDevs -InstalledDb $InstDb -OnProgress {
+  param($msg, $cur, $tot)
+  $BgProgress.msg = [string]$msg
+  $BgProgress.val = [int]$cur
+  $BgProgress.max = [Math]::Max([int]$tot, 1)
+}
+$adbChecked = @($CheckedDevs | Where-Object { -not $_.isWindows })
+foreach ($b in $Builds) {
+  if ($b.kind -ne "exe" -and $adbChecked.Count -gt 0 -and $b.status -ne "FAILED" -and ($b.status -eq "NEW" -or $b.status -eq "DIFF") -and $b.apkPath) {
+    $cmp = Compare-BuildWithDevices -Repo $b.repo -Pkg $b.pkg -ApkSha $b.sha -LatestRun $b.run -Adb $AdbPath -TargetDevices $adbChecked -InstalledDb $InstDb
+    $b.status = $cmp.status
+    $b.detail = $cmp.detail
+    $b.installedRun = $cmp.installedRun
   }
+}
+Save-BuildsState $Builds
+return @{
+  res    = $res
+  builds = $Builds
+  instDb = $InstDb
+  count  = $CheckedDevs.Count
+}
+'@
+  [void](Start-BgTask -ScriptBody $body -Params @{
+    AdbPath     = $script:AdbPath
+    Builds      = $buildsSnapshot
+    CheckedDevs = $checked
+    InstDb      = $instClone
+  } -OnComplete {
+    param($data, $err)
+    if ($err) {
+      Set-Status "Install failed: $err"
+      return
+    }
+    if ($data) {
+      $script:Builds = New-Object System.Collections.Generic.List[hashtable]
+      if ($data.builds) { foreach ($b in @($data.builds)) { $script:Builds.Add($b) } }
+      $script:InstalledDb = $data.instDb
+      Render-Builds
+      $summary = "Install All complete | $($data.res.ok) succeeded, $($data.res.failed) failed across $($data.count) device(s)."
+      if ($data.res.firstError) { $summary = "$summary $($data.res.firstError)" }
+      Set-Status $summary $Progress.Maximum $Progress.Maximum
+    }
+  })
 })
 
 $Form.Add_Shown({
   $Form.BeginInvoke([Action]{
-    Refresh-DeviceList
     if ($script:Builds.Count -gt 0) {
       Render-Builds
       $savedNote = if ($script:SavedBuildsAt) { " from $($script:SavedBuildsAt)" } else { "" }
-      Set-Status "Restored $($script:Builds.Count) saved build(s)$savedNote."
+      Set-Status "Restored $($script:Builds.Count) saved build(s)$savedNote. Scanning devices..."
+    } else {
+      Set-Status "Scanning devices..."
     }
-    if ($script:Token) {
-      Set-Status "Auto-syncing GitHub Actions builds..."
-      [System.Windows.Forms.Application]::DoEvents()
-      try {
-        Run-Sync
-      } catch {
-        Set-Status "Sync failed: $($_.Exception.Message)"
-      }
-    } elseif ($script:Builds.Count -eq 0) {
-      Set-Status "Click Settings to save your GitHub token, then Sync Builds."
-    }
+    Refresh-DeviceListAsync -ThenSyncIfToken -ProbeGhCli
   }) | Out-Null
+})
+
+$Form.Add_FormClosing({
+  Stop-BgTask
 })
 
 try {
   [void]$Form.ShowDialog()
 } finally {
+  Stop-BgTask
   if ($script:SingleInstanceMutex -and $script:OwnsMutex) {
     try { $script:SingleInstanceMutex.ReleaseMutex() } catch {}
     try { $script:SingleInstanceMutex.Dispose() } catch {}
