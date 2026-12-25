@@ -3,8 +3,6 @@ package com.example.widget
 import android.content.Context
 import android.content.Intent
 import android.util.Base64
-import androidx.core.content.FileProvider
-import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -25,7 +23,6 @@ object SharedRepoSync {
   private const val KEY_SYNC_PATH = "shared_sync_path"
   private const val KEY_SYNC_UPDATED_AT = "shared_sync_updated_at"
   private const val USER_AGENT = "GitHubAssistant-Android/1.0"
-  private const val WINDOWS_SCRIPT_ASSET = "Windows-APK-Manager.ps1"
 
   fun loadConfig(context: Context): SharedSyncConfig {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,7 +64,7 @@ object SharedRepoSync {
     val clean = repos.mapNotNull { WidgetSyncEngine.extractRepoSlug(it) }.distinctBy { it.lowercase() }
     return buildString {
       appendLine("# Shared Archive Watcher repository list")
-      appendLine("# Used by Android (Archive Watcher), Windows (Windows-APK-Manager.ps1), and Termux")
+      appendLine("# Used by Android (Archive Watcher) and Termux")
       clean.forEach { appendLine(it) }
     }
   }
@@ -220,27 +217,5 @@ object SharedRepoSync {
         putExtra(Intent.EXTRA_TEXT, text)
       }
     context.startActivity(Intent.createChooser(intent, "Export shared repos.conf"))
-  }
-
-  fun shareWindowsCompanionScript(context: Context): Result<Unit> = runCatching {
-    val outFile = File(context.cacheDir, "Windows-APK-Manager.ps1")
-    context.assets.open(WINDOWS_SCRIPT_ASSET).use { input ->
-      outFile.outputStream().use { output -> input.copyTo(output) }
-    }
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
-    val intent =
-      Intent(Intent.ACTION_SEND).apply {
-        type = "text/plain"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        putExtra(Intent.EXTRA_SUBJECT, "Windows-APK-Manager.ps1")
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-    val chooser =
-      Intent.createChooser(intent, "Share Windows APK Manager script").apply {
-        if (context !is android.app.Activity) {
-          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-      }
-    context.startActivity(chooser)
   }
 }

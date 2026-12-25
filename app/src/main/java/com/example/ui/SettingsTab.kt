@@ -33,7 +33,6 @@ import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Key
-import androidx.compose.material.icons.outlined.LaptopWindows
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -105,7 +104,6 @@ fun SettingsTab(
   onClearUsedZips: () -> Unit,
   onImportReposConf: (Uri) -> Unit,
   onExportReposConf: () -> Unit,
-  onShareWindowsScript: () -> Unit,
   onMessage: (String) -> Unit,
 ) {
   val context = LocalContext.current
@@ -308,7 +306,7 @@ fun SettingsTab(
       }
     }
 
-    // Shared Repo Sync & Windows Companion Card
+    // Shared Repo Sync Card
     item {
       Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -322,19 +320,19 @@ fun SettingsTab(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Icon(
-              imageVector = Icons.Outlined.LaptopWindows,
+              imageVector = Icons.Outlined.FolderOpen,
               contentDescription = null,
               tint = MaterialTheme.colorScheme.primary,
               modifier = Modifier.size(20.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Repos Config & Windows",
+                text = "Repos Config",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
-                text = "Import or export repos.conf for Archive Watcher, Windows, and Termux.",
+                text = "Import or export repos.conf for Archive Watcher and Termux.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -358,15 +356,6 @@ fun SettingsTab(
               Spacer(modifier = Modifier.width(6.dp))
               Text("Export", maxLines = 1)
             }
-          }
-
-          OutlinedButton(
-            onClick = onShareWindowsScript,
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("share_windows_script_button"),
-          ) {
-            Icon(Icons.Outlined.LaptopWindows, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Share Windows-APK-Manager.ps1", maxLines = 1)
           }
 
           Row(

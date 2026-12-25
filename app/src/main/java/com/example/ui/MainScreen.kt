@@ -218,7 +218,6 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onClearUsedZips = viewModel::clearUsedZips,
             onImportReposConf = viewModel::importReposConf,
             onExportReposConf = viewModel::exportReposConf,
-            onShareWindowsScript = viewModel::shareWindowsScript,
             onMessage = viewModel::emitMessage,
           )
       }

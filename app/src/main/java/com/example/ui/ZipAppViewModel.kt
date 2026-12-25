@@ -781,14 +781,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun shareWindowsScript() {
-    viewModelScope.launch(Dispatchers.IO) {
-      SharedRepoSync.shareWindowsCompanionScript(appCtx).onFailure { err ->
-        emitMessage("Could not share Windows script: ${err.message}")
-      }
-    }
-  }
-
   fun onAppForegrounded() {
     reloadState()
   }

@@ -23,8 +23,6 @@ Builds:
       - apt-get update
       - apt-get install -y openjdk-21-jdk-headless
     prebuild: rm -f ../debug.keystore ../debug.keystore.base64
-    scandelete:
-      - windows
 
 AutoUpdateMode: Version v%v
 UpdateCheckMode: Tags ^v[0-9]+\.[0-9]+\.[0-9]+$
