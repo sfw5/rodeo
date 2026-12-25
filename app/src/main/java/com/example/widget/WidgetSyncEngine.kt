@@ -1723,13 +1723,15 @@ object WidgetSyncEngine {
             }
           WidgetSnapshot(
             repos = sortReposForProductivity(items),
-            isSyncing = root.optBoolean("isSyncing", false),
+            isSyncing = root.optBoolean("isSyncing", false) && syncMutex.isLocked,
             updatedAt = root.optLong("updatedAt", 0L),
             lastError = root.optString("lastError").takeIf { it.isNotBlank() },
           )
         }.getOrDefault(WidgetSnapshot(repos = cfg.trackedRepos.map { RepoWidgetItem(repoSlug = it) }))
       }
-    _liveSnapshot.value = loaded
+    if (_liveSnapshot.value.updatedAt == 0L && _liveSnapshot.value.repos.isEmpty()) {
+      _liveSnapshot.value = loaded
+    }
     return loaded
   }
 

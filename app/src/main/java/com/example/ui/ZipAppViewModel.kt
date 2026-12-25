@@ -20,6 +20,7 @@ import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -105,23 +106,29 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   val openSettingsTabEvents: SharedFlow<Unit> = _openSettingsTabEvents.asSharedFlow()
 
   private var monitorJob: Job? = null
+  private var activeSyncJob: Job? = null
   private var termuxEventJob: Job? = null
   private var widgetSnapshotJob: Job? = null
   private var widgetEventJob: Job? = null
+  private val activeSyncCount = AtomicInteger(0)
+  @Volatile private var lastAutoSyncAtMs: Long = 0L
 
   init {
     startWidgetSnapshotListener()
     startWidgetEventListener()
     startTermuxEventListener()
-    viewModelScope.launch(Dispatchers.IO) {
-      val config = WidgetSyncEngine.loadConfig(appCtx)
-      WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
-      reloadState()
-      if (config.autoWatchEnabled) {
-        _uiState.update { it.copy(isMonitorRunning = true) }
-        startMonitor()
-      }
-      refreshBuilds()
+    startSyncJob(
+      emitReadyToast = true,
+      loadLocalStateFirst = true,
+      ensureMonitorStarted = true,
+    )
+  }
+
+  private fun preserveSyncingFlag(snapshot: WidgetSnapshot): WidgetSnapshot {
+    return if (activeSyncCount.get() > 0 && !snapshot.isSyncing) {
+      snapshot.copy(isSyncing = true)
+    } else {
+      snapshot
     }
   }
 
@@ -131,48 +138,43 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun reloadState() {
-    viewModelScope.launch(Dispatchers.IO) {
-      ZipExtractionEngine(appCtx).cleanExpiredCaches()
-      val config = WidgetSyncEngine.loadConfig(appCtx)
-      val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx, clearOnUnverified = false)
-      val snapshot = WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
-      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
-      val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
-      val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
-      val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
-      val zips = ZipExtractionEngine(appCtx).listUsedZips()
-      val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
+  private suspend fun loadLocalStateIntoUi() {
+    ZipExtractionEngine(appCtx).cleanExpiredCaches()
+    val config = WidgetSyncEngine.loadConfig(appCtx)
+    val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx, clearOnUnverified = false)
+    val snapshot = preserveSyncingFlag(WidgetSyncEngine.reconcileWithDevicePackages(appCtx))
+    val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
+    val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
+    val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+    val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
+    val zips = ZipExtractionEngine(appCtx).listUsedZips()
+    val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
 
-      _uiState.update {
-        it.copy(
-          widgetConfig = config,
-          widgetSnapshot = snapshot,
-          exportFolderConfig = exportCfg,
-          termuxConfig = termuxCfg,
-          termuxRecentJobs = recentJobs,
-          queuedTermuxBuildCount = queuedCount,
-          usedZips = zips,
-          canInstallPackages = canInstall,
-          lastInstallConfirmation = lastConfirm ?: it.lastInstallConfirmation,
-        )
-      }
+    _uiState.update {
+      it.copy(
+        widgetConfig = config,
+        widgetSnapshot = snapshot,
+        exportFolderConfig = exportCfg,
+        termuxConfig = termuxCfg,
+        termuxRecentJobs = recentJobs,
+        queuedTermuxBuildCount = queuedCount,
+        usedZips = zips,
+        canInstallPackages = canInstall,
+        lastInstallConfirmation = lastConfirm ?: it.lastInstallConfirmation,
+      )
     }
   }
 
-  private suspend fun performSyncAndSweep(
-    forceSync: Boolean,
-    minIntervalMs: Long = 0L,
-    emitReadyToast: Boolean = false,
-  ) {
+  fun reloadState() {
+    viewModelScope.launch(Dispatchers.IO) {
+      loadLocalStateIntoUi()
+    }
+  }
+
+  private suspend fun runSyncAndSweepLocked(emitReadyToast: Boolean) {
     try {
       val config = WidgetSyncEngine.loadConfig(appCtx)
-      val snapshot =
-        if (forceSync) {
-          WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
-        } else {
-          WidgetSyncEngine.syncIfStale(appCtx, minIntervalMs = minIntervalMs)
-        }
+      val snapshot = WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
       runCatching { ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls() }
       val exportSweep = runCatching { ExportBuildPipeline.runFullExportSweep(appCtx) }.getOrNull()
       val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
@@ -182,7 +184,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       _uiState.update {
         it.copy(
           widgetConfig = config,
-          widgetSnapshot = snapshot,
+          widgetSnapshot = snapshot.copy(isSyncing = false),
           termuxRecentJobs = recentJobs,
           queuedTermuxBuildCount = queuedCount,
           usedZips = zips,
@@ -208,12 +210,51 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun refreshBuilds() {
-    viewModelScope.launch(Dispatchers.IO) {
-      _uiState.update {
-        it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true))
+  private fun startSyncJob(
+    emitReadyToast: Boolean,
+    loadLocalStateFirst: Boolean = false,
+    ensureMonitorStarted: Boolean = false,
+  ): Boolean {
+    if (!activeSyncCount.compareAndSet(0, 1)) return false
+    lastAutoSyncAtMs = System.currentTimeMillis()
+    _uiState.update {
+      it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true))
+    }
+    activeSyncJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        try {
+          if (loadLocalStateFirst) {
+            runCatching { loadLocalStateIntoUi() }
+          }
+          if (ensureMonitorStarted) {
+            val config = WidgetSyncEngine.loadConfig(appCtx)
+            WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
+            if (config.autoWatchEnabled && monitorJob?.isActive != true) {
+              startMonitor()
+            }
+          }
+          runSyncAndSweepLocked(emitReadyToast = emitReadyToast)
+        } finally {
+          lastAutoSyncAtMs = System.currentTimeMillis()
+          activeSyncCount.set(0)
+          _uiState.update {
+            if (it.widgetSnapshot.isSyncing) {
+              it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = false))
+            } else {
+              it
+            }
+          }
+        }
       }
-      performSyncAndSweep(forceSync = true, emitReadyToast = true)
+    return true
+  }
+
+  fun refreshBuilds() {
+    if (!startSyncJob(emitReadyToast = true)) {
+      viewModelScope.launch(Dispatchers.IO) {
+        activeSyncJob?.join()
+        startSyncJob(emitReadyToast = true)
+      }
     }
   }
 
@@ -693,7 +734,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isMonitorRunning = false) }
             break
           }
-          performSyncAndSweep(forceSync = true, emitReadyToast = false)
+          startSyncJob(emitReadyToast = false)
+          activeSyncJob?.join()
         }
       }
   }
@@ -880,16 +922,23 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun onAppForegrounded() {
-    reloadState()
-    viewModelScope.launch(Dispatchers.IO) {
-      val config = WidgetSyncEngine.loadConfig(appCtx)
-      WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
-      if (config.autoWatchEnabled) {
-        if (monitorJob?.isActive != true) {
+    val elapsedSinceSyncMs = System.currentTimeMillis() - lastAutoSyncAtMs
+    val shouldSyncNow =
+      activeSyncCount.get() == 0 && (lastAutoSyncAtMs == 0L || elapsedSinceSyncMs >= 3_000L)
+    if (shouldSyncNow) {
+      startSyncJob(
+        emitReadyToast = false,
+        loadLocalStateFirst = true,
+        ensureMonitorStarted = true,
+      )
+    } else {
+      reloadState()
+      viewModelScope.launch(Dispatchers.IO) {
+        val config = WidgetSyncEngine.loadConfig(appCtx)
+        WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
+        if (config.autoWatchEnabled && monitorJob?.isActive != true) {
           startMonitor()
         }
-        val minIntervalMs = (config.pollIntervalSeconds.coerceIn(15, 300) * 1000L).coerceAtMost(30_000L)
-        performSyncAndSweep(forceSync = false, minIntervalMs = minIntervalMs, emitReadyToast = false)
       }
     }
   }
@@ -961,7 +1010,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       viewModelScope.launch(Dispatchers.IO) {
         WidgetSyncEngine.liveSnapshot.collect { snap ->
           if (snap.updatedAt == 0L && snap.repos.isEmpty()) return@collect
-          _uiState.update { it.copy(widgetSnapshot = snap) }
+          _uiState.update { it.copy(widgetSnapshot = preserveSyncingFlag(snap)) }
         }
       }
   }
