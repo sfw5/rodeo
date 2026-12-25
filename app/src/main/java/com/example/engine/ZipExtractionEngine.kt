@@ -465,9 +465,95 @@ class ZipExtractionEngine(private val context: Context) {
     removed
   }
 
+  /**
+   * Immediately removes staged/cached Export APKs, matching Termux recent job entries, and direct
+   * ArchiveWatcher_Built APKs that predate the currently installed version of the same package.
+   * Never removes active GitHub-staged APKs or exports for apps that aren't installed yet.
+   */
+  suspend fun cleanExportsPredatingInstalls(): Int = withContext(Dispatchers.IO) {
+    var removed = 0
+    val githubStagedPaths =
+      runCatching {
+        com.example.widget.WidgetSyncEngine.loadSnapshot(context).repos
+          .mapNotNull { it.stagedApkPath.takeIf { p -> p.isNotBlank() } }
+          .map { runCatching { File(it).canonicalPath }.getOrDefault(it) }
+          .toSet()
+      }.getOrDefault(emptySet())
+
+    val deletedPaths = mutableSetOf<String>()
+
+    // 1. Clean internal staged export APKs in apks/
+    val apksDir = getCentralOutputDir()
+    apksDir.listFiles()?.forEach { file ->
+      if (!file.isFile || !file.name.lowercase(Locale.US).endsWith(".apk")) return@forEach
+      val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+      val lower = file.name.lowercase(Locale.US)
+      val isExportFile =
+        lower.startsWith("export_") ||
+          lower.startsWith("termux_") ||
+          lower.startsWith("picked_") ||
+          canon !in githubStagedPaths
+      if (isExportFile && ApkPackageInstaller.doesExportApkPredateInstall(context, file)) {
+        if (file.delete()) {
+          deletedPaths.add(canon)
+          removed++
+        }
+      }
+    }
+
+    // 2. Clean stale Termux build job entries whose built APK predates the current install
+    runCatching {
+      TermuxApkBuilder.loadRecentJobs(context).forEach { job ->
+        val apkPath = job.builtApkPath
+        if (apkPath.isBlank()) return@forEach
+        val apkFile = File(apkPath)
+        val canon = runCatching { apkFile.canonicalPath }.getOrDefault(apkFile.absolutePath)
+        val wasDeleted = canon in deletedPaths
+        val predates =
+          if (apkFile.exists() && apkFile.isFile) {
+            val refTime = apkFile.lastModified().takeIf { it > 0L } ?: job.triggeredAtMs
+            ApkPackageInstaller.doesExportApkPredateInstall(context, apkFile, refTime)
+          } else {
+            false
+          }
+        if (wasDeleted || predates) {
+          if (apkFile.exists() && apkFile.isFile) {
+            if (apkFile.delete()) removed++
+          }
+          TermuxApkBuilder.clearJob(context, job.id)
+        }
+      }
+    }
+
+    // 3. Clean direct ArchiveWatcher_Built APKs if All-Files access is granted
+    if (ExportFolderWatcher.hasDownloadsFileAccess()) {
+      runCatching {
+        val exportCfg = ExportFolderWatcher.loadConfig(context)
+        val targetBaseDir = File(TermuxApkBuilder.resolveExportTargetDir(exportCfg.treeUri))
+        val builtDir = File(targetBaseDir, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+        @Suppress("DEPRECATION")
+        val downloadRoot = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+        val legacyBuilt = downloadRoot?.let { File(it, TermuxApkBuilder.BUILT_APK_SUBFOLDER) }
+        val dirs =
+          listOfNotNull(builtDir, legacyBuilt)
+            .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        dirs.forEach { dir ->
+          if (!dir.exists() || !dir.isDirectory) return@forEach
+          dir.listFiles()?.forEach { file ->
+            if (!file.isFile || !file.name.lowercase(Locale.US).endsWith(".apk")) return@forEach
+            if (ApkPackageInstaller.doesExportApkPredateInstall(context, file)) {
+              if (file.delete()) removed++
+            }
+          }
+        }
+      }
+    }
+    removed
+  }
+
   suspend fun cleanExpiredCaches(maxAgeMs: Long = 7L * 24L * 60L * 60L * 1000L): Int = withContext(Dispatchers.IO) {
     val now = System.currentTimeMillis()
-    var removed = 0
+    var removed = cleanExportsPredatingInstalls()
     val usedDir = getUsedZipsDir()
     usedDir.listFiles()?.forEach { file ->
       if (file.isFile && (now - file.lastModified() > maxAgeMs)) {

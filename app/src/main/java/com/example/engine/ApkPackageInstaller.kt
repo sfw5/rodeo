@@ -675,6 +675,43 @@ object ApkPackageInstaller {
     }
   }
 
+  /**
+   * Returns true when an exported APK predates the currently installed copy of the same package:
+   * - strictly older versionCode than what is installed, OR
+   * - same (or missing) versionCode with an export timestamp earlier than the installed app's lastUpdateTime.
+   * Returns false when the package is not installed or when the export is strictly newer.
+   */
+  fun doesExportPredateInstall(
+    installed: InstalledAppInfo?,
+    apkVersionCode: Long,
+    exportTimestampMs: Long,
+  ): Boolean {
+    if (installed == null) return false
+    if (apkVersionCode > 0L && installed.versionCode > 0L) {
+      if (apkVersionCode < installed.versionCode) return true
+      if (apkVersionCode > installed.versionCode) return false
+    }
+    if (exportTimestampMs > 0L && installed.lastUpdateTime > 0L) {
+      return exportTimestampMs < installed.lastUpdateTime
+    }
+    return false
+  }
+
+  fun doesExportApkPredateInstall(
+    context: Context,
+    apkFile: File,
+    exportTimestampMs: Long = apkFile.lastModified(),
+  ): Boolean {
+    if (!apkFile.exists() || !apkFile.isFile) return false
+    val pkgInfo = inspectApkPackage(context, apkFile) ?: return false
+    val installed = getInstalledAppInfo(context, pkgInfo.packageName) ?: return false
+    return doesExportPredateInstall(
+      installed = installed,
+      apkVersionCode = pkgInfo.versionCode,
+      exportTimestampMs = exportTimestampMs,
+    )
+  }
+
   fun buildInstallerViewIntent(
     context: Context,
     apkFile: File,

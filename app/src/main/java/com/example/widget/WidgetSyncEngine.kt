@@ -1572,19 +1572,25 @@ object WidgetSyncEngine {
       .commit()
   }
 
-  suspend fun verifyPendingInstall(context: Context): InstallConfirmation? = withContext(Dispatchers.IO) {
+  suspend fun verifyPendingInstall(
+    context: Context,
+    clearOnUnverified: Boolean = true,
+  ): InstallConfirmation? = withContext(Dispatchers.IO) {
     pendingInstallMutex.withLock {
       val appCtx = context.applicationContext
       val pending = loadPendingInstall(appCtx) ?: return@withLock null
-      clearPendingInstall(appCtx)
+      val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..120_000L
+      if (clearOnUnverified || !isRecent) {
+        clearPendingInstall(appCtx)
+      }
 
       var installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
       var shaMatches = false
       var freshUpdate = false
       var versionMatchAfterStart = false
-      val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..120_000L
+      val maxAttempts = if (clearOnUnverified) 5 else 1
       var attempts = 0
-      while (attempts < 5) {
+      while (attempts < maxAttempts) {
         shaMatches =
           installed != null &&
             pending.expectedSha256.isNotBlank() &&
@@ -1602,13 +1608,14 @@ object WidgetSyncEngine {
         if (installed != null && (shaMatches || freshUpdate || versionMatchAfterStart)) break
         if (!isRecent) break
         attempts++
-        if (attempts < 5) {
+        if (attempts < maxAttempts) {
           delay(200L)
           installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
         }
       }
 
       if (installed != null && (shaMatches || freshUpdate || versionMatchAfterStart)) {
+        clearPendingInstall(appCtx)
         val wasUpdate = pending.prevLastUpdateTime > 0L || pending.isReinstall
         val confirmedAt = installed.lastUpdateTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         val liveSha = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 }
@@ -1716,6 +1723,8 @@ object WidgetSyncEngine {
           ),
         )
         confirmation
+      } else if (!clearOnUnverified && isRecent) {
+        null
       } else {
         val msg =
           if (installed != null && pending.expectedSha256.isNotBlank() && !installed.apkSha256.isNullOrBlank()) {
@@ -2757,8 +2766,14 @@ object WidgetSyncEngine {
     var changed = false
     val updatedRepos =
       snap.repos.map { item ->
-        val devStatus = resolveDeviceInstalledRun(appCtx, item.repoSlug, item.apkPackageName)
-        val resolvedPkgHint = item.apkPackageName.ifBlank { devStatus.packageName }
+        val stagedFileForHint =
+          item.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+        val initialPkgHint =
+          item.apkPackageName.ifBlank {
+            stagedFileForHint?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }.orEmpty()
+          }
+        val devStatus = resolveDeviceInstalledRun(appCtx, item.repoSlug, initialPkgHint)
+        val resolvedPkgHint = initialPkgHint.ifBlank { devStatus.packageName }
         // Never let an older installed package overwrite an active or failed build
         if (item.stage != WidgetRepoStage.STAGED && item.stage != WidgetRepoStage.INSTALLED) {
           if (item.stage == WidgetRepoStage.READY) {
@@ -2883,6 +2898,7 @@ object WidgetSyncEngine {
                   installedVersionCode = devStatus.versionCode.takeIf { it > 0L } ?: item.apkVersionCode,
                   installedVersionName = devStatus.versionName.ifBlank { item.apkVersionName },
                   installedApkSha256 = devStatus.apkSha256.ifBlank { item.apkSha256 },
+                  installedVia = devStatus.installedVia.takeIf { it != InstallSource.UNKNOWN } ?: item.installedVia,
                 )
               if (nextItem != item) changed = true
               nextItem
@@ -3017,7 +3033,19 @@ object WidgetSyncEngine {
           ) {
             WidgetNotificationHelper.showInstalledNotification(appCtx, installedPkgHint, matched.repoSlug)
           }
-          _events.tryEmit(AssistantEvent.PackageInstalled(matched.repoSlug, installedPkgHint))
+          _events.tryEmit(
+            AssistantEvent.PackageInstalled(
+              repoSlug = matched.repoSlug,
+              packageName = installedPkgHint,
+              runNumber = matched.installedRunNumber.takeIf { it > 0 } ?: matched.runNumber,
+              versionName = matched.installedVersionName.ifBlank { matched.apkVersionName },
+              isUpdate = matched.isInstalledOnDevice,
+              installedVia = matched.installedVia,
+              apkFileName = matched.assetName,
+              apkSha256 = matched.installedApkSha256.ifBlank { matched.apkSha256 },
+              versionCode = matched.installedVersionCode.takeIf { it > 0L } ?: matched.apkVersionCode,
+            ),
+          )
         }
       }
       updatedSnap

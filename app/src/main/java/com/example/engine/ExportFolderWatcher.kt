@@ -463,6 +463,13 @@ object ExportFolderWatcher {
         val pkgInfo = ApkPackageInstaller.inspectApkPackage(appCtx, stagedApk) ?: continue
         markZipProcessed(appCtx, builtFp)
         val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
+        val installedInfo = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName)
+        val predatesInstall =
+          ApkPackageInstaller.doesExportPredateInstall(
+            installed = installedInfo,
+            apkVersionCode = pkgInfo.versionCode,
+            exportTimestampMs = builtEntry.lastModified.takeIf { it > 0L } ?: stagedApk.lastModified(),
+          )
         val alreadyInstalled =
           ApkPackageInstaller.isStagedApkCurrentlyInstalled(
             context = appCtx,
@@ -472,10 +479,14 @@ object ExportFolderWatcher {
             stagedApkSha256 = apkSha,
             stagedApkFile = stagedApk,
           )
-        if (alreadyInstalled) {
+        if (predatesInstall) {
+          stagedApk.delete()
+          runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, builtEntry.docUri) }
+          alreadyInstalledCount++
+        } else if (alreadyInstalled) {
+          stagedApk.delete()
           alreadyInstalledCount++
         } else {
-          val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName) != null
           readyList.add(
             ExportedApkCandidate(
               zipName = builtEntry.displayName,
@@ -483,7 +494,7 @@ object ExportFolderWatcher {
               packageName = pkgInfo.packageName,
               versionName = pkgInfo.versionName,
               versionCode = pkgInfo.versionCode,
-              isUpdate = installedOnDevice,
+              isUpdate = installedInfo != null,
               movedToDest = false,
             ),
           )
@@ -611,6 +622,13 @@ object ExportFolderWatcher {
         }
 
         val apkSha = ApkPackageInstaller.computeFileSha256(bestApk).orEmpty()
+        val installedInfo = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName)
+        val predatesInstall =
+          ApkPackageInstaller.doesExportPredateInstall(
+            installed = installedInfo,
+            apkVersionCode = pkgInfo.versionCode,
+            exportTimestampMs = entry.lastModified,
+          )
         val alreadyInstalled =
           ApkPackageInstaller.isStagedApkCurrentlyInstalled(
             context = appCtx,
@@ -620,10 +638,14 @@ object ExportFolderWatcher {
             stagedApkSha256 = apkSha,
             stagedApkFile = bestApk,
           )
-        if (alreadyInstalled) {
+        if (predatesInstall) {
+          extracted.extractedApkPaths.forEach { File(it).delete() }
+          extracted.usedZipPath?.let { File(it).delete() }
+          alreadyInstalledCount++
+        } else if (alreadyInstalled) {
+          extracted.extractedApkPaths.forEach { File(it).delete() }
           alreadyInstalledCount++
         } else {
-          val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(appCtx, pkgInfo.packageName) != null
           readyList.add(
             ExportedApkCandidate(
               zipName = entry.displayName,
@@ -631,7 +653,7 @@ object ExportFolderWatcher {
               packageName = pkgInfo.packageName,
               versionName = pkgInfo.versionName,
               versionCode = pkgInfo.versionCode,
-              isUpdate = installedOnDevice,
+              isUpdate = installedInfo != null,
               movedToDest = movedZipUri != null,
             ),
           )
@@ -710,6 +732,13 @@ object ExportFolderWatcher {
       val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, stagedApk) ?: continue
       markZipProcessed(context, fp)
       val apkSha = ApkPackageInstaller.computeFileSha256(stagedApk).orEmpty()
+      val installedInfo = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName)
+      val predatesInstall =
+        ApkPackageInstaller.doesExportPredateInstall(
+          installed = installedInfo,
+          apkVersionCode = pkgInfo.versionCode,
+          exportTimestampMs = apkFile.lastModified(),
+        )
       val alreadyInstalled =
         ApkPackageInstaller.isStagedApkCurrentlyInstalled(
           context = context,
@@ -719,10 +748,14 @@ object ExportFolderWatcher {
           stagedApkSha256 = apkSha,
           stagedApkFile = stagedApk,
         )
-      if (alreadyInstalled) {
+      if (predatesInstall) {
+        stagedApk.delete()
+        apkFile.delete()
+        alreadyInstalledCount++
+      } else if (alreadyInstalled) {
+        stagedApk.delete()
         alreadyInstalledCount++
       } else {
-        val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName) != null
         readyList.add(
           ExportedApkCandidate(
             zipName = apkFile.name,
@@ -730,7 +763,7 @@ object ExportFolderWatcher {
             packageName = pkgInfo.packageName,
             versionName = pkgInfo.versionName,
             versionCode = pkgInfo.versionCode,
-            isUpdate = installedOnDevice,
+            isUpdate = installedInfo != null,
             movedToDest = false,
           ),
         )
@@ -841,6 +874,13 @@ object ExportFolderWatcher {
         continue
       }
       val apkSha = ApkPackageInstaller.computeFileSha256(bestApk).orEmpty()
+      val installedInfo = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName)
+      val predatesInstall =
+        ApkPackageInstaller.doesExportPredateInstall(
+          installed = installedInfo,
+          apkVersionCode = pkgInfo.versionCode,
+          exportTimestampMs = activeZipFile.lastModified(),
+        )
       val alreadyInstalled =
         ApkPackageInstaller.isStagedApkCurrentlyInstalled(
           context = context,
@@ -850,10 +890,14 @@ object ExportFolderWatcher {
           stagedApkSha256 = apkSha,
           stagedApkFile = bestApk,
         )
-      if (alreadyInstalled) {
+      if (predatesInstall) {
+        extracted.extractedApkPaths.forEach { File(it).delete() }
+        extracted.usedZipPath?.let { File(it).delete() }
+        alreadyInstalledCount++
+      } else if (alreadyInstalled) {
+        extracted.extractedApkPaths.forEach { File(it).delete() }
         alreadyInstalledCount++
       } else {
-        val installedOnDevice = ApkPackageInstaller.getInstalledAppInfo(context, pkgInfo.packageName) != null
         readyList.add(
           ExportedApkCandidate(
             zipName = activeZipFile.name,
@@ -861,7 +905,7 @@ object ExportFolderWatcher {
             packageName = pkgInfo.packageName,
             versionName = pkgInfo.versionName,
             versionCode = pkgInfo.versionCode,
-            isUpdate = installedOnDevice,
+            isUpdate = installedInfo != null,
             movedToDest = movedFile != null,
           ),
         )

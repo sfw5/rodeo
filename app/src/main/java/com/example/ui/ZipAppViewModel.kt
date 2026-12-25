@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.*
+import com.example.widget.AssistantEvent
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
@@ -102,8 +103,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private var monitorJob: Job? = null
   private var termuxEventJob: Job? = null
+  private var widgetSnapshotJob: Job? = null
+  private var widgetEventJob: Job? = null
 
   init {
+    startWidgetSnapshotListener()
+    startWidgetEventListener()
     reloadState()
     startTermuxEventListener()
     if (_uiState.value.widgetConfig.autoWatchEnabled) {
@@ -121,14 +126,14 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     viewModelScope.launch(Dispatchers.IO) {
       ZipExtractionEngine(appCtx).cleanExpiredCaches()
       val config = WidgetSyncEngine.loadConfig(appCtx)
-      val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+      val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx, clearOnUnverified = false)
+      val snapshot = WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
       val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
       val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
       val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
       val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
       val zips = ZipExtractionEngine(appCtx).listUsedZips()
       val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
-      val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx)
 
       _uiState.update {
         it.copy(
@@ -154,6 +159,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       val config = WidgetSyncEngine.loadConfig(appCtx)
       WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
       val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+      ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
       val exportSweep = ExportBuildPipeline.runFullExportSweep(appCtx)
       val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
       val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
@@ -233,18 +239,40 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun installApkFile(file: File) {
-    viewModelScope.launch(Dispatchers.Main) {
+  private fun resolveRepoLabelAndSource(
+    file: File,
+    explicitLabel: String = "",
+    explicitSource: InstallSource = InstallSource.UNKNOWN,
+  ): Pair<String, InstallSource> {
+    val fileAbs = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+    val matchedRepo =
+      _uiState.value.widgetSnapshot.repos.firstOrNull { repo ->
+        repo.stagedApkPath.isNotBlank() &&
+          runCatching { File(repo.stagedApkPath).canonicalPath }.getOrDefault(repo.stagedApkPath) == fileAbs
+      }
+    val label =
+      explicitLabel.trim().ifBlank { matchedRepo?.repoSlug.orEmpty() }.ifBlank { file.name }
+    val source = WidgetSyncEngine.detectInstallSourceForApk(appCtx, file, explicitSource)
+    return label to source
+  }
+
+  fun installApkFile(
+    file: File,
+    explicitSource: InstallSource = InstallSource.UNKNOWN,
+    explicitLabel: String = "",
+  ) {
+    viewModelScope.launch(Dispatchers.IO) {
       if (!file.exists() || !file.isFile) {
         emitMessage("APK file not found")
         return@launch
       }
+      val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, explicitLabel, explicitSource)
       val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, file)
       if (compat is InstallCompatibility.SignatureMismatch) {
         _uiState.update {
           it.copy(
             pendingSignatureMismatch = PendingSignatureMismatchState(
-              repoSlug = file.name,
+              repoSlug = resolvedLabel,
               packageName = compat.packageName,
               variantSwitchTarget = null,
               installedCertPrefix = compat.installedCertPrefix,
@@ -252,73 +280,102 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               previousSeenApkCertPrefix = "",
               previousAttemptFailed = false,
               apkFile = file,
-              displayLabel = file.name,
+              displayLabel = resolvedLabel,
             ),
           )
         }
         return@launch
       }
 
-      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, file.name)
+      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, resolvedLabel)
       if (_uiState.value.widgetConfig.confirmBeforeInstall) {
         _uiState.update {
           it.copy(
             pendingInstallConfirmation = PendingInstallConfirmationState(
               info = info,
               queuedRemainingCount = 0,
-              installSource = InstallSource.EXPORTS,
+              installSource = resolvedSource,
             ),
           )
         }
       } else {
-        executeInstall(file, info.displayLabel)
+        executeInstall(
+          file = file,
+          displayLabel = info.displayLabel,
+          installSource = resolvedSource,
+          isReinstall = info.isUpdate,
+        )
       }
     }
   }
 
-  private fun executeInstall(file: File, displayLabel: String) {
-    val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, displayLabel)
-    when (res) {
-      is InstallLaunchResult.Launched -> {
-        emitMessage("Launching installer for $displayLabel")
-      }
-      is InstallLaunchResult.PermissionRequired -> {
-        emitMessage("Permission required — please enable 'Install unknown apps'")
-        openInstallPermissionSettings()
-      }
-      is InstallLaunchResult.SignatureMismatch -> {
-        _uiState.update {
-          it.copy(
-            pendingSignatureMismatch = PendingSignatureMismatchState(
-              repoSlug = displayLabel,
-              packageName = res.packageName,
-              variantSwitchTarget = null,
-              installedCertPrefix = res.installedCertPrefix,
-              apkCertPrefix = res.apkCertPrefix,
-              previousSeenApkCertPrefix = "",
-              previousAttemptFailed = false,
-              apkFile = file,
-              displayLabel = displayLabel,
-            ),
-          )
+  private fun executeInstall(
+    file: File,
+    displayLabel: String,
+    installSource: InstallSource = InstallSource.UNKNOWN,
+    isReinstall: Boolean = false,
+  ) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, displayLabel, installSource)
+      WidgetSyncEngine.recordPendingInstall(
+        context = appCtx,
+        apkFile = file,
+        isReinstall = isReinstall,
+        installSource = resolvedSource,
+      )
+      val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, resolvedLabel)
+      when (res) {
+        is InstallLaunchResult.Launched -> {
+          emitMessage("Launching installer for $resolvedLabel")
+        }
+        is InstallLaunchResult.PermissionRequired -> {
+          WidgetSyncEngine.clearPendingInstall(appCtx)
+          emitMessage("Permission required — please enable 'Install unknown apps'")
+          withContext(Dispatchers.Main) {
+            openInstallPermissionSettings()
+          }
+        }
+        is InstallLaunchResult.SignatureMismatch -> {
+          WidgetSyncEngine.clearPendingInstall(appCtx)
+          _uiState.update {
+            it.copy(
+              pendingSignatureMismatch = PendingSignatureMismatchState(
+                repoSlug = resolvedLabel,
+                packageName = res.packageName,
+                variantSwitchTarget = null,
+                installedCertPrefix = res.installedCertPrefix,
+                apkCertPrefix = res.apkCertPrefix,
+                previousSeenApkCertPrefix = "",
+                previousAttemptFailed = false,
+                apkFile = file,
+                displayLabel = resolvedLabel,
+              ),
+            )
+          }
+        }
+        is InstallLaunchResult.Error -> {
+          WidgetSyncEngine.clearPendingInstall(appCtx)
+          emitMessage("Install error: ${res.message}")
         }
       }
-      is InstallLaunchResult.Error -> {
-        emitMessage("Install error: ${res.message}")
-      }
     }
   }
 
-  fun requestInstallConfirmationByPath(apkPath: String, label: String) {
-    viewModelScope.launch(Dispatchers.Main) {
+  fun requestInstallConfirmationByPath(
+    apkPath: String,
+    label: String,
+    explicitSource: InstallSource = InstallSource.UNKNOWN,
+  ) {
+    viewModelScope.launch(Dispatchers.IO) {
       val file = File(apkPath)
       if (!file.exists() || !file.isFile) return@launch
+      val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, label, explicitSource)
       val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, file)
       if (compat is InstallCompatibility.SignatureMismatch) {
         _uiState.update {
           it.copy(
             pendingSignatureMismatch = PendingSignatureMismatchState(
-              repoSlug = label,
+              repoSlug = resolvedLabel,
               packageName = compat.packageName,
               variantSwitchTarget = null,
               installedCertPrefix = compat.installedCertPrefix,
@@ -326,20 +383,20 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               previousSeenApkCertPrefix = "",
               previousAttemptFailed = false,
               apkFile = file,
-              displayLabel = label,
+              displayLabel = resolvedLabel,
             ),
           )
         }
         return@launch
       }
 
-      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, label)
+      val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, file, resolvedLabel)
       _uiState.update {
         it.copy(
           pendingInstallConfirmation = PendingInstallConfirmationState(
             info = info,
             queuedRemainingCount = 0,
-            installSource = InstallSource.GITHUB,
+            installSource = resolvedSource,
           ),
         )
       }
@@ -347,16 +404,17 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun installApkByPath(apkPath: String, displayLabel: String, bypassConfirmation: Boolean) {
-    viewModelScope.launch(Dispatchers.Main) {
+    viewModelScope.launch(Dispatchers.IO) {
       val file = File(apkPath)
       if (!file.exists() || !file.isFile) {
         emitMessage("APK not found at $apkPath")
         return@launch
       }
+      val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, displayLabel)
       if (bypassConfirmation || !_uiState.value.widgetConfig.confirmBeforeInstall) {
-        executeInstall(file, displayLabel)
+        executeInstall(file = file, displayLabel = resolvedLabel, installSource = resolvedSource)
       } else {
-        requestInstallConfirmationByPath(apkPath, displayLabel)
+        requestInstallConfirmationByPath(apkPath, resolvedLabel, resolvedSource)
       }
     }
   }
@@ -368,7 +426,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun confirmPendingInstall() {
     val pending = _uiState.value.pendingInstallConfirmation ?: return
     _uiState.update { it.copy(pendingInstallConfirmation = null) }
-    executeInstall(pending.info.apkFile, pending.info.displayLabel)
+    executeInstall(
+      file = pending.info.apkFile,
+      displayLabel = pending.info.displayLabel,
+      installSource = pending.installSource,
+      isReinstall = pending.info.isUpdate,
+    )
   }
 
   fun openInstallPermissionSettings() {
@@ -451,9 +514,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       emitMessage("Uninstalling ${mismatch.packageName} — reinstalling shortly")
       viewModelScope.launch(Dispatchers.IO) {
         delay(2000L)
-        withContext(Dispatchers.Main) {
-          executeInstall(mismatch.apkFile, mismatch.displayLabel)
-        }
+        executeInstall(mismatch.apkFile, mismatch.displayLabel, isReinstall = true)
       }
     } else {
       emitMessage("Could not uninstall ${mismatch.packageName}")
@@ -840,9 +901,95 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       }
   }
 
+  private fun startWidgetSnapshotListener() {
+    widgetSnapshotJob?.cancel()
+    widgetSnapshotJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        WidgetSyncEngine.liveSnapshot.collect { snap ->
+          if (snap.updatedAt == 0L && snap.repos.isEmpty()) return@collect
+          _uiState.update { it.copy(widgetSnapshot = snap) }
+        }
+      }
+  }
+
+  private fun startWidgetEventListener() {
+    widgetEventJob?.cancel()
+    widgetEventJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        WidgetSyncEngine.events.collect { event ->
+          when (event) {
+            is AssistantEvent.PackageInstalled -> {
+              val confirmation =
+                InstallConfirmation(
+                  repoSlug = event.repoSlug,
+                  packageName = event.packageName,
+                  runNumber = event.runNumber,
+                  versionName = event.versionName,
+                  installedAtMs = System.currentTimeMillis(),
+                  isUpdate = event.isUpdate,
+                  installedVia = event.installedVia,
+                  apkFileName = event.apkFileName,
+                  apkSha256 = event.apkSha256,
+                  versionCode = event.versionCode,
+                )
+              _uiState.update { current ->
+                val existing = current.lastInstallConfirmation
+                val keepExisting =
+                  existing != null &&
+                    existing.packageName.equals(event.packageName, ignoreCase = true) &&
+                    existing.installedVia != InstallSource.UNKNOWN &&
+                    event.installedVia == InstallSource.UNKNOWN
+                current.copy(lastInstallConfirmation = if (keepExisting) existing else confirmation)
+              }
+              reloadState()
+              val verb = if (event.isUpdate) "Updated" else "Installed"
+              val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
+              emitMessage("$verb ${event.repoSlug}$runPart")
+            }
+
+            is AssistantEvent.InstallNotCompleted -> {
+              emitMessage(event.message)
+              reloadState()
+            }
+
+            is AssistantEvent.InstallSignatureMismatch -> {
+              val apkFile = File(event.apkPath)
+              if (apkFile.exists() && apkFile.isFile) {
+                _uiState.update {
+                  it.copy(
+                    pendingSignatureMismatch = PendingSignatureMismatchState(
+                      repoSlug = event.repoSlug,
+                      packageName = event.packageName,
+                      variantSwitchTarget = null,
+                      installedCertPrefix = event.installedCertPrefix,
+                      apkCertPrefix = event.apkCertPrefix,
+                      previousSeenApkCertPrefix = "",
+                      previousAttemptFailed = true,
+                      apkFile = apkFile,
+                      displayLabel = event.repoSlug,
+                    ),
+                  )
+                }
+              } else {
+                emitMessage(event.message)
+              }
+            }
+
+            is AssistantEvent.DownloadFailed -> {
+              emitMessage("Download failed for ${event.repoSlug}: ${event.message}")
+            }
+
+            is AssistantEvent.ReadyForAutoInstall -> Unit
+          }
+        }
+      }
+  }
+
   override fun onCleared() {
     super.onCleared()
     stopMonitor()
     termuxEventJob?.cancel()
+    widgetSnapshotJob?.cancel()
+    widgetEventJob?.cancel()
   }
 }

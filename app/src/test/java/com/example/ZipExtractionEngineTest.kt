@@ -2648,4 +2648,30 @@ class ZipExtractionEngineTest {
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
     assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
   }
+
+  @Test
+  fun `doesExportPredateInstall flags older versions and earlier timestamps without hiding updates`() {
+    val installed =
+      com.example.engine.InstalledAppInfo(
+        packageName = "com.example.app",
+        versionName = "1.2.0",
+        versionCode = 100L,
+        lastUpdateTime = 5_000L,
+        apkSha256 = "abc",
+      )
+
+    // Not installed -> never predates
+    assertFalse(ApkPackageInstaller.doesExportPredateInstall(null, 50L, 1_000L))
+    // Older versionCode -> always predates even if copied later
+    assertTrue(ApkPackageInstaller.doesExportPredateInstall(installed, 99L, 9_000L))
+    // Newer versionCode -> never predates even if timestamp is older
+    assertFalse(ApkPackageInstaller.doesExportPredateInstall(installed, 101L, 1_000L))
+    // Same versionCode with older export timestamp -> predates
+    assertTrue(ApkPackageInstaller.doesExportPredateInstall(installed, 100L, 4_000L))
+    // Same versionCode with newer export timestamp -> keep as update candidate
+    assertFalse(ApkPackageInstaller.doesExportPredateInstall(installed, 100L, 6_000L))
+    // Missing versionCode falls back to timestamp comparison
+    assertTrue(ApkPackageInstaller.doesExportPredateInstall(installed, 0L, 4_999L))
+    assertFalse(ApkPackageInstaller.doesExportPredateInstall(installed, 0L, 5_000L))
+  }
 }
