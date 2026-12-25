@@ -3,6 +3,12 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+
+abstract class BuildEpochSecondsValueSource : ValueSource<Long, ValueSourceParameters.None> {
+  override fun obtain(): Long = System.currentTimeMillis() / 1000L
+}
 
 plugins {
   alias(libs.plugins.android.application)
@@ -22,15 +28,23 @@ android {
     minSdk = 24
     targetSdk = 37
     val versionEpochBaseSec = 1_704_067_200L // 2024-01-01T00:00:00Z (shared by GitHub Actions & Termux Exports)
-    val nowEpochSec = System.currentTimeMillis() / 1000L
+    val nowEpochSec =
+      providers.of(BuildEpochSecondsValueSource::class) {}.get()
     val computedVersionCode = (nowEpochSec - versionEpochBaseSec).coerceIn(2L, 2_147_000_000L).toInt()
     val utcBuildStamp =
       ZonedDateTime.ofInstant(
         Instant.ofEpochSecond(nowEpochSec),
         ZoneOffset.UTC,
       ).format(DateTimeFormatter.ofPattern("yyMMdd.HHmm"))
-    versionCode = System.getenv("AW_VERSION_CODE")?.toIntOrNull()?.coerceIn(2, 2_147_000_000) ?: computedVersionCode
-    versionName = System.getenv("AW_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.1.$utcBuildStamp"
+    versionCode =
+      providers.environmentVariable("AW_VERSION_CODE").orNull
+        ?.toIntOrNull()
+        ?.coerceIn(2, 2_147_000_000)
+        ?: computedVersionCode
+    versionName =
+      providers.environmentVariable("AW_VERSION_NAME").orNull
+        ?.takeIf { it.isNotBlank() }
+        ?: "1.1.$utcBuildStamp"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

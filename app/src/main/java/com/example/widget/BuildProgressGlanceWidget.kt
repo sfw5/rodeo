@@ -209,16 +209,7 @@ private fun BuildProgressWidgetContent(
             }
 
           val isEffectivelyInstalled = item.isEffectivelyInstalled
-          val displayProgress =
-            WidgetSyncEngine.resolveSimulatedProgressFloat(
-              item = item,
-              snapshotUpdatedAtMs = snapshot.updatedAt,
-            )
-          val displayPercent = (displayProgress * 100f).toInt().coerceIn(0, 100)
-          val isActiveBuild =
-            item.stage == WidgetRepoStage.BUILDING ||
-              item.stage == WidgetRepoStage.QUEUED ||
-              item.stage == WidgetRepoStage.DOWNLOADING
+          val displayProgress = (item.progressPercent.coerceIn(0, 100) / 100f)
           val cardClickAction =
             when {
               !isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank() ->
@@ -347,7 +338,6 @@ private fun BuildProgressWidgetContent(
                       text =
                         when {
                           isEffectivelyInstalled -> "INSTALLED"
-                          isActiveBuild && item.badgeText.endsWith("%") -> "$displayPercent%"
                           else -> item.badgeText
                         },
                       style = TextStyle(color = accent, fontSize = 10.sp, fontWeight = FontWeight.Bold),

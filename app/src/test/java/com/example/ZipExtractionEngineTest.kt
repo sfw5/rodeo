@@ -2279,68 +2279,6 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun `simulated progress advances monotonically between syncs and never falsely reaches 100 percent`() {
-    WidgetSyncEngine.resetSimulatedProgressAnchors()
-
-    // 1. Pure curve for BUILDING advances over time and stays capped at <= 95%
-    val b0 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 0L)
-    val b10 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 10_000L)
-    val b60 = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 60_000L)
-    val bLong = WidgetSyncEngine.computeSimulatedProgressFloat(30, WidgetRepoStage.BUILDING, 600_000L)
-    assertTrue("Expected building progress to advance: b0=$b0 b10=$b10", b10 > b0)
-    assertTrue("Expected building progress to keep advancing: b10=$b10 b60=$b60", b60 > b10)
-    assertTrue("Expected building progress to stay <= 0.95f: bLong=$bLong", bLong <= 0.95f && bLong >= 0.94f)
-
-    // 2. Pure curve for QUEUED advances and stays capped at <= 28%
-    val q0 = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 0L)
-    val q30 = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 30_000L)
-    val qLong = WidgetSyncEngine.computeSimulatedProgressFloat(5, WidgetRepoStage.QUEUED, 600_000L)
-    assertTrue(q30 > q0)
-    assertTrue("Expected queued progress <= 0.28f: qLong=$qLong", qLong <= 0.28f && qLong >= 0.27f)
-
-    // 3. Terminal stages return exact base progress unchanged
-    assertEquals(1f, WidgetSyncEngine.computeSimulatedProgressFloat(100, WidgetRepoStage.READY, 60_000L), 0.0001f)
-    assertEquals(1f, WidgetSyncEngine.computeSimulatedProgressFloat(100, WidgetRepoStage.INSTALLED, 60_000L), 0.0001f)
-    assertEquals(0f, WidgetSyncEngine.computeSimulatedProgressFloat(0, WidgetRepoStage.FAILED, 60_000L), 0.0001f)
-
-    // 4. Stateful resolver never jumps backward when a new sync reports the same or slightly lower percent
-    val t0 = 1_735_000_000_000L
-    val buildingItem =
-      RepoWidgetItem(
-        repoSlug = "sfw5/rodeo",
-        runId = 501L,
-        stage = WidgetRepoStage.BUILDING,
-        progressPercent = 40,
-      )
-    val pAt0 = WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0, nowMs = t0)
-    val pAt6s = WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0, nowMs = t0 + 6_000L)
-    // Next sync arrives at t0 + 6s with updated snapshotUpdatedAtMs but STILL 40%
-    val pAfterSameSync =
-      WidgetSyncEngine.resolveSimulatedProgressFloat(buildingItem, snapshotUpdatedAtMs = t0 + 6_000L, nowMs = t0 + 12_000L)
-    assertTrue("Progress must advance across unchanged syncs: p0=$pAt0 p6=$pAt6s p12=$pAfterSameSync", pAfterSameSync > pAt6s && pAt6s > pAt0)
-
-    // Real sync jumps higher (e.g. to 80%) -> bar catches up immediately and keeps moving
-    val higherItem = buildingItem.copy(progressPercent = 80)
-    val pJump = WidgetSyncEngine.resolveSimulatedProgressFloat(higherItem, snapshotUpdatedAtMs = t0 + 12_000L, nowMs = t0 + 12_000L)
-    assertTrue("Expected bar to catch up to real 80%: $pJump", pJump >= 0.80f)
-    val pAfterJump = WidgetSyncEngine.resolveSimulatedProgressFloat(higherItem, snapshotUpdatedAtMs = t0 + 12_000L, nowMs = t0 + 20_000L)
-    assertTrue("Expected bar to continue creeping after catching up: $pAfterJump > $pJump", pAfterJump > pJump && pAfterJump <= 0.95f)
-
-    // Terminal READY clears anchor and hits 100%
-    val readyItem = buildingItem.copy(stage = WidgetRepoStage.READY, progressPercent = 100)
-    assertEquals(1f, WidgetSyncEngine.resolveSimulatedProgressFloat(readyItem, snapshotUpdatedAtMs = t0 + 25_000L, nowMs = t0 + 25_000L), 0.0001f)
-
-    // 5. Termux simulated progress advances while building, hits 1f when ready, 0f when failed
-    val tx0 = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 0L)
-    val tx20 = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 20_000L)
-    val txLong = WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Compiling APK in Termux…", 600_000L)
-    assertTrue(tx20 > tx0)
-    assertTrue(txLong <= 0.94f)
-    assertEquals(1f, WidgetSyncEngine.computeTermuxSimulatedProgressFloat("APK ready (app-debug.apk)", 10_000L), 0.0001f)
-    assertEquals(0f, WidgetSyncEngine.computeTermuxSimulatedProgressFloat("Failed: Gradle error", 10_000L), 0.0001f)
-  }
-
-  @Test
   fun `installed via tracks GitHub vs Exports accurately and switches when reinstalled from other source`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
@@ -2674,5 +2612,79 @@ class ZipExtractionEngineTest {
     // Missing versionCode falls back to timestamp comparison
     assertTrue(ApkPackageInstaller.doesExportPredateInstall(installed, 0L, 4_999L))
     assertFalse(ApkPackageInstaller.doesExportPredateInstall(installed, 0L, 5_000L))
+  }
+
+  @Test
+  fun `newer installed version is never shown as an update and termux disables configuration cache`() = kotlinx.coroutines.test.runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    val pkg = "com.example.newer.installed"
+    val installedApk = File(context.cacheDir, "installed_v200.apk").apply { writeText("installed-v200-bytes") }
+    val olderStagedApk = File(context.cacheDir, "staged_v150.apk").apply { writeText("staged-v150-bytes") }
+    val appInfo =
+      android.content.pm.ApplicationInfo().apply {
+        packageName = pkg
+        sourceDir = installedApk.absolutePath
+      }
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = pkg
+        versionName = "2.0.0"
+        @Suppress("DEPRECATION")
+        versionCode = 200
+        longVersionCode = 200L
+        lastUpdateTime = 1_750_000_000_000L
+        applicationInfo = appInfo
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    val stagedItem =
+      RepoWidgetItem(
+        repoSlug = "owner/newerapp",
+        runNumber = 15,
+        stage = WidgetRepoStage.STAGED,
+        badgeText = "UPDATE",
+        stagedApkPath = olderStagedApk.absolutePath,
+        apkPackageName = pkg,
+        apkVersionName = "1.5.0",
+        apkVersionCode = 150L,
+        apkSha256 = ApkPackageInstaller.computeFileSha256(olderStagedApk).orEmpty(),
+        installedVersionName = "2.0.0",
+        installedVersionCode = 200L,
+        installedApkSha256 = ApkPackageInstaller.computeFileSha256(installedApk).orEmpty(),
+        isInstalledOnDevice = true,
+      )
+    assertTrue(stagedItem.isInstalledNewerThanCandidate)
+    assertTrue(stagedItem.isEffectivelyInstalled)
+    assertEquals(0, com.example.widget.WidgetSnapshot(repos = listOf(stagedItem)).readyToInstallCount)
+
+    WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = listOf(stagedItem)))
+    val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
+    val updated = reconciled.repos.first()
+    assertEquals(WidgetRepoStage.INSTALLED, updated.stage)
+    assertEquals("INSTALLED", updated.badgeText)
+
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/demo.zip",
+        outputDir = "/storage/emulated/0/Download/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "demo",
+      )
+    assertTrue(singleCmd.contains("--no-configuration-cache"))
+    assertTrue(singleCmd.contains("onVariants"))
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("--no-configuration-cache"))
+    assertTrue(dlCmd.contains("onVariants"))
+
+    installedApk.delete()
+    olderStagedApk.delete()
   }
 }

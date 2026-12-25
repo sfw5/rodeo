@@ -20,6 +20,7 @@ import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -158,35 +160,60 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun refreshBuilds() {
-    viewModelScope.launch(Dispatchers.IO) {
-      _uiState.update {
-        it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true))
-      }
+  private suspend fun performSyncAndSweep(
+    forceSync: Boolean,
+    minIntervalMs: Long = 0L,
+    emitReadyToast: Boolean = false,
+  ) {
+    try {
       val config = WidgetSyncEngine.loadConfig(appCtx)
-      WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
-      val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
-      ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
-      val exportSweep = ExportBuildPipeline.runFullExportSweep(appCtx)
+      val snapshot =
+        if (forceSync) {
+          WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
+        } else {
+          WidgetSyncEngine.syncIfStale(appCtx, minIntervalMs = minIntervalMs)
+        }
+      runCatching { ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls() }
+      val exportSweep = runCatching { ExportBuildPipeline.runFullExportSweep(appCtx) }.getOrNull()
       val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
       val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
       val zips = ZipExtractionEngine(appCtx).listUsedZips()
 
       _uiState.update {
         it.copy(
+          widgetConfig = config,
           widgetSnapshot = snapshot,
           termuxRecentJobs = recentJobs,
           queuedTermuxBuildCount = queuedCount,
           usedZips = zips,
           lastExportScanStatus =
-            if (exportSweep.startedJob != null) "Started Termux build: ${exportSweep.startedJob.projectName}"
-            else if (exportSweep.readyApks.isNotEmpty()) "Ready: ${exportSweep.readyApks.size} APK(s)"
-            else it.lastExportScanStatus,
+            when {
+              exportSweep?.startedJob != null -> "Started Termux build: ${exportSweep.startedJob.projectName}"
+              exportSweep != null && exportSweep.readyApks.isNotEmpty() -> "Ready: ${exportSweep.readyApks.size} APK(s)"
+              else -> it.lastExportScanStatus
+            },
         )
       }
-      if (exportSweep.readyApks.isNotEmpty()) {
+      if (emitReadyToast && exportSweep != null && exportSweep.readyApks.isNotEmpty()) {
         emitMessage("Discovered ${exportSweep.readyApks.size} built APK(s) ready to install")
       }
+    } catch (ce: CancellationException) {
+      throw ce
+    } catch (err: Throwable) {
+      val fallback = WidgetSyncEngine.loadSnapshot(appCtx).copy(
+        isSyncing = false,
+        lastError = err.message ?: "Sync failed",
+      )
+      _uiState.update { it.copy(widgetSnapshot = fallback) }
+    }
+  }
+
+  fun refreshBuilds() {
+    viewModelScope.launch(Dispatchers.IO) {
+      _uiState.update {
+        it.copy(widgetSnapshot = it.widgetSnapshot.copy(isSyncing = true))
+      }
+      performSyncAndSweep(forceSync = true, emitReadyToast = true)
     }
   }
 
@@ -655,9 +682,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private fun startMonitor() {
     monitorJob?.cancel()
+    _uiState.update { it.copy(isMonitorRunning = true) }
     monitorJob =
       viewModelScope.launch(Dispatchers.IO) {
-        while (true) {
+        while (isActive) {
           val intervalSec = WidgetSyncEngine.loadConfig(appCtx).pollIntervalSeconds.coerceIn(15, 300)
           delay(intervalSec * 1000L)
           val config = WidgetSyncEngine.loadConfig(appCtx)
@@ -665,19 +693,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isMonitorRunning = false) }
             break
           }
-          WidgetSyncEngine.syncAllRepos(appCtx, config.autoDownloadEnabled)
-          val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
-          ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
-          ExportBuildPipeline.runFullExportSweep(appCtx)
-          val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
-          val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
-          _uiState.update {
-            it.copy(
-              widgetSnapshot = snapshot,
-              termuxRecentJobs = recentJobs,
-              queuedTermuxBuildCount = queuedCount,
-            )
-          }
+          performSyncAndSweep(forceSync = true, emitReadyToast = false)
         }
       }
   }
@@ -685,6 +701,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private fun stopMonitor() {
     monitorJob?.cancel()
     monitorJob = null
+    _uiState.update { it.copy(isMonitorRunning = false) }
   }
 
   fun setAutoDownload(enabled: Boolean) {
@@ -869,19 +886,22 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
       if (config.autoWatchEnabled) {
         if (monitorJob?.isActive != true) {
-          _uiState.update { it.copy(isMonitorRunning = true) }
           startMonitor()
         }
         val minIntervalMs = (config.pollIntervalSeconds.coerceIn(15, 300) * 1000L).coerceAtMost(30_000L)
-        WidgetSyncEngine.syncIfStale(appCtx, minIntervalMs = minIntervalMs)
-        ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
-        ExportBuildPipeline.runFullExportSweep(appCtx)
+        performSyncAndSweep(forceSync = false, minIntervalMs = minIntervalMs, emitReadyToast = false)
       }
     }
   }
 
   fun onAppResumed() {
     reloadState()
+    viewModelScope.launch(Dispatchers.IO) {
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      if (config.autoWatchEnabled && monitorJob?.isActive != true) {
+        startMonitor()
+      }
+    }
   }
 
   fun onAppBackgrounded() {
@@ -975,6 +995,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                     event.installedVia == InstallSource.UNKNOWN
                 current.copy(lastInstallConfirmation = if (keepExisting) existing else confirmation)
               }
+              ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
               reloadState()
               val verb = if (event.isUpdate) "Updated" else "Installed"
               val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""

@@ -115,10 +115,17 @@ data class RepoWidgetItem(
         installedApkSha256.isNotBlank() &&
         apkSha256.equals(installedApkSha256, ignoreCase = true)
 
+  val isInstalledNewerThanCandidate: Boolean
+    get() =
+      isInstalledOnDevice &&
+        apkVersionCode > 0L &&
+        installedVersionCode > 0L &&
+        installedVersionCode > apkVersionCode
+
   val isEffectivelyInstalled: Boolean
     get() =
       stage == WidgetRepoStage.INSTALLED ||
-        (isSameApkAsInstalled && (stage == WidgetRepoStage.STAGED || stage == WidgetRepoStage.READY))
+        ((isSameApkAsInstalled || isInstalledNewerThanCandidate) && (stage == WidgetRepoStage.STAGED || stage == WidgetRepoStage.READY))
 }
 
 data class DeviceInstallRunStatus(
@@ -302,177 +309,11 @@ object WidgetSyncEngine {
   private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
   private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
   private val discoveredRepoPackageCache = ConcurrentHashMap<String, String>()
-  private data class SimulatedProgressAnchor(
-    val runId: Long,
-    val stage: WidgetRepoStage,
-    val lastRealPercent: Int,
-    val effectiveBaseFloat: Float,
-    val anchoredAtMs: Long,
-  )
-  private val simulatedProgressAnchors = ConcurrentHashMap<String, SimulatedProgressAnchor>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
 
   private val _events = MutableSharedFlow<AssistantEvent>(extraBufferCapacity = 16)
   val events: SharedFlow<AssistantEvent> = _events.asSharedFlow()
-
-  fun resetSimulatedProgressAnchors() {
-    simulatedProgressAnchors.clear()
-  }
-
-  /**
-   * Computes a smooth, asymptotically bounded simulated progress value in [0f, 1f]
-   * so active progress bars visibly advance between GitHub API / background syncs
-   * without ever falsely hitting 100% before completion.
-   */
-  fun computeSimulatedProgressFloat(
-    basePercent: Int,
-    stage: WidgetRepoStage,
-    elapsedMs: Long,
-  ): Float =
-    computeSimulatedProgressFromFloat(
-      baseFloat = basePercent.coerceIn(0, 100) / 100f,
-      stage = stage,
-      elapsedMs = elapsedMs,
-    )
-
-  /**
-   * Resolves a monotonic simulated progress value for [item] across repeated sync ticks.
-   * When a new sync arrives with the same real percentage, elapsed time continues smoothly
-   * instead of snapping backward; when real progress advances past the simulated bar, the
-   * bar seamlessly catches up and continues creeping toward the stage cap.
-   */
-  fun resolveSimulatedProgressFloat(
-    item: RepoWidgetItem,
-    snapshotUpdatedAtMs: Long,
-    nowMs: Long = System.currentTimeMillis(),
-  ): Float {
-    val key = item.repoSlug.lowercase(Locale.US)
-    val isActive =
-      item.stage == WidgetRepoStage.BUILDING ||
-        item.stage == WidgetRepoStage.QUEUED ||
-        item.stage == WidgetRepoStage.DOWNLOADING
-    if (!isActive) {
-      simulatedProgressAnchors.remove(key)
-      return (item.progressPercent.coerceIn(0, 100) / 100f)
-    }
-
-    val realFloat = (item.progressPercent.coerceIn(0, 100) / 100f)
-    val existing = simulatedProgressAnchors[key]
-
-    val anchor =
-      when {
-        existing == null || existing.runId != item.runId -> {
-          val initialAnchorTime =
-            if (snapshotUpdatedAtMs in 1L..nowMs) snapshotUpdatedAtMs else nowMs
-          SimulatedProgressAnchor(
-            runId = item.runId,
-            stage = item.stage,
-            lastRealPercent = item.progressPercent,
-            effectiveBaseFloat = realFloat,
-            anchoredAtMs = initialAnchorTime,
-          )
-        }
-        existing.stage != item.stage -> {
-          val prevSim =
-            computeSimulatedProgressFromFloat(
-              baseFloat = existing.effectiveBaseFloat,
-              stage = existing.stage,
-              elapsedMs = (nowMs - existing.anchoredAtMs).coerceAtLeast(0L),
-            )
-          val carriedBase =
-            if (existing.stage == WidgetRepoStage.QUEUED && item.stage == WidgetRepoStage.BUILDING) {
-              maxOf(realFloat, prevSim)
-            } else {
-              realFloat
-            }
-          SimulatedProgressAnchor(
-            runId = item.runId,
-            stage = item.stage,
-            lastRealPercent = item.progressPercent,
-            effectiveBaseFloat = carriedBase,
-            anchoredAtMs = nowMs,
-          )
-        }
-        item.progressPercent != existing.lastRealPercent -> {
-          val prevSim =
-            computeSimulatedProgressFromFloat(
-              baseFloat = existing.effectiveBaseFloat,
-              stage = existing.stage,
-              elapsedMs = (nowMs - existing.anchoredAtMs).coerceAtLeast(0L),
-            )
-          SimulatedProgressAnchor(
-            runId = item.runId,
-            stage = item.stage,
-            lastRealPercent = item.progressPercent,
-            effectiveBaseFloat = maxOf(realFloat, prevSim),
-            anchoredAtMs = nowMs,
-          )
-        }
-        else -> existing
-      }
-
-    simulatedProgressAnchors[key] = anchor
-    return computeSimulatedProgressFromFloat(
-      baseFloat = anchor.effectiveBaseFloat,
-      stage = anchor.stage,
-      elapsedMs = (nowMs - anchor.anchoredAtMs).coerceAtLeast(0L),
-    )
-  }
-
-  private fun computeSimulatedProgressFromFloat(
-    baseFloat: Float,
-    stage: WidgetRepoStage,
-    elapsedMs: Long,
-  ): Float {
-    val clampedBase = baseFloat.coerceIn(0f, 1f)
-    val safeElapsed = elapsedMs.coerceAtLeast(0L).toDouble()
-    return when (stage) {
-      WidgetRepoStage.QUEUED -> {
-        val start = maxOf(clampedBase, 0.04f)
-        val ceiling = maxOf(start, 0.28f)
-        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 45_000.0)).toFloat()
-        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
-      }
-      WidgetRepoStage.BUILDING -> {
-        val start = maxOf(clampedBase, 0.08f)
-        val ceiling = maxOf(start, 0.95f)
-        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 55_000.0)).toFloat()
-        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
-      }
-      WidgetRepoStage.DOWNLOADING -> {
-        val start = maxOf(clampedBase, 0.05f)
-        val ceiling = maxOf(start, 0.94f)
-        val factor = (1.0 - kotlin.math.exp(-safeElapsed / 14_000.0)).toFloat()
-        (start + (ceiling - start) * factor).coerceIn(clampedBase, ceiling)
-      }
-      else -> clampedBase
-    }
-  }
-
-  /**
-   * Computes simulated progress in [0f, 1f] for an active local Termux Gradle build job.
-   */
-  fun computeTermuxSimulatedProgressFloat(
-    statusText: String,
-    elapsedMs: Long,
-  ): Float {
-    val lower = statusText.lowercase(Locale.US)
-    if (lower.startsWith("failed") || lower.contains("error")) return 0f
-    if (lower.contains("apk ready") || lower.startsWith("finished")) return 1f
-    val safeElapsed = elapsedMs.coerceAtLeast(0L).toDouble()
-    val (floor, ceiling, tauMs) =
-      when {
-        lower.contains("verif") || lower.contains("copy") || lower.contains("install") ->
-          Triple(0.80f, 0.95f, 18_000.0)
-        lower.contains("compil") || lower.contains("gradle") || lower.contains("build") || lower.contains("assembl") ->
-          Triple(0.24f, 0.94f, 70_000.0)
-        else ->
-          Triple(0.10f, 0.92f, 80_000.0)
-      }
-    val factor = (1.0 - kotlin.math.exp(-safeElapsed / tauMs)).toFloat()
-    return (floor + (ceiling - floor) * factor).coerceIn(floor, ceiling)
-  }
 
   fun loadConfig(context: Context): WidgetConfig {
     val appCtx = context.applicationContext
@@ -2293,9 +2134,37 @@ object WidgetSyncEngine {
         }
       }
 
+      // Merge against the latest snapshot so installs completed while network calls were in flight aren't clobbered
+      val latestSnap = loadSnapshot(appCtx)
+      val latestBySlug = latestSnap.repos.associateBy { it.repoSlug.lowercase() }
+      val mergedItems =
+        updatedItems.map { fetched ->
+          val slugKey = fetched.repoSlug.lowercase()
+          val latest = latestBySlug[slugKey]
+          val before = prevBySlug[slugKey]
+          val installedDuringSync =
+            latest != null &&
+              latest.stage == WidgetRepoStage.INSTALLED &&
+              (before == null ||
+                before.stage != WidgetRepoStage.INSTALLED ||
+                latest.installedAtMs > before.installedAtMs ||
+                !latest.installedApkSha256.equals(before.installedApkSha256, ignoreCase = true))
+          if (installedDuringSync && latest != null && fetched.stage != WidgetRepoStage.INSTALLED) {
+            val sameCandidate =
+              (latest.runId > 0L && latest.runId == fetched.runId) ||
+                (latest.apkVersionCode > 0L && fetched.apkVersionCode > 0L && latest.apkVersionCode >= fetched.apkVersionCode) ||
+                (latest.installedApkSha256.isNotBlank() &&
+                  fetched.artifactDigestSha256.isNotBlank() &&
+                  latest.installedApkSha256.equals(fetched.artifactDigestSha256, ignoreCase = true)) ||
+                (fetched.runUpdatedAtMs > 0L && latest.installedAtMs >= fetched.runUpdatedAtMs)
+            if (sameCandidate) latest else fetched
+          } else {
+            fetched
+          }
+        }
       val syncedSnap =
         WidgetSnapshot(
-          repos = sortReposForProductivity(updatedItems),
+          repos = sortReposForProductivity(mergedItems),
           isSyncing = false,
           updatedAt = System.currentTimeMillis(),
           lastError = firstError,
@@ -2903,22 +2772,49 @@ object WidgetSyncEngine {
               if (nextItem != item) changed = true
               nextItem
             } else if (hasStagedFile && (item.stage == WidgetRepoStage.INSTALLED || item.stage == WidgetRepoStage.STAGED)) {
+              val installedIsNewer =
+                devStatus.isInstalled &&
+                  item.apkVersionCode > 0L &&
+                  devStatus.versionCode > item.apkVersionCode
               val nextItem =
-                item.copy(
-                  stage = WidgetRepoStage.STAGED,
-                  progressPercent = 100,
-                  badgeText = activeBadge,
-                  detailText =
-                    if (devStatus.isInstalled) "Update · ${runTag}Ready · Tap to update"
-                    else "NEW · ${runTag}Ready · Tap to install",
-                  apkPackageName = resolvedPkgHint,
-                  installedAtMs = if (devStatus.isInstalled) devStatus.lastUpdateTime else 0L,
-                  installedRunNumber = devStatus.installedRunNumber,
-                  isInstalledOnDevice = devStatus.isInstalled,
-                  installedVersionCode = if (devStatus.isInstalled) devStatus.versionCode else 0L,
-                  installedVersionName = if (devStatus.isInstalled) devStatus.versionName else "",
-                  installedApkSha256 = if (devStatus.isInstalled) devStatus.apkSha256 else "",
-                )
+                if (installedIsNewer) {
+                  item.copy(
+                    stage = WidgetRepoStage.INSTALLED,
+                    progressPercent = 100,
+                    badgeText = "INSTALLED",
+                    detailText =
+                      formatInstalledDetail(
+                        runNumber = devStatus.installedRunNumber.takeIf { it > 0 } ?: item.installedRunNumber,
+                        installedAtMs = devStatus.lastUpdateTime.takeIf { it > 0L } ?: item.installedAtMs,
+                        versionName = devStatus.versionName,
+                        versionCode = devStatus.versionCode,
+                      ),
+                    apkPackageName = resolvedPkgHint,
+                    installedAtMs = devStatus.lastUpdateTime.takeIf { it > 0L } ?: item.installedAtMs,
+                    installedRunNumber = devStatus.installedRunNumber,
+                    isInstalledOnDevice = true,
+                    installedVersionCode = devStatus.versionCode,
+                    installedVersionName = devStatus.versionName,
+                    installedApkSha256 = devStatus.apkSha256,
+                    installedVia = devStatus.installedVia.takeIf { it != InstallSource.UNKNOWN } ?: item.installedVia,
+                  )
+                } else {
+                  item.copy(
+                    stage = WidgetRepoStage.STAGED,
+                    progressPercent = 100,
+                    badgeText = activeBadge,
+                    detailText =
+                      if (devStatus.isInstalled) "Update · ${runTag}Ready · Tap to update"
+                      else "NEW · ${runTag}Ready · Tap to install",
+                    apkPackageName = resolvedPkgHint,
+                    installedAtMs = if (devStatus.isInstalled) devStatus.lastUpdateTime else 0L,
+                    installedRunNumber = devStatus.installedRunNumber,
+                    isInstalledOnDevice = devStatus.isInstalled,
+                    installedVersionCode = if (devStatus.isInstalled) devStatus.versionCode else 0L,
+                    installedVersionName = if (devStatus.isInstalled) devStatus.versionName else "",
+                    installedApkSha256 = if (devStatus.isInstalled) devStatus.apkSha256 else "",
+                  )
+                }
               if (nextItem != item) changed = true
               nextItem
             } else if (!hasStagedFile && item.downloadUrl.isNotBlank() &&

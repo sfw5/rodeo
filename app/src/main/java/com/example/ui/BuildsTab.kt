@@ -5,8 +5,6 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -51,11 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,7 +65,6 @@ import com.example.widget.RepoWidgetItem
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSyncEngine
 import java.io.File
-import kotlinx.coroutines.delay
 
 @Composable
 fun BuildsTab(
@@ -462,43 +455,6 @@ fun BuildsTab(
           }
         val isTermuxRunning =
           !isFailed && !isReady && builtApkFile == null && !latestJob.statusText.startsWith("Finished", ignoreCase = true)
-        var simulatedTermuxProgress by remember(latestJob.id) {
-          mutableFloatStateOf(
-            if (isTermuxRunning) {
-              val started = latestJob.triggeredAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-              WidgetSyncEngine.computeTermuxSimulatedProgressFloat(
-                statusText = latestJob.statusText,
-                elapsedMs = (System.currentTimeMillis() - started).coerceAtLeast(0L),
-              )
-            } else if (isReady || builtApkFile != null) {
-              1f
-            } else {
-              0f
-            },
-          )
-        }
-        LaunchedEffect(latestJob.id, latestJob.statusText, latestJob.triggeredAtMs, isTermuxRunning) {
-          if (!isTermuxRunning) {
-            simulatedTermuxProgress = if (isReady || builtApkFile != null) 1f else 0f
-            return@LaunchedEffect
-          }
-          val started = latestJob.triggeredAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-          while (true) {
-            val next =
-              WidgetSyncEngine.computeTermuxSimulatedProgressFloat(
-                statusText = latestJob.statusText,
-                elapsedMs = (System.currentTimeMillis() - started).coerceAtLeast(0L),
-              )
-            simulatedTermuxProgress = maxOf(simulatedTermuxProgress, next)
-            delay(600L)
-          }
-        }
-        val animatedTermuxProgress by
-          animateFloatAsState(
-            targetValue = simulatedTermuxProgress.coerceIn(0f, 1f),
-            animationSpec = tween(durationMillis = 550),
-            label = "termux_simulated_progress",
-          )
 
         Surface(
           modifier = Modifier.fillMaxWidth().testTag("builds_termux_job_card"),
@@ -591,25 +547,11 @@ fun BuildsTab(
               }
             }
             if (isTermuxRunning) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                Text(
-                  text = "${(animatedTermuxProgress * 100f).toInt().coerceIn(0, 99)}%",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = statusColors.active,
-                  maxLines = 1,
-                  modifier = Modifier.testTag("termux_progress_percent"),
-                )
-                LinearProgressIndicator(
-                  progress = { animatedTermuxProgress },
-                  color = statusColors.active,
-                  trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                  modifier = Modifier.weight(1f).height(6.dp).clip(CircleShape).testTag("termux_progress_bar"),
-                )
-              }
+              LinearProgressIndicator(
+                color = statusColors.active,
+                trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).testTag("termux_progress_bar"),
+              )
             }
           }
         }
@@ -671,7 +613,6 @@ fun BuildsTab(
       items(repoItems, key = { it.repoSlug }) { item ->
         RepoBuildCard(
           item = item,
-          snapshotUpdatedAt = state.widgetSnapshot.updatedAt,
           onInstall = {
             if (item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()) {
               onInstallApk(File(item.stagedApkPath))
@@ -776,14 +717,20 @@ private fun InstallSuccessBanner(
 @Composable
 private fun RepoBuildCard(
   item: RepoWidgetItem,
-  snapshotUpdatedAt: Long,
   onInstall: () -> Unit,
   onDownloadOrRetry: () -> Unit,
   onOpenLogs: () -> Unit,
   onOpenInstalledVia: () -> Unit,
 ) {
   val statusColors = LocalStatusColors.current
-  val isEffectivelyInstalled = item.isEffectivelyInstalled
+  val comparison = remember(item) { WidgetSyncEngine.formatApkVersionComparison(item) }
+  val isEffectivelyInstalled =
+    item.isEffectivelyInstalled ||
+      (item.isInstalledOnDevice && comparison?.isUpToDate == true &&
+        item.stage != WidgetRepoStage.BUILDING &&
+        item.stage != WidgetRepoStage.QUEUED &&
+        item.stage != WidgetRepoStage.DOWNLOADING &&
+        item.stage != WidgetRepoStage.FAILED)
   val isStagedApk = !isEffectivelyInstalled && item.stage == WidgetRepoStage.STAGED && item.stagedApkPath.isNotBlank()
   val isReadyDownload = !isEffectivelyInstalled && item.stage == WidgetRepoStage.READY && item.downloadUrl.isNotBlank()
   val isFailedDownload = isReadyDownload && item.badgeText.equals("RETRY", ignoreCase = true)
@@ -813,37 +760,7 @@ private fun RepoBuildCard(
       item.stage == WidgetRepoStage.QUEUED ||
       item.stage == WidgetRepoStage.DOWNLOADING
 
-  var targetProgress by remember(item.repoSlug, item.runId) {
-    mutableFloatStateOf(
-      WidgetSyncEngine.resolveSimulatedProgressFloat(
-        item = item,
-        snapshotUpdatedAtMs = snapshotUpdatedAt,
-      ),
-    )
-  }
-  LaunchedEffect(item.repoSlug, item.runId, item.stage, item.progressPercent, snapshotUpdatedAt, showProgress) {
-    targetProgress =
-      WidgetSyncEngine.resolveSimulatedProgressFloat(
-        item = item,
-        snapshotUpdatedAtMs = snapshotUpdatedAt,
-      )
-    if (!showProgress) return@LaunchedEffect
-    while (true) {
-      delay(600L)
-      targetProgress =
-        WidgetSyncEngine.resolveSimulatedProgressFloat(
-          item = item,
-          snapshotUpdatedAtMs = snapshotUpdatedAt,
-        )
-    }
-  }
-  val animatedProgress by
-    animateFloatAsState(
-      targetValue = targetProgress.coerceIn(0f, 1f),
-      animationSpec = tween(durationMillis = 550),
-      label = "repo_simulated_progress",
-    )
-  val displayPercent = (animatedProgress * 100f).toInt().coerceIn(0, 100)
+  val realProgress = (item.progressPercent.coerceIn(0, 100) / 100f)
 
   Surface(
     modifier = Modifier.fillMaxWidth().testTag("repo_card_${item.repoSlug}"),
@@ -892,7 +809,6 @@ private fun RepoBuildCard(
           val displayBadge =
             when {
               isEffectivelyInstalled -> "INSTALLED"
-              showProgress && item.badgeText.endsWith("%") -> "$displayPercent%"
               item.isInstalledOnDevice && item.badgeText.equals("NEW", ignoreCase = true) -> "UPDATE"
               else -> item.badgeText
             }
@@ -905,7 +821,6 @@ private fun RepoBuildCard(
         }
       }
 
-      val comparison = remember(item) { WidgetSyncEngine.formatApkVersionComparison(item) }
       if (comparison != null) {
         val cmpColor =
           when {
@@ -965,7 +880,7 @@ private fun RepoBuildCard(
             )
           }
           LinearProgressIndicator(
-            progress = { animatedProgress },
+            progress = { realProgress },
             color = accent,
             trackColor = MaterialTheme.colorScheme.surfaceVariant,
             modifier = Modifier.weight(1f).height(6.dp).clip(CircleShape),

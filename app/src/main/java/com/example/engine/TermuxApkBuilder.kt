@@ -742,6 +742,12 @@ object TermuxApkBuilder {
           '          if (vcStr) { try { ext.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
           '          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
           '        }' \
+          '        comps.onVariants(comps.selector().all()) { variant ->' \
+          '          variant.outputs.each { out ->' \
+          '            if (vcStr) { try { out.versionCode.set(Integer.parseInt(vcStr)) } catch (Throwable ignored) {} }' \
+          '            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable ignored) {} }' \
+          '          }' \
+          '        }' \
           '      }' \
           '    } catch (Throwable ignored) {}' \
           '  }' \
@@ -876,9 +882,9 @@ object TermuxApkBuilder {
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
                     sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --stacktrace
+                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
                   elif command -v gradle >/dev/null 2>&1; then
-                    gradle assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --stacktrace
+                    gradle assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
                   else
                     echo "Neither ./gradlew nor gradle is available in Termux"
                     exit 1
@@ -1085,9 +1091,9 @@ object TermuxApkBuilder {
         cd "${'$'}SRC_ROOT"
         if [ -f "./gradlew" ]; then
           sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --stacktrace
+          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
         elif command -v gradle >/dev/null 2>&1; then
-          gradle "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --stacktrace
+          gradle "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
         else
           echo "[ERROR] No ./gradlew or gradle found"
           exit 1

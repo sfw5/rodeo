@@ -509,14 +509,25 @@ class ZipExtractionEngine(private val context: Context) {
         val apkFile = File(apkPath)
         val canon = runCatching { apkFile.canonicalPath }.getOrDefault(apkFile.absolutePath)
         val wasDeleted = canon in deletedPaths
-        val predates =
+        val staleOrInstalled =
           if (apkFile.exists() && apkFile.isFile) {
             val refTime = apkFile.lastModified().takeIf { it > 0L } ?: job.triggeredAtMs
-            ApkPackageInstaller.doesExportApkPredateInstall(context, apkFile, refTime)
+            val predates = ApkPackageInstaller.doesExportApkPredateInstall(context, apkFile, refTime)
+            val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, apkFile)
+            val exactInstalled =
+              pkgInfo != null &&
+                ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+                  context = context,
+                  packageName = pkgInfo.packageName,
+                  requiredVersionCode = pkgInfo.versionCode,
+                  requiredVersionName = pkgInfo.versionName,
+                  stagedApkFile = apkFile,
+                )
+            predates || exactInstalled
           } else {
             false
           }
-        if (wasDeleted || predates) {
+        if (wasDeleted || staleOrInstalled) {
           if (apkFile.exists() && apkFile.isFile) {
             if (apkFile.delete()) removed++
           }
