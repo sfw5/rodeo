@@ -192,9 +192,9 @@ data class WidgetConfig(
   val githubToken: String = "",
   val notificationsEnabled: Boolean = true,
   val autoWatchEnabled: Boolean = true,
-  val autoDownloadEnabled: Boolean = false,
-  val autoInstallEnabled: Boolean = false,
-  val confirmBeforeInstall: Boolean = true,
+  val autoDownloadEnabled: Boolean = true,
+  val autoInstallEnabled: Boolean = true,
+  val confirmBeforeInstall: Boolean = false,
   val pollIntervalSeconds: Int = 30,
   val repoVariantPrefs: Map<String, String> = emptyMap(),
 )
@@ -285,6 +285,7 @@ object WidgetSyncEngine {
   private const val KEY_AUTO_DOWNLOAD = "auto_download_enabled"
   private const val KEY_AUTO_INSTALL = "auto_install_enabled"
   private const val KEY_CONFIRM_BEFORE_INSTALL = "confirm_before_install"
+  private const val KEY_AUTO_PIPELINE_DEFAULTS_V2 = "auto_pipeline_defaults_v2"
   private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
   private const val KEY_SNAPSHOT = "snapshot_json"
   private const val KEY_PENDING_INSTALL = "pending_install_json"
@@ -308,6 +309,7 @@ object WidgetSyncEngine {
   private val pendingInstallMutex = Mutex()
   private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
   private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
+  private val attemptedAutoInstallKeys = ConcurrentHashMap.newKeySet<String>()
   private val discoveredRepoPackageCache = ConcurrentHashMap<String, String>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
@@ -345,14 +347,23 @@ object WidgetSyncEngine {
         prefs.edit().putString(KEY_TOKEN, mirrored).commit()
       }
     }
+    if (!prefs.getBoolean(KEY_AUTO_PIPELINE_DEFAULTS_V2, false)) {
+      prefs.edit()
+        .putBoolean(KEY_AUTO_WATCH, true)
+        .putBoolean(KEY_AUTO_DOWNLOAD, true)
+        .putBoolean(KEY_AUTO_INSTALL, true)
+        .putBoolean(KEY_CONFIRM_BEFORE_INSTALL, false)
+        .putBoolean(KEY_AUTO_PIPELINE_DEFAULTS_V2, true)
+        .commit()
+    }
     return WidgetConfig(
       trackedRepos = repos,
       githubToken = storedToken,
       notificationsEnabled = prefs.getBoolean(KEY_NOTIFS, true),
       autoWatchEnabled = prefs.getBoolean(KEY_AUTO_WATCH, true),
-      autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, false),
-      autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, false),
-      confirmBeforeInstall = prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true),
+      autoDownloadEnabled = prefs.getBoolean(KEY_AUTO_DOWNLOAD, true),
+      autoInstallEnabled = prefs.getBoolean(KEY_AUTO_INSTALL, true),
+      confirmBeforeInstall = prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, false),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
       repoVariantPrefs = loadRepoVariantPrefs(appCtx),
     )
@@ -436,9 +447,9 @@ object WidgetSyncEngine {
           put("repos", prefs.getString(KEY_REPOS, ""))
           put("notifs", prefs.getBoolean(KEY_NOTIFS, true))
           put("autoWatch", prefs.getBoolean(KEY_AUTO_WATCH, true))
-          put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, false))
-          put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, false))
-          put("confirmBeforeInstall", prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, true))
+          put("autoDownload", prefs.getBoolean(KEY_AUTO_DOWNLOAD, true))
+          put("autoInstall", prefs.getBoolean(KEY_AUTO_INSTALL, true))
+          put("confirmBeforeInstall", prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, false))
           put("pollInterval", prefs.getInt(KEY_POLL_INTERVAL, 30))
           put("repoVariantPrefs", prefs.getString(KEY_REPO_VARIANT_PREFS, "{}"))
         }
@@ -1673,7 +1684,8 @@ object WidgetSyncEngine {
     appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_AUTO_DOWNLOAD, enabled)
-      .apply()
+      .putBoolean(KEY_AUTO_PIPELINE_DEFAULTS_V2, true)
+      .commit()
     backupConfigAndToken(appCtx)
   }
 
@@ -1682,7 +1694,8 @@ object WidgetSyncEngine {
     appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_AUTO_INSTALL, enabled)
-      .apply()
+      .putBoolean(KEY_AUTO_PIPELINE_DEFAULTS_V2, true)
+      .commit()
     backupConfigAndToken(appCtx)
   }
 
@@ -1691,6 +1704,7 @@ object WidgetSyncEngine {
     appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putBoolean(KEY_CONFIRM_BEFORE_INSTALL, enabled)
+      .putBoolean(KEY_AUTO_PIPELINE_DEFAULTS_V2, true)
       .commit()
     backupConfigAndToken(appCtx)
   }
@@ -2157,10 +2171,11 @@ object WidgetSyncEngine {
             val shouldDownload =
               (!hasRunBeenDownloaded(appCtx, slug, item.runId, item.artifactId) || !stagedExists) &&
                 !isInDownloadCooldown(slug, item.runId, item.artifactId)
+            if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
+              WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, item)
+            }
             if (allowAutoDownload && cfg.autoDownloadEnabled && shouldDownload) {
               toAutoDownload.add(item)
-            } else if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
-              WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, item)
             }
           }
         }.onFailure { err ->
@@ -2214,9 +2229,130 @@ object WidgetSyncEngine {
         downloadAndExtractRepo(appCtx, item.repoSlug, triggerAutoInstall = cfg.autoInstallEnabled)
       }
 
+      // Also automatically install any already-staged APKs when hands-free auto-install is enabled
+      if (cfg.autoInstallEnabled && !cfg.confirmBeforeInstall) {
+        val currentSnap = loadSnapshot(appCtx)
+        for (item in currentSnap.repos) {
+          if (!item.isEffectivelyInstalled &&
+            item.stage == WidgetRepoStage.STAGED &&
+            item.stagedApkPath.isNotBlank()
+          ) {
+            val stagedFile = File(item.stagedApkPath)
+            if (stagedFile.exists() && stagedFile.isFile) {
+              attemptAutoInstall(
+                context = appCtx,
+                apkFile = stagedFile,
+                displayLabel = item.repoSlug,
+                installSource = InstallSource.GITHUB,
+              )
+            }
+          }
+        }
+      }
+
       val finalSnap = reconcileWithDevicePackages(appCtx)
       WidgetNotificationHelper.syncAppBadgeDot(appCtx)
       finalSnap
+    }
+  }
+
+  fun resetAutoInstallAttemptsForTest() {
+    attemptedAutoInstallKeys.clear()
+  }
+
+  /**
+   * Automatically commits a PackageInstaller session with zero confirmation prompts when
+   * hands-free auto-install is active. Deduplicates per unique APK file so a single build
+   * is never launched twice in a loop.
+   */
+  fun attemptAutoInstall(
+    context: Context,
+    apkFile: File,
+    displayLabel: String,
+    installSource: InstallSource = InstallSource.UNKNOWN,
+    forceInstall: Boolean = false,
+  ): Boolean {
+    if (!apkFile.exists() || !apkFile.isFile) return false
+    val appCtx = context.applicationContext
+    val dedupeKey =
+      "${runCatching { apkFile.canonicalPath }.getOrDefault(apkFile.absolutePath)}:${apkFile.length()}:${apkFile.lastModified()}"
+    if (!forceInstall && !attemptedAutoInstallKeys.add(dedupeKey)) {
+      return false
+    }
+    if (forceInstall) {
+      attemptedAutoInstallKeys.add(dedupeKey)
+    }
+    if (!ApkPackageInstaller.canInstallPackages(appCtx)) {
+      attemptedAutoInstallKeys.remove(dedupeKey)
+      return false
+    }
+    val parsed = ApkPackageInstaller.inspectApkPackage(appCtx, apkFile)
+    val installed = parsed?.packageName?.let { ApkPackageInstaller.getInstalledAppInfo(appCtx, it) }
+    val cleanLabel = displayLabel.trim().ifBlank { parsed?.packageName ?: apkFile.nameWithoutExtension }
+    when (val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, apkFile)) {
+      is com.example.engine.InstallCompatibility.SignatureMismatch -> {
+        notifySignatureMismatch(
+          repoSlug = cleanLabel,
+          packageName = compat.packageName,
+          apkPath = apkFile.absolutePath,
+          installedCertPrefix = compat.installedCertPrefix,
+          apkCertPrefix = compat.apkCertPrefix,
+          message = compat.message,
+        )
+        WidgetNotificationHelper.showSignatureMismatchNotification(
+          context = appCtx,
+          apkFile = apkFile,
+          displayLabel = cleanLabel,
+          packageName = compat.packageName,
+          message = compat.message,
+        )
+        return false
+      }
+      is com.example.engine.InstallCompatibility.VersionDowngrade -> {
+        return false
+      }
+      com.example.engine.InstallCompatibility.Compatible -> Unit
+    }
+
+    val resolvedSource = detectInstallSourceForApk(appCtx, apkFile, installSource)
+    recordPendingInstall(
+      context = appCtx,
+      apkFile = apkFile,
+      isReinstall = installed != null,
+      installSource = resolvedSource,
+    )
+    return when (val result = ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile, repoLabel = cleanLabel)) {
+      com.example.engine.InstallLaunchResult.Launched -> true
+      com.example.engine.InstallLaunchResult.PermissionRequired -> {
+        clearPendingInstall(appCtx)
+        attemptedAutoInstallKeys.remove(dedupeKey)
+        false
+      }
+      is com.example.engine.InstallLaunchResult.SignatureMismatch -> {
+        clearPendingInstall(appCtx)
+        notifySignatureMismatch(
+          repoSlug = cleanLabel,
+          packageName = result.packageName,
+          apkPath = apkFile.absolutePath,
+          installedCertPrefix = result.installedCertPrefix,
+          apkCertPrefix = result.apkCertPrefix,
+          message = result.message,
+        )
+        WidgetNotificationHelper.showSignatureMismatchNotification(
+          context = appCtx,
+          apkFile = apkFile,
+          displayLabel = cleanLabel,
+          packageName = result.packageName,
+          message = result.message,
+        )
+        false
+      }
+      is com.example.engine.InstallLaunchResult.Error -> {
+        clearPendingInstall(appCtx)
+        attemptedAutoInstallKeys.remove(dedupeKey)
+        notifyInstallFailure(cleanLabel, result.message)
+        false
+      }
     }
   }
 
@@ -2611,24 +2747,42 @@ object WidgetSyncEngine {
 
         if (bestApk != null) {
           markRunDownloaded(appCtx, item.repoSlug, item.runId, item.artifactId)
-          val shouldPostStagedNotif =
+          val handsFreeAutoInstall =
             !effectiveInstalled &&
-              cfg.notificationsEnabled &&
-              (forceNotify || markRunIfNew(appCtx, KEY_NOTIFIED_STAGED_RUNS, item.repoSlug, item.runId))
-          if (shouldPostStagedNotif) {
-            markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, item.repoSlug, item.runId)
-            WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
+              (triggerAutoInstall || forceInstall) &&
+              (forceInstall || !cfg.confirmBeforeInstall)
+          if (!effectiveInstalled && cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, item.repoSlug, item.runId)) {
+            WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, stagedItem)
           }
-          if (!effectiveInstalled && (triggerAutoInstall || forceInstall)) {
-            _events.tryEmit(
-              AssistantEvent.ReadyForAutoInstall(
-                repoSlug = stagedItem.repoSlug,
-                apkPath = bestApk.absolutePath,
-                folderPath = extractedFolderPath,
-                runNumber = stagedItem.runNumber,
-                forceInstall = forceInstall,
-              ),
+          if (handsFreeAutoInstall) {
+            markRunIfNew(appCtx, KEY_NOTIFIED_STAGED_RUNS, item.repoSlug, item.runId)
+            attemptAutoInstall(
+              context = appCtx,
+              apkFile = bestApk,
+              displayLabel = stagedItem.repoSlug,
+              installSource = InstallSource.GITHUB,
+              forceInstall = forceInstall,
             )
+          } else {
+            val shouldPostStagedNotif =
+              !effectiveInstalled &&
+                cfg.notificationsEnabled &&
+                (forceNotify || markRunIfNew(appCtx, KEY_NOTIFIED_STAGED_RUNS, item.repoSlug, item.runId))
+            if (shouldPostStagedNotif) {
+              markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, item.repoSlug, item.runId)
+              WidgetNotificationHelper.showReadyToInstallNotification(appCtx, stagedItem)
+            }
+            if (!effectiveInstalled && (triggerAutoInstall || forceInstall)) {
+              _events.tryEmit(
+                AssistantEvent.ReadyForAutoInstall(
+                  repoSlug = stagedItem.repoSlug,
+                  apkPath = bestApk.absolutePath,
+                  folderPath = extractedFolderPath,
+                  runNumber = stagedItem.runNumber,
+                  forceInstall = forceInstall,
+                ),
+              )
+            }
           }
         } else {
           markNoApkRun(appCtx, item.repoSlug, item.runId, item.artifactId)

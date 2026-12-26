@@ -738,11 +738,12 @@ class ZipExtractionEngineTest {
     context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
     File(context.filesDir, ".gh_token_store").delete()
 
-    // Config load should recover token from external backup
+    // Config load should recover token from external backup with hands-free pipeline defaults enabled
     val recoveredCfg = WidgetSyncEngine.loadConfig(context)
     assertEquals("ghp_testToken12345", recoveredCfg.githubToken)
-    assertFalse(recoveredCfg.autoDownloadEnabled)
-    assertFalse(recoveredCfg.autoInstallEnabled)
+    assertTrue(recoveredCfg.autoDownloadEnabled)
+    assertTrue(recoveredCfg.autoInstallEnabled)
+    assertFalse(recoveredCfg.confirmBeforeInstall)
   }
 
   @Test
@@ -1625,12 +1626,12 @@ class ZipExtractionEngineTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
 
-    // Defaults to ON and persists cleanly
-    assertTrue(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
-    WidgetSyncEngine.saveConfirmBeforeInstall(context, false)
+    // Defaults to OFF for hands-free installs and persists cleanly when toggled
     assertFalse(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
     WidgetSyncEngine.saveConfirmBeforeInstall(context, true)
     assertTrue(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+    WidgetSyncEngine.saveConfirmBeforeInstall(context, false)
+    assertFalse(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
 
     // Confirmation info inspects APK metadata and size accurately
     val tempApk = File(context.cacheDir, "confirm_sample.apk").apply { writeText("apk-payload-bytes") }
@@ -3143,5 +3144,54 @@ class ZipExtractionEngineTest {
       "Started: Today, 17:30 · Last install: Today, 14:10",
       WidgetSyncEngine.formatUpdateAndInstallTimestamps(buildingItem, nowMs = nowMs),
     )
+  }
+
+  @Test
+  fun `hands-free auto pipeline upgrades legacy defaults and notifies built without confirm prompt`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE)
+    // Simulate legacy saved settings from an earlier install before hands-free defaults
+    prefs.edit().clear()
+      .putBoolean("auto_download_enabled", false)
+      .putBoolean("auto_install_enabled", false)
+      .putBoolean("confirm_before_install", true)
+      .commit()
+
+    val migrated = WidgetSyncEngine.loadConfig(context)
+    assertTrue(migrated.autoWatchEnabled)
+    assertTrue(migrated.autoDownloadEnabled)
+    assertTrue(migrated.autoInstallEnabled)
+    assertFalse(migrated.confirmBeforeInstall)
+
+    // Subsequent explicit user changes are preserved across reloads
+    WidgetSyncEngine.saveConfirmBeforeInstall(context, true)
+    assertTrue(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+    WidgetSyncEngine.saveConfirmBeforeInstall(context, false)
+    assertFalse(WidgetSyncEngine.loadConfig(context).confirmBeforeInstall)
+
+    // Built notification in hands-free mode says installing automatically (not Confirm Update)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    val tempApk = File(context.cacheDir, "hands_free_movement.apk").apply { writeText("fake-apk-bytes") }
+    com.example.widget.WidgetNotificationHelper.showExportBuiltNotification(
+      context = context,
+      apkFile = tempApk,
+      displayLabel = "movement",
+      versionName = "1.1.261226.020000",
+      autoInstalling = true,
+    )
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val builtNotif = shadowNotifMgr.allNotifications.first()
+    assertEquals("Build Complete · movement", builtNotif.extras.getString(android.app.Notification.EXTRA_TITLE))
+    val builtText = builtNotif.extras.getString(android.app.Notification.EXTRA_TEXT).orEmpty()
+    assertTrue("Expected auto-install status in built notification, got: $builtText", builtText.contains("installing automatically"))
+    assertTrue("Built notification should not ask to confirm", builtNotif.actions == null || builtNotif.actions.isEmpty())
+
+    tempApk.delete()
   }
 }

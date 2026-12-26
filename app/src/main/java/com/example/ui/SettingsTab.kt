@@ -636,7 +636,7 @@ fun SettingsTab(
             horizontalArrangement = Arrangement.SpaceBetween,
           ) {
             Text(
-              text = "Auto-launch Package Installer",
+              text = "Auto-install downloaded & built APKs",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurface,
               modifier = Modifier.weight(1f),
@@ -717,7 +717,7 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurface,
               )
               Text(
-                text = "Ask via popup or notification before launching the installer.",
+                text = "Off by default for hands-free updates; you only get notified when built and installed.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )

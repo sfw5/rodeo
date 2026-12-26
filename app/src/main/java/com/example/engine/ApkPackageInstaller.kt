@@ -103,6 +103,9 @@ object ApkPackageInstaller {
     }
   }
 
+  fun hasActiveHost(): Boolean =
+    activeHostRef?.get()?.let { !it.isFinishing && !it.isDestroyed } == true
+
   fun onSessionFinished(apkPath: String = "") {
     if (apkPath.isBlank() || apkPath == lastSessionApkPath) {
       lastSessionApkPath = ""

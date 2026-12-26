@@ -666,20 +666,43 @@ object ExportBuildPipeline {
     projectName: String,
   ) {
     val appCtx = context.applicationContext
+    val widgetCfg = WidgetSyncEngine.loadConfig(appCtx)
+    val handsFreeAutoInstall = widgetCfg.autoInstallEnabled && !widgetCfg.confirmBeforeInstall
     if (jobId.isNotBlank()) {
       TermuxApkBuilder.updateJobStatus(
         context = appCtx,
         jobId = jobId,
         projectName = projectName,
-        statusText = "APK ready — tap Install (${staged.displayLabel})",
+        statusText =
+          if (handsFreeAutoInstall) "Built — installing (${staged.displayLabel})"
+          else "APK ready — tap Install (${staged.displayLabel})",
         builtApkPath = staged.apkFile.absolutePath,
       )
     }
     AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.DONE, "1 APK")
 
     val inForeground = WidgetNotificationHelper.isAppInForeground()
-    val widgetCfg = WidgetSyncEngine.loadConfig(appCtx)
-    if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(appCtx)) {
+    if (handsFreeAutoInstall) {
+      val parsed = ApkPackageInstaller.inspectApkPackage(appCtx, staged.apkFile)
+      val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
+      if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(appCtx)) {
+        WidgetNotificationHelper.showExportBuiltNotification(
+          context = appCtx,
+          apkFile = staged.apkFile,
+          displayLabel = staged.displayLabel,
+          versionName = parsed?.versionName.orEmpty(),
+          autoInstalling = canInstall,
+        )
+      }
+      if (canInstall) {
+        WidgetSyncEngine.attemptAutoInstall(
+          context = appCtx,
+          apkFile = staged.apkFile,
+          displayLabel = staged.displayLabel,
+          installSource = com.example.widget.InstallSource.EXPORTS,
+        )
+      }
+    } else if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(appCtx)) {
       val info =
         ApkPackageInstaller.inspectInstallConfirmation(
           context = appCtx,

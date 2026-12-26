@@ -467,7 +467,9 @@ fun BuildsTab(
     state.termuxRecentJobs.firstOrNull()?.let { latestJob ->
       item {
         val isFailed = latestJob.statusText.startsWith("Failed", ignoreCase = true)
-        val isReady = latestJob.statusText.contains("APK ready", ignoreCase = true)
+        val isReady =
+          latestJob.statusText.contains("APK ready", ignoreCase = true) ||
+            latestJob.statusText.startsWith("Built", ignoreCase = true)
         val builtApkFile =
           remember(latestJob.builtApkPath) {
             latestJob.builtApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }

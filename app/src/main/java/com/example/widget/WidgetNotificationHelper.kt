@@ -149,6 +149,7 @@ object WidgetNotificationHelper {
           latestTermuxApk == null &&
           !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
           !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
+          !latestTermuxJob.statusText.startsWith("Built", ignoreCase = true) &&
           !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true))
 
     val newBuildsCount =
@@ -387,11 +388,16 @@ object WidgetNotificationHelper {
           " (Installed v${item.installedVersionCode})"
         else -> ""
       }
+    val cfg = WidgetSyncEngine.loadConfig(context)
+    val autoInstalling = cfg.autoDownloadEnabled && cfg.autoInstallEnabled && !cfg.confirmBeforeInstall
+    val contentText =
+      if (autoInstalling) "$runLabel built$prevNote — installing automatically"
+      else "$runLabel passed$prevNote — Download or Install APK"
     val builder =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("Build Complete · ${item.repoSlug}")
-        .setContentText("$runLabel passed$prevNote — Download or Install APK")
+        .setContentText(contentText)
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setNumber(1)
         .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
@@ -703,6 +709,81 @@ object WidgetNotificationHelper {
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
         .setContentIntent(openPi)
+        .build()
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(notifId, notif)
+  }
+
+  fun showExportBuiltNotification(
+    context: Context,
+    apkFile: File,
+    displayLabel: String,
+    versionName: String = "",
+    autoInstalling: Boolean = true,
+  ) {
+    if (isAppInForeground() || !hasPermission(context) || !apkFile.exists()) return
+    ensureChannels(context)
+    val cleanLabel = displayLabel.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
+    val verPart = if (versionName.isNotBlank()) " v$versionName" else ""
+    val bodyText =
+      if (autoInstalling) "Built$verPart — installing automatically"
+      else "Built$verPart — tap to open"
+    val openPi =
+      PendingIntent.getActivity(
+        context,
+        repoNotifId(cleanLabel),
+        Intent(context, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val notif =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("Build Complete · $cleanLabel")
+        .setContentText(bodyText)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openPi)
+        .build()
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(repoNotifId(cleanLabel), notif)
+  }
+
+  fun showPendingSystemInstallNotification(
+    context: Context,
+    repoLabel: String,
+    apkPath: String,
+    confirmIntent: Intent,
+  ) {
+    if (!hasPermission(context)) return
+    ensureChannels(context)
+    val cleanLabel = repoLabel.ifBlank { File(apkPath).nameWithoutExtension.ifBlank { "App" } }
+    val notifId = repoNotifId("sys_install_$cleanLabel")
+    val directIntent =
+      Intent(confirmIntent).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+    val directPi =
+      PendingIntent.getActivity(
+        context,
+        notifId,
+        directIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val notif =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        .setContentTitle("Finish Install · $cleanLabel")
+        .setContentText("Android requires one-time approval for this app — tap to install.")
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(directPi)
+        .addAction(0, "Install", directPi)
         .build()
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     mgr.notify(notifId, notif)

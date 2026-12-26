@@ -261,11 +261,11 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun downloadRepo(repoSlug: String) {
     viewModelScope.launch(Dispatchers.IO) {
       emitMessage("Downloading APK artifact for $repoSlug…")
-      val updatedItem = WidgetSyncEngine.downloadAndExtractRepo(appCtx, repoSlug)
+      val updatedItem = WidgetSyncEngine.downloadAndExtractRepo(appCtx, repoSlug, triggerAutoInstall = false)
       reloadState()
       if (updatedItem != null && updatedItem.stagedApkPath.isNotBlank()) {
         emitMessage("Downloaded ${updatedItem.assetName}")
-        requestInstallConfirmationByPath(updatedItem.stagedApkPath, repoSlug)
+        installApkByPath(updatedItem.stagedApkPath, repoSlug, bypassConfirmation = false)
       } else {
         emitMessage("Download failed or no artifact found for $repoSlug")
       }
@@ -1111,7 +1111,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             }
             is TermuxStatusEvent.ApkReady -> {
               reloadState()
-              emitMessage("Termux APK ready: ${event.displayLabel}")
+              if (_uiState.value.widgetConfig.confirmBeforeInstall) {
+                emitMessage("Termux APK ready: ${event.displayLabel}")
+                requestInstallConfirmationByPath(event.apkPath, event.displayLabel, InstallSource.EXPORTS)
+              } else {
+                emitMessage("Built ${event.displayLabel} — installing automatically")
+              }
             }
             is TermuxStatusEvent.Failed -> {
               reloadState()
@@ -1201,7 +1206,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               emitMessage("Download failed for ${event.repoSlug}: ${event.message}")
             }
 
-            is AssistantEvent.ReadyForAutoInstall -> Unit
+            is AssistantEvent.ReadyForAutoInstall -> {
+              if (event.forceInstall || !_uiState.value.widgetConfig.confirmBeforeInstall) {
+                installApkByPath(event.apkPath, event.repoSlug, bypassConfirmation = true)
+              } else {
+                requestInstallConfirmationByPath(event.apkPath, event.repoSlug, InstallSource.GITHUB)
+              }
+            }
           }
         }
       }

@@ -38,12 +38,24 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             intent.getParcelableExtra(Intent.EXTRA_INTENT)
           }
         if (confirmIntent != null) {
-          ApkPackageInstaller.dispatchUserActionIntent(appCtx, confirmIntent).onFailure { err ->
-            ApkPackageInstaller.onSessionFinished(apkPath)
-            WidgetSyncEngine.clearPendingInstall(appCtx)
-            WidgetSyncEngine.notifyInstallFailure(
-              repoLabel,
-              err.message ?: "Could not open Android update prompt",
+          val canLaunchUi =
+            com.example.widget.WidgetNotificationHelper.isAppInForeground() ||
+              ApkPackageInstaller.hasActiveHost()
+          if (canLaunchUi) {
+            ApkPackageInstaller.dispatchUserActionIntent(appCtx, confirmIntent).onFailure { err ->
+              ApkPackageInstaller.onSessionFinished(apkPath)
+              WidgetSyncEngine.clearPendingInstall(appCtx)
+              WidgetSyncEngine.notifyInstallFailure(
+                repoLabel,
+                err.message ?: "Could not open Android update prompt",
+              )
+            }
+          } else {
+            com.example.widget.WidgetNotificationHelper.showPendingSystemInstallNotification(
+              context = appCtx,
+              repoLabel = repoLabel,
+              apkPath = apkPath,
+              confirmIntent = confirmIntent,
             )
           }
         } else {
