@@ -8,6 +8,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.*
+import com.example.web.LocalWebMirrorServer
 import com.example.widget.AssistantEvent
 import com.example.widget.AutoPipelineStatus
 import com.example.widget.AutoPipelineWidgetEngine
@@ -84,6 +85,8 @@ data class ZipUiState(
   val usedZips: List<UsedZipEntry> = emptyList(),
   val canInstallPackages: Boolean = false,
   val isMonitorRunning: Boolean = false,
+  val isWebDashboardRunning: Boolean = false,
+  val webDashboardPort: Int = LocalWebMirrorServer.DEFAULT_PORT,
   val isVerifyingToken: Boolean = false,
   val tokenStatusMessage: String? = null,
   val tokenStatusValid: Boolean? = null,
@@ -328,6 +331,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     startWidgetEventListener()
     startBuildActivityListener()
     startTermuxEventListener()
+    startWebDashboardListener()
     startSyncJob(
       emitReadyToast = false,
       loadLocalStateFirst = true,
@@ -370,6 +374,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val zips = ZipExtractionEngine(appCtx).listUsedZips()
     val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
     val activities = BuildActivityStore.load(appCtx)
+    if (config.webDashboardEnabled && !LocalWebMirrorServer.isRunning.value) {
+      LocalWebMirrorServer.start(appCtx)
+    }
 
     _uiState.update {
       it.copy(
@@ -381,6 +388,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         queuedTermuxBuildCount = queuedCount,
         usedZips = zips,
         canInstallPackages = canInstall,
+        isWebDashboardRunning = LocalWebMirrorServer.isRunning.value,
+        webDashboardPort =
+          LocalWebMirrorServer.activePort.value.takeIf { p -> p > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT,
         lastInstallConfirmation = lastConfirm ?: it.lastInstallConfirmation,
         buildActivities = activities,
       )
@@ -1457,6 +1467,42 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun setWebDashboardEnabled(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      WidgetSyncEngine.saveWebDashboardEnabled(appCtx, enabled)
+      if (enabled) {
+        val started = LocalWebMirrorServer.start(appCtx)
+        WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_START_WEB_DASHBOARD)
+        val config = WidgetSyncEngine.loadConfig(appCtx)
+        val port = LocalWebMirrorServer.activePort.value.takeIf { it > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT
+        _uiState.update {
+          it.copy(
+            widgetConfig = config,
+            isWebDashboardRunning = started,
+            webDashboardPort = port,
+          )
+        }
+        emitMessage(
+          if (started) "ADB Web Dashboard listening on 127.0.0.1:$port"
+          else LocalWebMirrorServer.lastError.value ?: "Could not start ADB Web Dashboard",
+        )
+      } else {
+        LocalWebMirrorServer.stop()
+        if (WidgetSyncService.isWebDashboardRunning.value) {
+          WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_STOP_WEB_DASHBOARD)
+        }
+        val config = WidgetSyncEngine.loadConfig(appCtx)
+        _uiState.update {
+          it.copy(
+            widgetConfig = config,
+            isWebDashboardRunning = false,
+          )
+        }
+        emitMessage("ADB Web Dashboard stopped")
+      }
+    }
+  }
+
   fun clearUsedZips() {
     viewModelScope.launch(Dispatchers.IO) {
       ZipExtractionEngine(appCtx).clearUsedZips()
@@ -1560,6 +1606,8 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             WidgetPeriodicSyncJobService.scheduleFollowUpCheck(appCtx, delayMs = 30_000L)
           }
         }
+      } else if (config.webDashboardEnabled && !WidgetSyncService.isWebDashboardRunning.value) {
+        WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_START_WEB_DASHBOARD)
       }
     }
   }
@@ -1616,6 +1664,20 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         )
       }
       _openBuildsTabEvents.emit(Unit)
+    }
+  }
+
+  private fun startWebDashboardListener() {
+    viewModelScope.launch(Dispatchers.IO) {
+      LocalWebMirrorServer.isRunning.collect { running ->
+        val port = LocalWebMirrorServer.activePort.value.takeIf { it > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT
+        _uiState.update { it.copy(isWebDashboardRunning = running, webDashboardPort = port) }
+      }
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      LocalWebMirrorServer.stateChangedEvents.collect {
+        loadLocalStateIntoUi()
+      }
     }
   }
 

@@ -238,6 +238,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onSetConfirmBeforeInstall = viewModel::setConfirmBeforeInstall,
+            onSetWebDashboardEnabled = viewModel::setWebDashboardEnabled,
             onClearUsedZips = viewModel::clearUsedZips,
             onImportReposConf = viewModel::importReposConf,
             onExportReposConf = viewModel::exportReposConf,

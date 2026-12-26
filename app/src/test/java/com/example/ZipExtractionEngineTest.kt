@@ -4243,6 +4243,133 @@ class ZipExtractionEngineTest {
     assertTrue(savedOn.autoPipelineEnabled)
     assertTrue(com.example.engine.ExportFolderWatcher.loadConfig(context).autoPipelineEnabled)
   }
+
+  @Test
+  fun `LocalWebMirrorServer serves state HTML validates Host and toggles Auto Pipeline`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/web-mirror-demo"))
+    com.example.engine.ExportFolderWatcher.saveAutoPipelineEnabled(context, true)
+
+    assertTrue(com.example.web.LocalWebMirrorServer.start(context, port = 0))
+    try {
+      val port = com.example.web.LocalWebMirrorServer.activePort.value
+      assertTrue("Expected bound port > 0, got $port", port > 0)
+
+      // 1. GET / returns web dashboard HTML
+      val htmlConn = java.net.URL("http://127.0.0.1:$port/").openConnection() as java.net.HttpURLConnection
+      assertEquals(200, htmlConn.responseCode)
+      val html = htmlConn.inputStream.bufferedReader().readText()
+      assertTrue(html.contains("Archive Watcher"))
+      assertTrue(html.contains("/api/state"))
+
+      // 2. GET /api/state returns live JSON state
+      val stateConn = java.net.URL("http://127.0.0.1:$port/api/state").openConnection() as java.net.HttpURLConnection
+      assertEquals(200, stateConn.responseCode)
+      val stateJson = org.json.JSONObject(stateConn.inputStream.bufferedReader().readText())
+      assertEquals(port, stateJson.getInt("serverPort"))
+      assertTrue(stateJson.getJSONObject("autoPipeline").getBoolean("enabled"))
+
+      // 3. POST /api/actions/toggle-auto-pipeline toggles preference on device
+      val toggleConn =
+        (java.net.URL("http://127.0.0.1:$port/api/actions/toggle-auto-pipeline").openConnection() as java.net.HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          setRequestProperty("Content-Type", "application/json")
+          outputStream.use { it.write("""{"enabled":false}""".toByteArray(Charsets.UTF_8)) }
+        }
+      assertEquals(200, toggleConn.responseCode)
+      val toggleResp = org.json.JSONObject(toggleConn.inputStream.bufferedReader().readText())
+      assertTrue(toggleResp.getBoolean("ok"))
+      assertFalse(com.example.engine.ExportFolderWatcher.loadConfig(context).autoPipelineEnabled)
+
+      // 4. Rejects non-localhost Host header (DNS-rebinding protection)
+      val rawResponse =
+        java.net.Socket("127.0.0.1", port).use { sock ->
+          sock.soTimeout = 3000
+          sock.getOutputStream().write(
+            "GET /api/state HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1),
+          )
+          sock.getOutputStream().flush()
+          sock.getInputStream().bufferedReader().readText()
+        }
+      assertTrue("Expected 403 Forbidden for non-localhost Host, got: $rawResponse", rawResponse.startsWith("HTTP/1.1 403"))
+    } finally {
+      com.example.web.LocalWebMirrorServer.stop()
+      com.example.engine.ExportFolderWatcher.saveAutoPipelineEnabled(context, true)
+    }
+  }
+
+  @Test
+  fun `showInstalledNotification pops up high-priority Open App notification for updated launchable app`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val app = context as android.app.Application
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
+    WidgetSyncEngine.saveNotificationsEnabled(context, true)
+
+    val targetPkg = "com.example.updated_launchable_app"
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = targetPkg
+        versionName = "2.4.0"
+        @Suppress("DEPRECATION")
+        versionCode = 240
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = targetPkg
+            name = "Still Launcher"
+            nonLocalizedLabel = "Still Launcher"
+          }
+      }
+    shadowPm.installPackage(pkgInfo)
+    val launchComp = android.content.ComponentName(targetPkg, "$targetPkg.MainActivity")
+    val activityInfo =
+      android.content.pm.ActivityInfo().apply {
+        packageName = targetPkg
+        name = launchComp.className
+        exported = true
+        applicationInfo = pkgInfo.applicationInfo
+      }
+    val resolveInfo =
+      android.content.pm.ResolveInfo().apply {
+        this.activityInfo = activityInfo
+      }
+    val mainIntent =
+      android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+        `package` = targetPkg
+      }
+    @Suppress("DEPRECATION")
+    shadowPm.addResolveInfoForIntent(mainIntent, resolveInfo)
+
+    // Even when Archive Watcher is foregrounded, an updated launchable app gets a heads-up Open App popup
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    com.example.widget.WidgetNotificationHelper.showInstalledNotification(
+      context = context,
+      packageName = targetPkg,
+      repoSlug = "sfw5/still",
+      installedAtMs = System.currentTimeMillis(),
+      isUpdate = true,
+      versionName = "2.4.0",
+    )
+
+    val openNotifId = com.example.widget.WidgetNotificationHelper.openAppNotifId(targetPkg)
+    val openNotif = shadowNotifMgr.getNotification(openNotifId)
+    assertNotNull("Expected Open App notification popup on id $openNotifId", openNotif)
+    assertEquals(
+      "Still Launcher Updated",
+      openNotif.extras.getString(android.app.Notification.EXTRA_TITLE),
+    )
+    assertTrue(
+      "Expected Open App action button on notification",
+      openNotif.actions.orEmpty().any { it.title.toString() == "Open App" },
+    )
+    val startedLaunch = org.robolectric.Shadows.shadowOf(openNotif.contentIntent).savedIntent
+    assertEquals(targetPkg, startedLaunch.`package` ?: startedLaunch.component?.packageName)
+  }
 }
 
 

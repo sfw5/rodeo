@@ -197,6 +197,7 @@ data class WidgetConfig(
   val confirmBeforeInstall: Boolean = false,
   val pollIntervalSeconds: Int = 30,
   val repoVariantPrefs: Map<String, String> = emptyMap(),
+  val webDashboardEnabled: Boolean = false,
 )
 
 data class DiscoveredRepo(
@@ -298,6 +299,7 @@ object WidgetSyncEngine {
   private const val KEY_CONFIRM_BEFORE_INSTALL = "confirm_before_install"
   private const val KEY_AUTO_PIPELINE_DEFAULTS_V2 = "auto_pipeline_defaults_v2"
   private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
+  private const val KEY_WEB_DASHBOARD_ENABLED = "web_dashboard_enabled"
   private const val KEY_SNAPSHOT = "snapshot_json"
   private const val KEY_PENDING_INSTALL = "pending_install_json"
   private const val KEY_PENDING_INSTALLS_MAP = "pending_installs_map_json"
@@ -400,6 +402,7 @@ object WidgetSyncEngine {
       confirmBeforeInstall = prefs.getBoolean(KEY_CONFIRM_BEFORE_INSTALL, false),
       pollIntervalSeconds = prefs.getInt(KEY_POLL_INTERVAL, 30).coerceIn(15, 300),
       repoVariantPrefs = loadRepoVariantPrefs(appCtx),
+      webDashboardEnabled = prefs.getBoolean(KEY_WEB_DASHBOARD_ENABLED, false),
     )
   }
 
@@ -1752,7 +1755,14 @@ object WidgetSyncEngine {
         if (loadConfig(appCtx).notificationsEnabled &&
           markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, pending.repoSlug, notifRunKey)
         ) {
-          WidgetNotificationHelper.showInstalledNotification(appCtx, pending.packageName, pending.repoSlug, confirmedAt)
+          WidgetNotificationHelper.showInstalledNotification(
+            context = appCtx,
+            packageName = pending.packageName,
+            repoSlug = pending.repoSlug,
+            installedAtMs = confirmedAt,
+            isUpdate = confirmation.isUpdate,
+            versionName = confirmation.versionName,
+          )
         }
         emitPackageInstalledDeduped(
           AssistantEvent.PackageInstalled(
@@ -1871,7 +1881,14 @@ object WidgetSyncEngine {
     if (loadConfig(appCtx).notificationsEnabled &&
       markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, label, notifKey)
     ) {
-      WidgetNotificationHelper.showInstalledNotification(appCtx, cleanPkg, label, installedAt)
+      WidgetNotificationHelper.showInstalledNotification(
+        context = appCtx,
+        packageName = cleanPkg,
+        repoSlug = label,
+        installedAtMs = installedAt,
+        isUpdate = true,
+        versionName = installed?.versionName.orEmpty(),
+      )
     }
     emitPackageInstalledDeduped(
       AssistantEvent.PackageInstalled(
@@ -1973,6 +1990,15 @@ object WidgetSyncEngine {
       .edit()
       .putInt(KEY_POLL_INTERVAL, seconds.coerceIn(15, 300))
       .apply()
+    backupConfigAndToken(appCtx)
+  }
+
+  fun saveWebDashboardEnabled(context: Context, enabled: Boolean) {
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_WEB_DASHBOARD_ENABLED, enabled)
+      .commit()
     backupConfigAndToken(appCtx)
   }
 
@@ -3637,11 +3663,18 @@ object WidgetSyncEngine {
           it.stage == WidgetRepoStage.INSTALLED &&
             it.apkPackageName.equals(installedPkgHint, ignoreCase = true)
         }?.let { matched ->
-          val notifKey = matched.runId.takeIf { it > 0L } ?: matched.runNumber.toLong()
+          val notifKey = matched.runId.takeIf { it > 0L } ?: matched.installedVersionCode.takeIf { it > 0L } ?: matched.runNumber.toLong()
           if (loadConfig(appCtx).notificationsEnabled &&
             markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, matched.repoSlug, notifKey)
           ) {
-            WidgetNotificationHelper.showInstalledNotification(appCtx, installedPkgHint, matched.repoSlug)
+            WidgetNotificationHelper.showInstalledNotification(
+              context = appCtx,
+              packageName = installedPkgHint,
+              repoSlug = matched.repoSlug,
+              installedAtMs = matched.installedAtMs,
+              isUpdate = matched.isInstalledOnDevice,
+              versionName = matched.installedVersionName.ifBlank { matched.apkVersionName },
+            )
           }
           emitPackageInstalledDeduped(
             AssistantEvent.PackageInstalled(
@@ -3764,7 +3797,7 @@ object WidgetSyncEngine {
     updateRepoItem(appCtx, updated)
     WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
-    val notifKey = matched.runId.takeIf { it > 0L } ?: matched.runNumber.toLong()
+    val notifKey = matched.runId.takeIf { it > 0L } ?: installedCode.takeIf { it > 0L } ?: resolvedInstalledAt
     BuildActivityStore.record(
       appCtx,
       BuildActivityEntry(
@@ -3784,7 +3817,14 @@ object WidgetSyncEngine {
     if (loadConfig(appCtx).notificationsEnabled &&
       markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, matched.repoSlug, notifKey)
     ) {
-      WidgetNotificationHelper.showInstalledNotification(appCtx, packageName, matched.repoSlug, resolvedInstalledAt)
+      WidgetNotificationHelper.showInstalledNotification(
+        context = appCtx,
+        packageName = packageName,
+        repoSlug = matched.repoSlug,
+        installedAtMs = resolvedInstalledAt,
+        isUpdate = matched.isInstalledOnDevice,
+        versionName = installedName,
+      )
     }
     emitPackageInstalledDeduped(
       AssistantEvent.PackageInstalled(

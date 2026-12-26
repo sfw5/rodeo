@@ -17,6 +17,7 @@ import com.example.engine.ExportBuildPipeline
 import com.example.engine.ExportFolderWatcher
 import com.example.engine.TermuxApkBuilder
 import com.example.engine.TermuxStatusEvent
+import com.example.web.LocalWebMirrorServer
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -66,15 +67,24 @@ class WidgetSyncService : Service() {
     super.onCreate()
     WidgetNotificationHelper.ensureChannels(this)
     registerInstallReceiver()
+    if (WidgetSyncEngine.loadConfig(applicationContext).webDashboardEnabled) {
+      LocalWebMirrorServer.start(applicationContext)
+      _isWebDashboardRunning.value = LocalWebMirrorServer.isRunning.value
+    }
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val cfg = WidgetSyncEngine.loadConfig(applicationContext)
+    if (cfg.webDashboardEnabled) {
+      LocalWebMirrorServer.start(applicationContext)
+      _isWebDashboardRunning.value = LocalWebMirrorServer.isRunning.value
+    }
     val action =
       intent?.action
-        ?: if (WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
-          ACTION_START_MONITOR
-        } else {
-          ACTION_REFRESH
+        ?: when {
+          cfg.autoWatchEnabled -> ACTION_START_MONITOR
+          cfg.webDashboardEnabled -> ACTION_START_WEB_DASHBOARD
+          else -> ACTION_REFRESH
         }
     when (action) {
       ACTION_STOP_MONITOR -> {
@@ -82,8 +92,8 @@ class WidgetSyncService : Service() {
         WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
         WidgetPeriodicSyncJobService.cancelFollowUpCheck(applicationContext)
         stopMonitorLoop()
-        if (activeOneShotTasks == 0) stopSelf()
-        return START_NOT_STICKY
+        if (activeOneShotTasks == 0 && !_isWebDashboardRunning.value) stopSelf()
+        return if (_isWebDashboardRunning.value) START_STICKY else START_NOT_STICKY
       }
 
       ACTION_START_MONITOR -> {
@@ -91,11 +101,34 @@ class WidgetSyncService : Service() {
         WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
         if (!startForegroundCompat("Watching GitHub builds & export .zips…", isMonitorMode = true)) {
           WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 15_000L)
-          if (activeOneShotTasks == 0) stopSelf()
-          return START_NOT_STICKY
+          if (activeOneShotTasks == 0 && !_isWebDashboardRunning.value) stopSelf()
+          return if (_isWebDashboardRunning.value) START_STICKY else START_NOT_STICKY
         }
         startMonitorLoop()
         return START_STICKY
+      }
+
+      ACTION_START_WEB_DASHBOARD -> {
+        WidgetSyncEngine.saveWebDashboardEnabled(applicationContext, true)
+        val started = LocalWebMirrorServer.start(applicationContext)
+        _isWebDashboardRunning.value = started
+        val port = LocalWebMirrorServer.activePort.value.takeIf { it > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT
+        if (!startForegroundCompat("ADB Web Dashboard active on 127.0.0.1:$port", isMonitorMode = _isMonitorRunning.value)) {
+          if (!_isMonitorRunning.value && activeOneShotTasks == 0 && !started) stopSelf()
+          return if (started || _isMonitorRunning.value) START_STICKY else START_NOT_STICKY
+        }
+        return START_STICKY
+      }
+
+      ACTION_STOP_WEB_DASHBOARD -> {
+        WidgetSyncEngine.saveWebDashboardEnabled(applicationContext, false)
+        LocalWebMirrorServer.stop()
+        _isWebDashboardRunning.value = false
+        if (activeOneShotTasks == 0 && !_isMonitorRunning.value) {
+          stopSelf()
+          return START_NOT_STICKY
+        }
+        return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
       }
 
       ACTION_WATCH_TERMUX_BUILD -> {
@@ -143,8 +176,8 @@ class WidgetSyncService : Service() {
         val runningMonitor = _isMonitorRunning.value
         if (!startForegroundCompat(initialText, isMonitorMode = runningMonitor)) {
           WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 15_000L)
-          if (!_isMonitorRunning.value && activeOneShotTasks == 0) stopSelf()
-          return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
+          if (!_isMonitorRunning.value && !_isWebDashboardRunning.value && activeOneShotTasks == 0) stopSelf()
+          return if (_isMonitorRunning.value || _isWebDashboardRunning.value) START_STICKY else START_NOT_STICKY
         }
         synchronized(this) { activeOneShotTasks++ }
         scope.launch {
@@ -209,7 +242,7 @@ class WidgetSyncService : Service() {
             finishOneShotTask()
           }
         }
-        return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
+        return if (_isMonitorRunning.value || _isWebDashboardRunning.value) START_STICKY else START_NOT_STICKY
       }
     }
   }
@@ -492,7 +525,7 @@ class WidgetSyncService : Service() {
     val shouldStop =
       synchronized(this) {
         activeOneShotTasks = (activeOneShotTasks - 1).coerceAtLeast(0)
-        activeOneShotTasks == 0 && !_isMonitorRunning.value
+        activeOneShotTasks == 0 && !_isMonitorRunning.value && !_isWebDashboardRunning.value
       }
     if (shouldStop) {
       stopSelf()
@@ -564,6 +597,8 @@ class WidgetSyncService : Service() {
   override fun onDestroy() {
     val shouldKeepBackgroundSync = WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled
     stopMonitorLoop()
+    LocalWebMirrorServer.stop()
+    _isWebDashboardRunning.value = false
     if (shouldKeepBackgroundSync) {
       WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
       WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 30_000L)
@@ -581,6 +616,8 @@ class WidgetSyncService : Service() {
   companion object {
     const val ACTION_START_MONITOR = "com.example.widget.ACTION_START_MONITOR"
     const val ACTION_STOP_MONITOR = "com.example.widget.ACTION_STOP_MONITOR"
+    const val ACTION_START_WEB_DASHBOARD = "com.example.widget.ACTION_START_WEB_DASHBOARD"
+    const val ACTION_STOP_WEB_DASHBOARD = "com.example.widget.ACTION_STOP_WEB_DASHBOARD"
     const val ACTION_REFRESH = "com.example.widget.ACTION_REFRESH"
     const val ACTION_DOWNLOAD_REPO = "com.example.widget.ACTION_DOWNLOAD_REPO"
     const val ACTION_DOWNLOAD_ALL = "com.example.widget.ACTION_DOWNLOAD_ALL"
@@ -596,6 +633,9 @@ class WidgetSyncService : Service() {
 
     private val _isMonitorRunning = MutableStateFlow(false)
     val isMonitorRunning: StateFlow<Boolean> = _isMonitorRunning.asStateFlow()
+
+    private val _isWebDashboardRunning = MutableStateFlow(false)
+    val isWebDashboardRunning: StateFlow<Boolean> = _isWebDashboardRunning.asStateFlow()
 
     fun start(
       context: Context,

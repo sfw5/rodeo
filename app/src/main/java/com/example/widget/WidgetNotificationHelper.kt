@@ -47,6 +47,8 @@ object WidgetNotificationHelper {
   const val UNIFIED_NOTIF_ID = SYNC_NOTIF_ID
   const val BADGE_NOTIF_ID = 7099
   private const val BUILD_NOTIF_BASE = 7100
+  const val OPEN_APP_NOTIF_BASE = 7500
+  private const val OPEN_APP_NOTIF_RANGE = 4096
   const val EXTRA_STAGED_FOLDER_PATH = "extra_staged_folder_path"
   const val EXTRA_INSTALL_APK_PATH = "extra_install_apk_path"
   const val EXTRA_CONFIRM_INSTALL_APK_PATH = "extra_confirm_install_apk_path"
@@ -122,6 +124,7 @@ object WidgetNotificationHelper {
   @Volatile private var transientAlertState: TransientAlertState? = null
 
   private val recentToastAtMs = ConcurrentHashMap<String, Long>()
+  private val recentOpenAppNotifAtMs = ConcurrentHashMap<String, Long>()
   @Volatile private var activeToastRef: WeakReference<Toast>? = null
 
   fun isAppInForeground(): Boolean = startedActivityCount.get() > 0
@@ -391,11 +394,17 @@ object WidgetNotificationHelper {
     )
   }
 
+  fun openAppNotifId(packageName: String): Int =
+    OPEN_APP_NOTIF_BASE + (packageName.trim().lowercase().hashCode() and (OPEN_APP_NOTIF_RANGE - 1))
+
+  private fun isOpenAppNotifId(id: Int): Boolean =
+    id in OPEN_APP_NOTIF_BASE until (OPEN_APP_NOTIF_BASE + OPEN_APP_NOTIF_RANGE)
+
   private fun cancelSecondaryNotifications(mgr: NotificationManager) {
     mgr.cancel(BADGE_NOTIF_ID)
     runCatching {
       mgr.activeNotifications
-        .filter { it.id != UNIFIED_NOTIF_ID }
+        .filter { it.id != UNIFIED_NOTIF_ID && !isOpenAppNotifId(it.id) }
         .forEach { mgr.cancel(it.id) }
     }
   }
@@ -420,6 +429,7 @@ object WidgetNotificationHelper {
       pendingConfirmState = null
       transientAlertState = null
     }
+    recentOpenAppNotifAtMs.clear()
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     mgr.cancelAll()
   }
@@ -1499,10 +1509,82 @@ object WidgetNotificationHelper {
     packageName: String,
     repoSlug: String,
     installedAtMs: Long = 0L,
+    isUpdate: Boolean = true,
+    versionName: String = "",
   ) {
-    if (isAppInForeground() || !hasPermission(context)) return
     val appCtx = context.applicationContext
-    val cleanLabel = repoSlug.ifBlank { packageName }
+    if (!hasPermission(appCtx) || !WidgetSyncEngine.loadConfig(appCtx).notificationsEnabled) return
+
+    val cleanPkg = packageName.trim()
+    val cleanLabel = repoSlug.ifBlank { cleanPkg.ifBlank { "App" } }
+    val launchIntent =
+      cleanPkg.takeIf { it.isNotBlank() }?.let { pkg ->
+        runCatching { appCtx.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull()
+      }
+
+    if (launchIntent != null && !(isAppInForeground() && cleanPkg == appCtx.packageName)) {
+      val now = System.currentTimeMillis()
+      val dedupeKey = "${cleanPkg.lowercase()}:$installedAtMs"
+      val prevAt = recentOpenAppNotifAtMs[dedupeKey]
+      if (prevAt == null || (now - prevAt) >= 10_000L) {
+        if (recentOpenAppNotifAtMs.size > 32) {
+          recentOpenAppNotifAtMs.entries.removeIf { (_, ts) -> now - ts > 60_000L }
+        }
+        recentOpenAppNotifAtMs[dedupeKey] = now
+        val openIntent =
+          Intent(launchIntent).apply {
+            addFlags(
+              Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED,
+            )
+          }
+        val notifId = openAppNotifId(cleanPkg)
+        val openAppPi =
+          PendingIntent.getActivity(
+            appCtx,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+        val appDisplayName =
+          runCatching {
+            val ai = appCtx.packageManager.getApplicationInfo(cleanPkg, 0)
+            appCtx.packageManager.getApplicationLabel(ai).toString()
+          }.getOrNull()?.takeIf { it.isNotBlank() } ?: cleanLabel
+        val statusWord = if (isUpdate) "Updated" else "Installed"
+        val resolvedVersion =
+          versionName.trim().ifBlank {
+            runCatching {
+              com.example.engine.ApkPackageInstaller.getInstalledAppInfo(appCtx, cleanPkg)?.versionName.orEmpty()
+            }.getOrDefault("")
+          }
+        val body =
+          listOfNotNull(
+            resolvedVersion.takeIf { it.isNotBlank() }?.let { "v$it" },
+            "Ready to open",
+          ).joinToString(" · ")
+        val openNotif =
+          NotificationCompat.Builder(appCtx, CHANNEL_BUILDS)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("$appDisplayName $statusWord")
+            .setContentText(body)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
+            .setContentIntent(openAppPi)
+            .addAction(0, "Open App", openAppPi)
+            .setWhen(installedAtMs.takeIf { it > 0L } ?: now)
+            .setShowWhen(true)
+            .build()
+        val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        mgr.notify(notifId, openNotif)
+      }
+    }
+
+    if (isAppInForeground()) return
     val ts = FormatUtils.formatInstallTimestamp(installedAtMs)
     val bodyText =
       if (ts.isNotBlank()) "$packageName finished installing · $ts"

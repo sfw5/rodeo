@@ -27,12 +27,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Laptop
 import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -71,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.engine.TermuxApkBuilder
 import com.example.ui.theme.LocalStatusColors
+import com.example.web.LocalWebMirrorServer
 import com.example.widget.AutoPipelineGlanceWidgetReceiver
 import com.example.widget.BuildProgressGlanceWidgetReceiver
 import com.example.widget.WidgetNotificationHelper
@@ -102,6 +105,7 @@ fun SettingsTab(
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
   onSetConfirmBeforeInstall: (Boolean) -> Unit,
+  onSetWebDashboardEnabled: (Boolean) -> Unit,
   onClearUsedZips: () -> Unit,
   onImportReposConf: (Uri) -> Unit,
   onExportReposConf: () -> Unit,
@@ -865,6 +869,95 @@ fun SettingsTab(
             Icon(Icons.Outlined.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
             Text("Add Build Progress Widget", maxLines = 1)
+          }
+        }
+      }
+    }
+
+    // PC Web Dashboard (ADB) Card
+    item {
+      val webEnabled = state.widgetConfig.webDashboardEnabled
+      val port = state.webDashboardPort.takeIf { it > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT
+      val adbCmd = LocalWebMirrorServer.adbForwardCommand(port)
+      val webUrl = LocalWebMirrorServer.dashboardUrl(port)
+      Surface(
+        modifier = Modifier.fillMaxWidth().testTag("web_dashboard_settings_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.Laptop,
+              contentDescription = null,
+              tint =
+                if (state.isWebDashboardRunning) statusColors.success
+                else if (webEnabled) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+              modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+              Text(
+                text = "PC Web Dashboard (ADB)",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text =
+                  when {
+                    state.isWebDashboardRunning ->
+                      "Listening on 127.0.0.1:$port · Open $webUrl on PC after forwarding"
+                    webEnabled ->
+                      "Starting local ADB mirror server on port $port…"
+                    else ->
+                      "Mirror live builds, Auto Pipeline & install controls in a PC browser via ADB"
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = webEnabled,
+              onCheckedChange = onSetWebDashboardEnabled,
+              modifier = Modifier.testTag("web_dashboard_toggle"),
+            )
+          }
+
+          Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+          ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              Text(
+                text = adbCmd,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = "Stays forwarded while the ADB connection stays active; re-run after unplugging or rebooting, then open $webUrl.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+
+          OutlinedButton(
+            onClick = {
+              val mgr = context.getSystemService(android.content.ClipboardManager::class.java)
+              mgr?.setPrimaryClip(android.content.ClipData.newPlainText("ADB forward command", adbCmd))
+              onMessage("Copied: $adbCmd")
+            },
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("copy_adb_forward_button"),
+          ) {
+            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Copy ADB Forward Command", maxLines = 1)
           }
         }
       }
