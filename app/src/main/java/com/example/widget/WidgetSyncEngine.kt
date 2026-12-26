@@ -1549,7 +1549,7 @@ object WidgetSyncEngine {
     pendingInstallMutex.withLock {
       val appCtx = context.applicationContext
       val pending = loadPendingInstall(appCtx, targetPackageName) ?: return@withLock null
-      val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..120_000L
+      val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..(30L * 60L * 1000L)
       if (clearOnUnverified || !isRecent) {
         clearPendingInstall(appCtx, pending.packageName)
       }
@@ -1706,6 +1706,21 @@ object WidgetSyncEngine {
         _events.tryEmit(AssistantEvent.InstallNotCompleted(pending.repoSlug, msg))
         null
       }
+    }
+  }
+
+  fun notifyInstalledFallback(context: Context, packageName: String, repoLabel: String) {
+    val appCtx = context.applicationContext
+    val cleanPkg = packageName.trim()
+    if (cleanPkg.isBlank()) return
+    val label = repoLabel.trim().ifBlank { cleanPkg }
+    val installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, cleanPkg)
+    val installedAt = installed?.lastUpdateTime?.takeIf { it > 0L } ?: System.currentTimeMillis()
+    val notifKey = installed?.versionCode?.takeIf { it > 0L } ?: installedAt
+    if (loadConfig(appCtx).notificationsEnabled &&
+      markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, label, notifKey)
+    ) {
+      WidgetNotificationHelper.showInstalledNotification(appCtx, cleanPkg, label, installedAt)
     }
   }
 
@@ -2198,7 +2213,16 @@ object WidgetSyncEngine {
             !isNoApkRun(appCtx, it.repoSlug, it.runId, it.artifactId) &&
             !isInDownloadCooldown(it.repoSlug, it.runId, it.artifactId, now)
         }
-    if (snap.updatedAt == 0L || ageMs >= minIntervalMs || snap.activeCount > 0 || hasPendingDownload) {
+    val hasPendingStagedInstall =
+      cfg.autoInstallEnabled &&
+        !cfg.confirmBeforeInstall &&
+        snap.repos.any {
+          !it.isEffectivelyInstalled &&
+            it.stage == WidgetRepoStage.STAGED &&
+            it.stagedApkPath.isNotBlank() &&
+            File(it.stagedApkPath).exists()
+        }
+    if (snap.updatedAt == 0L || ageMs >= minIntervalMs || snap.activeCount > 0 || hasPendingDownload || hasPendingStagedInstall) {
       syncAllRepos(appCtx, allowAutoDownload = true)
     } else {
       snap

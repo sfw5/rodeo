@@ -79,7 +79,12 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
                 context = appCtx,
                 targetPackageName = targetPkg,
               )
-            WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
+            if (confirmed == null && targetPkg.isNotBlank()) {
+              WidgetSyncEngine.markPackageInstalled(appCtx, targetPkg)
+              WidgetSyncEngine.notifyInstalledFallback(appCtx, targetPkg, repoLabel)
+            } else {
+              WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
+            }
             val toastText =
               if (confirmed != null) {
                 val runPart = if (confirmed.runNumber > 0) " #${confirmed.runNumber}" else ""

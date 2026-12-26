@@ -3340,4 +3340,100 @@ class ZipExtractionEngineTest {
       tempDir.deleteRecursively()
     }
   }
+
+  @Test
+  fun `closed app background resumption schedules periodic and followup jobs and survives service restart`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as android.app.job.JobScheduler
+    scheduler.cancelAll()
+
+    WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/demo-app"))
+    WidgetSyncEngine.saveAutoWatchEnabled(context, true)
+
+    // 1. BOOT_COMPLETED and MY_PACKAGE_REPLACED schedule both periodic and follow-up jobs
+    val receiver = com.example.widget.BackgroundResumeReceiver()
+    receiver.onReceive(context, android.content.Intent(android.content.Intent.ACTION_BOOT_COMPLETED))
+    val afterBootIds = scheduler.allPendingJobs.map { it.id }.toSet()
+    assertTrue("Expected periodic job scheduled after boot", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID in afterBootIds)
+    assertTrue("Expected follow-up job scheduled after boot", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID_FOLLOWUP in afterBootIds)
+
+    // 2. Canceling follow-up removes JOB_ID_FOLLOWUP without clearing JOB_ID
+    com.example.widget.WidgetPeriodicSyncJobService.cancelFollowUpCheck(context)
+    val afterCancelIds = scheduler.allPendingJobs.map { it.id }.toSet()
+    assertTrue("Periodic job should remain scheduled", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID in afterCancelIds)
+    assertFalse("Follow-up job should be canceled", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID_FOLLOWUP in afterCancelIds)
+
+    receiver.onReceive(context, android.content.Intent(android.content.Intent.ACTION_MY_PACKAGE_REPLACED))
+    val afterUpdateIds = scheduler.allPendingJobs.map { it.id }.toSet()
+    assertTrue("Expected follow-up job rescheduled after app self-update", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID_FOLLOWUP in afterUpdateIds)
+
+    // 3. WidgetSyncService START_STICKY null-intent restart resumes monitor and onTaskRemoved/onTimeout hand off cleanly
+    scheduler.cancelAll()
+    val service = org.robolectric.Robolectric.buildService(com.example.widget.WidgetSyncService::class.java).create().get()
+    val startMode = service.onStartCommand(null, 0, 1)
+    assertEquals(android.app.Service.START_STICKY, startMode)
+
+    service.onTaskRemoved(null)
+    val afterTaskRemovedIds = scheduler.allPendingJobs.map { it.id }.toSet()
+    assertTrue("Expected periodic job after task removal", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID in afterTaskRemovedIds)
+    assertTrue("Expected follow-up job after task removal", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID_FOLLOWUP in afterTaskRemovedIds)
+
+    scheduler.cancelAll()
+    service.onTimeout(1, 0)
+    val afterTimeoutIds = scheduler.allPendingJobs.map { it.id }.toSet()
+    assertTrue("Expected periodic job after FGS timeout", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID in afterTimeoutIds)
+    assertTrue("Expected follow-up job after FGS timeout", com.example.widget.WidgetPeriodicSyncJobService.JOB_ID_FOLLOWUP in afterTimeoutIds)
+    service.onDestroy()
+
+    // 4. Delayed background install verification still succeeds within 30-minute window (e.g., 10 min after launch)
+    val pkgName = "com.example.delayedbg"
+    val tenMinAgo = System.currentTimeMillis() - (10L * 60L * 1000L)
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = pkgName
+        versionName = "2.1.0"
+        longVersionCode = 21L
+        lastUpdateTime = tenMinAgo + 120_000L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = pkgName
+            sourceDir = ""
+          }
+      }
+    shadowPm.installPackage(pkgInfo)
+
+    val pendingJson =
+      org.json.JSONObject().apply {
+        put("repoSlug", "owner/demo-app")
+        put("packageName", pkgName)
+        put("runNumber", 42)
+        put("versionName", "2.1.0")
+        put("expectedVersionCode", 21L)
+        put("expectedSha256", "")
+        put("prevLastUpdateTime", tenMinAgo - 60_000L)
+        put("startedAtMs", tenMinAgo)
+        put("isReinstall", false)
+        put("installSource", "github")
+        put("apkFileName", "demo-app.apk")
+      }
+    val mapObj = org.json.JSONObject().apply { put(pkgName, pendingJson) }
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE)
+      .edit()
+      .putString("pending_install_json", pendingJson.toString())
+      .putString("pending_installs_map_json", mapObj.toString())
+      .commit()
+
+    val verified =
+      WidgetSyncEngine.verifyPendingInstall(
+        context = context,
+        clearOnUnverified = false,
+        targetPackageName = pkgName,
+      )
+    assertNotNull("Pending install 10 minutes old should still verify cleanly", verified)
+    assertEquals(42, verified?.runNumber)
+    assertEquals(pkgName, verified?.packageName)
+  }
 }
+

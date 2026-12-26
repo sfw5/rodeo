@@ -69,11 +69,18 @@ class WidgetSyncService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    val action = intent?.action ?: ACTION_REFRESH
+    val action =
+      intent?.action
+        ?: if (WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
+          ACTION_START_MONITOR
+        } else {
+          ACTION_REFRESH
+        }
     when (action) {
       ACTION_STOP_MONITOR -> {
         WidgetSyncEngine.saveAutoWatchEnabled(applicationContext, false)
         WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
+        WidgetPeriodicSyncJobService.cancelFollowUpCheck(applicationContext)
         stopMonitorLoop()
         if (activeOneShotTasks == 0) stopSelf()
         return START_NOT_STICKY
@@ -82,7 +89,11 @@ class WidgetSyncService : Service() {
       ACTION_START_MONITOR -> {
         WidgetSyncEngine.saveAutoWatchEnabled(applicationContext, true)
         WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
-        startForegroundCompat("Watching GitHub builds & export .zips…", isMonitorMode = true)
+        if (!startForegroundCompat("Watching GitHub builds & export .zips…", isMonitorMode = true)) {
+          WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 15_000L)
+          if (activeOneShotTasks == 0) stopSelf()
+          return START_NOT_STICKY
+        }
         startMonitorLoop()
         return START_STICKY
       }
@@ -93,7 +104,11 @@ class WidgetSyncService : Service() {
         val outputDir = intent?.getStringExtra(EXTRA_TERMUX_OUTPUT_DIR).orEmpty()
         val startedAtMs = intent?.getLongExtra(EXTRA_TERMUX_STARTED_AT_MS, System.currentTimeMillis()) ?: System.currentTimeMillis()
         val watchKey = jobId.ifBlank { outputDir.ifBlank { projectName } }
-        startForegroundCompat("Building $projectName in Termux…", isMonitorMode = _isMonitorRunning.value)
+        if (!startForegroundCompat("Building $projectName in Termux…", isMonitorMode = _isMonitorRunning.value)) {
+          WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 20_000L)
+          if (!_isMonitorRunning.value && activeOneShotTasks == 0) stopSelf()
+          return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
+        }
         synchronized(this) { activeOneShotTasks++ }
         val previous = activeWatchJobs[watchKey]
         val watchJob =
@@ -126,7 +141,11 @@ class WidgetSyncService : Service() {
             else -> "Syncing GitHub builds…"
           }
         val runningMonitor = _isMonitorRunning.value
-        startForegroundCompat(initialText, isMonitorMode = runningMonitor)
+        if (!startForegroundCompat(initialText, isMonitorMode = runningMonitor)) {
+          WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 15_000L)
+          if (!_isMonitorRunning.value && activeOneShotTasks == 0) stopSelf()
+          return if (_isMonitorRunning.value) START_STICKY else START_NOT_STICKY
+        }
         synchronized(this) { activeOneShotTasks++ }
         scope.launch {
           try {
@@ -482,17 +501,39 @@ class WidgetSyncService : Service() {
     mgr.notify(WidgetNotificationHelper.SYNC_NOTIF_ID, notif)
   }
 
-  private fun startForegroundCompat(text: String, isMonitorMode: Boolean) {
+  private fun startForegroundCompat(text: String, isMonitorMode: Boolean): Boolean {
     val notif = WidgetNotificationHelper.buildSyncNotification(this, text, isMonitorMode = isMonitorMode)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-      startForeground(
-        WidgetNotificationHelper.SYNC_NOTIF_ID,
-        notif,
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-      )
-    } else {
-      startForeground(WidgetNotificationHelper.SYNC_NOTIF_ID, notif)
+    return runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          WidgetNotificationHelper.SYNC_NOTIF_ID,
+          notif,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+        )
+      } else {
+        startForeground(WidgetNotificationHelper.SYNC_NOTIF_ID, notif)
+      }
+      true
+    }.getOrDefault(false)
+  }
+
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
+      WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
+      WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 15_000L)
     }
+    super.onTaskRemoved(rootIntent)
+  }
+
+  override fun onTimeout(startId: Int, fgsType: Int) {
+    // Android 15+ enforces a 6-hour daily cap on dataSync foreground services.
+    // Stop cleanly and hand off to JobScheduler so closed-app downloads & installs continue uninterrupted.
+    stopMonitorLoop()
+    if (WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled) {
+      WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
+      WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 60_000L)
+    }
+    stopSelf(startId)
   }
 
   private fun registerInstallReceiver() {
@@ -517,7 +558,12 @@ class WidgetSyncService : Service() {
   }
 
   override fun onDestroy() {
+    val shouldKeepBackgroundSync = WidgetSyncEngine.loadConfig(applicationContext).autoWatchEnabled
     stopMonitorLoop()
+    if (shouldKeepBackgroundSync) {
+      WidgetPeriodicSyncJobService.ensureScheduled(applicationContext)
+      WidgetPeriodicSyncJobService.scheduleFollowUpCheck(applicationContext, delayMs = 30_000L)
+    }
     if (packageReceiverRegistered) {
       runCatching { unregisterReceiver(packageInstallReceiver) }
       packageReceiverRegistered = false

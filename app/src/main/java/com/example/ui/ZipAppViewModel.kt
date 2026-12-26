@@ -1080,6 +1080,18 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun onAppBackgrounded() {
     WidgetNotificationHelper.syncAppBadgeDot(appCtx)
+    viewModelScope.launch(Dispatchers.IO) {
+      val config = WidgetSyncEngine.loadConfig(appCtx)
+      WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
+      if (config.autoWatchEnabled) {
+        if (!WidgetSyncService.isMonitorRunning.value) {
+          val started = WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_START_MONITOR)
+          if (!started) {
+            WidgetPeriodicSyncJobService.scheduleFollowUpCheck(appCtx, delayMs = 30_000L)
+          }
+        }
+      }
+    }
   }
 
   fun refreshLocalStorage() {
