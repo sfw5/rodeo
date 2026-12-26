@@ -2687,4 +2687,187 @@ class ZipExtractionEngineTest {
     installedApk.delete()
     olderStagedApk.delete()
   }
+
+  @Test
+  fun `reconcile updates installed version and detailText without staged file and matches two-char repos`(): Unit = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+
+    val pkg = "com.example.xx"
+    val installedApk = File(context.cacheDir, "installed_xx_v250.apk").apply { writeText("installed-xx-v250") }
+    val appInfo =
+      android.content.pm.ApplicationInfo().apply {
+        packageName = pkg
+        sourceDir = installedApk.absolutePath
+      }
+    val pkgInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = pkg
+        versionName = "1.1.261225.1600"
+        @Suppress("DEPRECATION")
+        versionCode = 250
+        longVersionCode = 250L
+        lastUpdateTime = 1_760_000_000_000L
+        applicationInfo = appInfo
+      }
+    org.robolectric.Shadows.shadowOf(context.packageManager).installPackage(pkgInfo)
+
+    // 1. Two-character repo token ("sfw5/xx") matches exact package segment without false partial matches
+    assertEquals(
+      pkg,
+      WidgetSyncEngine.matchPackageFromCandidates(
+        repoSlug = "sfw5/xx",
+        candidates = listOf(pkg to "XX", "com.example.maxx" to "Maxx"),
+      ),
+    )
+
+    // 2. Installed item whose staged file was cleared and device was updated to a newer version
+    val staleInstalledItem =
+      RepoWidgetItem(
+        repoSlug = "sfw5/xx",
+        runNumber = 10,
+        stage = WidgetRepoStage.INSTALLED,
+        badgeText = "INSTALLED",
+        detailText = "v1.1.261224.1000 · Installed yesterday",
+        downloadUrl = "https://api.github.com/repos/sfw5/xx/actions/artifacts/10/zip",
+        stagedApkPath = "",
+        apkPackageName = pkg,
+        apkVersionName = "1.1.261224.1000",
+        apkVersionCode = 120L,
+        apkSha256 = "0000000000000000000000000000000000000000000000000000000000000000",
+        installedVersionName = "1.1.261224.1000",
+        installedVersionCode = 120L,
+        isInstalledOnDevice = true,
+      )
+    // 3. Installed item with blank sha and no staged file still refreshes detailText with live version
+    val noShaInstalledItem =
+      RepoWidgetItem(
+        repoSlug = "sfw5/xx-nosha",
+        runNumber = 11,
+        stage = WidgetRepoStage.INSTALLED,
+        badgeText = "INSTALLED",
+        detailText = "v1.0.0 · Installed yesterday",
+        apkPackageName = pkg,
+        installedVersionName = "1.0.0",
+        installedVersionCode = 100L,
+        isInstalledOnDevice = true,
+      )
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(repos = listOf(staleInstalledItem, noShaInstalledItem)),
+    )
+
+    val reconciled = WidgetSyncEngine.reconcileWithDevicePackages(context)
+    val updatedPrimary = reconciled.repos.first { it.repoSlug == "sfw5/xx" }
+    assertEquals(WidgetRepoStage.INSTALLED, updatedPrimary.stage)
+    assertEquals("INSTALLED", updatedPrimary.badgeText)
+    assertEquals(250L, updatedPrimary.installedVersionCode)
+    assertEquals("1.1.261225.1600", updatedPrimary.installedVersionName)
+    assertTrue("Expected updated version in detailText, got: ${updatedPrimary.detailText}", updatedPrimary.detailText.contains("1.1.261225.1600"))
+
+    val updatedNoSha = reconciled.repos.first { it.repoSlug == "sfw5/xx-nosha" }
+    assertEquals(250L, updatedNoSha.installedVersionCode)
+    assertEquals("1.1.261225.1600", updatedNoSha.installedVersionName)
+    assertTrue("Expected updated version in detailText, got: ${updatedNoSha.detailText}", updatedNoSha.detailText.contains("1.1.261225.1600"))
+
+    installedApk.delete()
+  }
+
+  @Test
+  fun `Termux version bump passes Gradle properties and handles multiline and single-quoted versionName`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/demo.zip",
+        outputDir = "/storage/emulated/0/Download/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "demo",
+      )
+    assertTrue(singleCmd.contains("-PawVersionCode=\"\$NEXT_VC\""))
+    assertTrue(singleCmd.contains("-PawVersionName=\"\$NEXT_VN\""))
+    assertTrue(singleCmd.contains("proj.findProperty(\"awVersionCode\")"))
+    assertTrue(singleCmd.contains("proj.afterEvaluate"))
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download",
+        returnPackageName = context.packageName,
+      )
+    assertTrue(dlCmd.contains("-PawVersionCode=\"\$NEXT_VC\""))
+    assertTrue(dlCmd.contains("-PawVersionName=\"\$NEXT_VN\""))
+
+    val bashBin = File("/usr/bin/bash").takeIf { it.exists() } ?: File("/bin/bash").takeIf { it.exists() }
+    if (bashBin != null) {
+      val syntaxProc = ProcessBuilder(bashBin.absolutePath, "-n").start()
+      syntaxProc.outputStream.bufferedWriter().use { it.write(dlCmd) }
+      assertEquals("bash -n failed for downloads pipeline", 0, syntaxProc.waitFor())
+
+      val tempHome = File(context.cacheDir, "aw_ver_multi_${System.currentTimeMillis()}").apply { mkdirs() }
+      File(tempHome, ".archivewatcher").mkdirs()
+
+      // Case A: multiline Kotlin DSL versionName (like app/build.gradle.kts)
+      val multiProj = File(tempHome, "multi/app").apply { mkdirs() }
+      File(multiProj, "build.gradle.kts").writeText(
+        """
+        android {
+          defaultConfig {
+            applicationId = "com.example.multiline"
+            versionCode = 10
+            versionName =
+              providers.environmentVariable("AW_VERSION_NAME").orNull
+                ?.takeIf { it.isNotBlank() }
+                ?: "1.1.260101.0000"
+          }
+        }
+        """.trimIndent(),
+      )
+
+      // Case B: single-quoted Groovy versionName
+      val groovyProj = File(tempHome, "groovy/app").apply { mkdirs() }
+      val groovyGradle =
+        File(groovyProj, "build.gradle").apply {
+          writeText(
+            """
+            android {
+              defaultConfig {
+                applicationId 'com.example.groovy'
+                versionCode 12
+                versionName '2.3.0'
+              }
+            }
+            """.trimIndent(),
+          )
+        }
+
+      val fnStart = singleCmd.indexOf("bump_project_version() {")
+      val fnEnd = singleCmd.indexOf("\n      sync_keystore", fnStart).takeIf { it > fnStart }
+        ?: singleCmd.indexOf("\nsync_keystore", fnStart)
+      val fnBody = singleCmd.substring(fnStart, fnEnd)
+      val testScript =
+        """
+        export HOME="${tempHome.absolutePath}"
+        $fnBody
+        bump_project_version "${multiProj.parentFile!!.absolutePath}" "multi" 0
+        printf 'MULTI|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        bump_project_version "${groovyProj.parentFile!!.absolutePath}" "groovy" 0
+        printf 'GROOVY|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        """.trimIndent()
+
+      val runProc = ProcessBuilder(bashBin.absolutePath, "-c", testScript).start()
+      val stdout = runProc.inputStream.bufferedReader().readText()
+      val stderr = runProc.errorStream.bufferedReader().readText()
+      assertEquals("multiline/groovy bash test failed: $stderr", 0, runProc.waitFor())
+
+      val multiLine = stdout.lines().first { it.startsWith("MULTI|") }.split("|")
+      assertTrue("Expected 1.1.yyMMdd.HHmm for multiline versionName, got ${multiLine[2]}", Regex("""^1\.1\.\d{6}\.\d{4}$""").matches(multiLine[2]))
+
+      val groovyLine = stdout.lines().first { it.startsWith("GROOVY|") }.split("|")
+      assertTrue("Expected 2.3.yyMMdd.HHmm for groovy versionName, got ${groovyLine[2]}", Regex("""^2\.3\.\d{6}\.\d{4}$""").matches(groovyLine[2]))
+      val rewrittenGroovy = groovyGradle.readText()
+      assertTrue("Expected Groovy single-quoted versionName to be rewritten, got:\n$rewrittenGroovy", rewrittenGroovy.contains("versionName '${groovyLine[2]}'"))
+
+      tempHome.deleteRecursively()
+    }
+  }
 }

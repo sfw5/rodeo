@@ -720,7 +720,7 @@ object TermuxApkBuilder {
         [ "${'$'}NEXT_VC" -gt 2147000000 ] && NEXT_VC=2147000000
         local major_minor=""
         if [ -n "${'$'}gf" ]; then
-          major_minor="${'$'}(grep -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)' "${'$'}gf" | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+          major_minor="${'$'}(grep -A 4 -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)' "${'$'}gf" | head -n5 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
         fi
         [ -n "${'$'}major_minor" ] || major_minor="1.0"
         NEXT_VN="${'$'}{major_minor}.${'$'}{utc_stamp}"
@@ -731,13 +731,15 @@ object TermuxApkBuilder {
         AW_VERSION_INIT_SCRIPT="${'$'}HOME/.archivewatcher/aw_version.init.gradle"
         printf '%s\n' \
           'gradle.beforeProject { proj ->' \
-          '  def vcStr = System.getenv("AW_VERSION_CODE")' \
-          '  def vnStr = System.getenv("AW_VERSION_NAME")' \
+          '  def vcStr = (proj.findProperty("awVersionCode") ?: System.getenv("AW_VERSION_CODE"))?.toString()?.trim()' \
+          '  def vnStr = (proj.findProperty("awVersionName") ?: System.getenv("AW_VERSION_NAME"))?.toString()?.trim()' \
           '  if (!vcStr && !vnStr) return' \
           '  proj.plugins.withId("com.android.application") {' \
+          '    def appliedViaComponents = false' \
           '    try {' \
           '      def comps = proj.extensions.findByName("androidComponents")' \
           '      if (comps != null) {' \
+          '        appliedViaComponents = true' \
           '        comps.finalizeDsl { ext ->' \
           '          if (vcStr) { try { ext.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
           '          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
@@ -750,11 +752,22 @@ object TermuxApkBuilder {
           '        }' \
           '      }' \
           '    } catch (Throwable ignored) {}' \
+          '    if (!appliedViaComponents) {' \
+          '      proj.afterEvaluate {' \
+          '        try {' \
+          '          def androidExt = proj.extensions.findByName("android")' \
+          '          if (androidExt != null && androidExt.defaultConfig != null) {' \
+          '            if (vcStr) { try { androidExt.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
+          '            if (vnStr) { try { androidExt.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
+          '          }' \
+          '        } catch (Throwable ignored) {}' \
+          '      }' \
+          '    }' \
           '  }' \
           '}' > "${'$'}AW_VERSION_INIT_SCRIPT" 2>/dev/null || AW_VERSION_INIT_SCRIPT=""
         if [ -n "${'$'}gf" ]; then
           sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1${'$'}{NEXT_VC}/" "${'$'}gf" 2>/dev/null || true
-          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/" "${'$'}gf" 2>/dev/null || true
+          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*')[^']+(')/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+')[^']+(')/\1${'$'}{NEXT_VN}\2/" "${'$'}gf" 2>/dev/null || true
         fi
       }
     """.trimIndent()
@@ -882,9 +895,9 @@ object TermuxApkBuilder {
                   cd "${'$'}src_root"
                   if [ -f "./gradlew" ]; then
                     sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
+                    chmod +x ./gradlew && ./gradlew assembleDebug ${'$'}init_arg -PawVersionCode="${'$'}NEXT_VC" -PawVersionName="${'$'}NEXT_VN" ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
                   elif command -v gradle >/dev/null 2>&1; then
-                    gradle assembleDebug ${'$'}init_arg ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
+                    gradle assembleDebug ${'$'}init_arg -PawVersionCode="${'$'}NEXT_VC" -PawVersionName="${'$'}NEXT_VN" ${'$'}aapt_arg --no-daemon --no-configuration-cache --stacktrace
                   else
                     echo "Neither ./gradlew nor gradle is available in Termux"
                     exit 1
@@ -1091,9 +1104,9 @@ object TermuxApkBuilder {
         cd "${'$'}SRC_ROOT"
         if [ -f "./gradlew" ]; then
           sed -i 's/\r${'$'}//' ./gradlew 2>/dev/null || true
-          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
+          chmod +x ./gradlew && ./gradlew "${'$'}TASK" ${'$'}INIT_ARG -PawVersionCode="${'$'}NEXT_VC" -PawVersionName="${'$'}NEXT_VN" ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
         elif command -v gradle >/dev/null 2>&1; then
-          gradle "${'$'}TASK" ${'$'}INIT_ARG ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
+          gradle "${'$'}TASK" ${'$'}INIT_ARG -PawVersionCode="${'$'}NEXT_VC" -PawVersionName="${'$'}NEXT_VN" ${'$'}AAPT_ARG --no-daemon --no-configuration-cache --stacktrace
         else
           echo "[ERROR] No ./gradlew or gradle found"
           exit 1

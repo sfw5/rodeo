@@ -518,42 +518,77 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun openInstalledViaDialog(item: RepoWidgetItem) {
-    _uiState.update {
-      it.copy(
-        installedViaDialog = InstalledViaDialogState(
-          repoSlug = item.repoSlug,
-          displayName = item.repoSlug,
-          packageName = item.apkPackageName,
-          source = item.installedVia,
-          versionName = item.installedVersionName.ifBlank { item.apkVersionName },
-          versionCode = item.installedVersionCode.takeIf { c -> c > 0L } ?: item.apkVersionCode,
-          installedAtMs = item.installedAtMs,
-          runNumber = item.runNumber,
-          downloadUrl = item.downloadUrl,
-          apkFileName = item.assetName,
-          apkSha256 = item.apkSha256,
-        ),
+    val initialDialog =
+      InstalledViaDialogState(
+        repoSlug = item.repoSlug,
+        displayName = item.repoSlug,
+        packageName = item.apkPackageName,
+        source = item.installedVia,
+        versionName = item.installedVersionName.ifBlank { item.apkVersionName },
+        versionCode = item.installedVersionCode.takeIf { c -> c > 0L } ?: item.apkVersionCode,
+        installedAtMs = item.installedAtMs,
+        runNumber = item.runNumber,
+        downloadUrl = item.downloadUrl,
+        apkFileName = item.assetName,
+        apkSha256 = item.installedApkSha256.ifBlank { item.apkSha256 },
       )
+    _uiState.update { it.copy(installedViaDialog = initialDialog) }
+    viewModelScope.launch(Dispatchers.IO) {
+      val live = WidgetSyncEngine.resolveInstalledViaDetails(appCtx, item)
+      _uiState.update { state ->
+        if (state.installedViaDialog?.repoSlug != item.repoSlug) return@update state
+        state.copy(
+          installedViaDialog =
+            state.installedViaDialog.copy(
+              displayName = live.displayName.ifBlank { item.repoSlug },
+              packageName = live.packageName.ifBlank { item.apkPackageName },
+              source = live.source,
+              versionName = live.versionName.ifBlank { state.installedViaDialog.versionName },
+              versionCode = live.versionCode.takeIf { c -> c > 0L } ?: state.installedViaDialog.versionCode,
+              installedAtMs = live.installedAtMs.takeIf { ts -> ts > 0L } ?: state.installedViaDialog.installedAtMs,
+              runNumber = live.runNumber,
+              apkFileName = live.apkFileName.ifBlank { state.installedViaDialog.apkFileName },
+              apkSha256 = live.apkSha256.ifBlank { state.installedViaDialog.apkSha256 },
+            ),
+        )
+      }
     }
   }
 
   fun openInstalledViaConfirmationDialog(confirmation: InstallConfirmation) {
-    _uiState.update {
-      it.copy(
-        installedViaDialog = InstalledViaDialogState(
-          repoSlug = confirmation.repoSlug,
-          displayName = confirmation.repoSlug,
-          packageName = confirmation.packageName,
-          source = confirmation.installedVia,
-          versionName = confirmation.versionName,
-          versionCode = confirmation.versionCode,
-          installedAtMs = confirmation.installedAtMs,
-          runNumber = confirmation.runNumber,
-          downloadUrl = "",
-          apkFileName = "",
-          apkSha256 = "",
-        ),
+    val initialDialog =
+      InstalledViaDialogState(
+        repoSlug = confirmation.repoSlug,
+        displayName = confirmation.repoSlug,
+        packageName = confirmation.packageName,
+        source = confirmation.installedVia,
+        versionName = confirmation.versionName,
+        versionCode = confirmation.versionCode,
+        installedAtMs = confirmation.installedAtMs,
+        runNumber = confirmation.runNumber,
+        downloadUrl = "",
+        apkFileName = confirmation.apkFileName,
+        apkSha256 = confirmation.apkSha256,
       )
+    _uiState.update { it.copy(installedViaDialog = initialDialog) }
+    viewModelScope.launch(Dispatchers.IO) {
+      val live = WidgetSyncEngine.resolveInstalledViaDetails(appCtx, confirmation)
+      _uiState.update { state ->
+        if (state.installedViaDialog?.packageName != confirmation.packageName) return@update state
+        state.copy(
+          installedViaDialog =
+            state.installedViaDialog.copy(
+              displayName = live.displayName.ifBlank { state.installedViaDialog.displayName },
+              source = live.source,
+              versionName = live.versionName.ifBlank { state.installedViaDialog.versionName },
+              versionCode = live.versionCode.takeIf { c -> c > 0L } ?: state.installedViaDialog.versionCode,
+              installedAtMs = live.installedAtMs.takeIf { ts -> ts > 0L } ?: state.installedViaDialog.installedAtMs,
+              runNumber = live.runNumber,
+              apkFileName = live.apkFileName.ifBlank { state.installedViaDialog.apkFileName },
+              apkSha256 = live.apkSha256.ifBlank { state.installedViaDialog.apkSha256 },
+            ),
+        )
+      }
     }
   }
 
