@@ -105,6 +105,12 @@ fun MainScreen(viewModel: ZipAppViewModel) {
     }
   }
 
+  LaunchedEffect(Unit) {
+    viewModel.openBuildsTabEvents.collect {
+      currentTab = AssistantTab.BUILDS
+    }
+  }
+
   Scaffold(
     contentWindowInsets = WindowInsets.safeDrawing,
     snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -195,6 +201,8 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onInstallApk = { file -> viewModel.installApkFile(file) },
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
             onDismissInstallConfirmation = viewModel::dismissInstallConfirmation,
+            onDismissBuildStarted = viewModel::dismissBuildStartedBanner,
+            onClearBuildActivities = viewModel::clearBuildActivities,
             onOpenInstalledVia = viewModel::openInstalledViaDialog,
             onOpenInstalledViaConfirmation = viewModel::openInstalledViaConfirmationDialog,
             onExtractAndBuildZip = viewModel::extractAndBuildPickedZip,

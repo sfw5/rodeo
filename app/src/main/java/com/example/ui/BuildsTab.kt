@@ -25,14 +25,18 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.PlayCircleOutline
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
@@ -42,6 +46,7 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,7 +56,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +71,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
 import com.example.ui.theme.LocalStatusColors
+import com.example.widget.BuildActivityEntry
+import com.example.widget.BuildActivityType
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
@@ -80,6 +90,8 @@ fun BuildsTab(
   onInstallApk: (File) -> Unit,
   onOpenInstallPermission: () -> Unit,
   onDismissInstallConfirmation: () -> Unit,
+  onDismissBuildStarted: () -> Unit,
+  onClearBuildActivities: () -> Unit,
   onOpenInstalledVia: (RepoWidgetItem) -> Unit,
   onOpenInstalledViaConfirmation: (InstallConfirmation) -> Unit,
   onExtractAndBuildZip: (Uri) -> Unit,
@@ -254,6 +266,28 @@ fun BuildsTab(
             Spacer(modifier = Modifier.width(6.dp))
             Text("Sync", maxLines = 1)
           }
+        }
+      }
+    }
+
+    // Live Build Started Banner
+    item {
+      AnimatedVisibility(visible = state.activeBuildStartedBanner != null) {
+        state.activeBuildStartedBanner?.let { started ->
+          BuildStartedBanner(
+            entry = started,
+            onOpenAction = {
+              when {
+                started.htmlUrl.isNotBlank() -> {
+                  runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(started.htmlUrl)))
+                  }.onFailure { onMessage("No browser available") }
+                }
+                started.source == InstallSource.EXPORTS -> onOpenTermux()
+              }
+            },
+            onDismiss = onDismissBuildStarted,
+          )
         }
       }
     }
@@ -651,6 +685,247 @@ fun BuildsTab(
           },
           onOpenInstalledVia = { onOpenInstalledVia(item) },
         )
+      }
+    }
+
+    // Recent Build Activity Feed (Build Started, Build Complete, Installed, Build Failed)
+    if (state.buildActivities.isNotEmpty()) {
+      item {
+        BuildActivityCard(
+          activities = state.buildActivities,
+          onOpenUrl = { url ->
+            if (url.isNotBlank()) {
+              runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+              }.onFailure { onMessage("No browser available") }
+            }
+          },
+          onClear = onClearBuildActivities,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun BuildStartedBanner(
+  entry: BuildActivityEntry,
+  onOpenAction: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  val hasAction = entry.htmlUrl.isNotBlank() || entry.source == InstallSource.EXPORTS
+  val actionLabel = if (entry.htmlUrl.isNotBlank()) "View Run" else "Termux"
+
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("build_started_banner"),
+    shape = MaterialTheme.shapes.large,
+    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+    border = BorderStroke(1.dp, statusColors.active.copy(alpha = 0.55f)),
+  ) {
+    Column(
+      modifier = Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.PlayCircleOutline,
+          contentDescription = "Build started",
+          tint = statusColors.active,
+          modifier = Modifier.size(24.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+          Text(
+            text = "Build Started",
+            style = MaterialTheme.typography.titleSmall,
+            color = statusColors.active,
+          )
+          Text(
+            text = listOf(entry.title, entry.detail).filter { it.isNotBlank() }.joinToString(" · "),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          if (entry.timestampMs > 0L) {
+            Text(
+              text = "Started ${FormatUtils.formatInstallTimestamp(entry.timestampMs)}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("build_started_timestamp"),
+            )
+          }
+        }
+        if (hasAction) {
+          TextButton(
+            onClick = onOpenAction,
+            modifier = Modifier.height(48.dp).testTag("build_started_action_button"),
+          ) {
+            Text(actionLabel, maxLines = 1)
+          }
+        }
+        IconButton(
+          onClick = onDismiss,
+          modifier = Modifier.testTag("build_started_dismiss_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Close,
+            contentDescription = "Dismiss build started banner",
+            modifier = Modifier.size(18.dp),
+          )
+        }
+      }
+      LinearProgressIndicator(
+        color = statusColors.active,
+        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth().padding(end = 10.dp).height(4.dp).clip(CircleShape),
+      )
+    }
+  }
+}
+
+@Composable
+private fun BuildActivityCard(
+  activities: List<BuildActivityEntry>,
+  onOpenUrl: (String) -> Unit,
+  onClear: () -> Unit,
+) {
+  val statusColors = LocalStatusColors.current
+  var expanded by remember { mutableStateOf(false) }
+  val visibleEntries = if (expanded) activities else activities.take(5)
+
+  Surface(
+    modifier = Modifier.fillMaxWidth().testTag("build_activity_card"),
+    shape = MaterialTheme.shapes.large,
+    color = MaterialTheme.colorScheme.surface,
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+  ) {
+    Column(
+      modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.History,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp),
+          )
+          Text(
+            text = "Build Activity",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+          )
+        }
+        TextButton(
+          onClick = onClear,
+          modifier = Modifier.height(48.dp).testTag("clear_build_activity_button"),
+        ) {
+          Text("Clear", maxLines = 1)
+        }
+      }
+
+      visibleEntries.forEachIndexed { index, entry ->
+        if (index > 0) {
+          HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        }
+        val (icon, tint, pillBg) =
+          when (entry.type) {
+            BuildActivityType.BUILD_STARTED ->
+              Triple(Icons.Outlined.PlayCircleOutline, statusColors.active, MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f))
+            BuildActivityType.BUILD_COMPLETE ->
+              Triple(Icons.Outlined.Build, statusColors.warning, statusColors.warningContainer)
+            BuildActivityType.INSTALLED ->
+              Triple(Icons.Outlined.CheckCircle, statusColors.success, statusColors.successContainer)
+            BuildActivityType.BUILD_FAILED ->
+              Triple(Icons.Outlined.ErrorOutline, statusColors.error, statusColors.errorContainer)
+          }
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("build_activity_item_${entry.id}"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Icon(
+            imageVector = icon,
+            contentDescription = entry.type.label,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+          )
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Surface(shape = MaterialTheme.shapes.small, color = pillBg) {
+                Text(
+                  text = entry.type.label,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = tint,
+                  modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+              }
+              Text(
+                text = entry.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (entry.detail.isNotBlank()) {
+              Text(
+                text = entry.detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            if (entry.timestampMs > 0L) {
+              Text(
+                text = "${FormatUtils.formatInstallTimestamp(entry.timestampMs)} (${FormatUtils.formatRelativeTime(entry.timestampMs)})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+          if (entry.htmlUrl.isNotBlank()) {
+            IconButton(
+              onClick = { onOpenUrl(entry.htmlUrl) },
+              modifier = Modifier.testTag("build_activity_open_${entry.id}"),
+            ) {
+              Icon(
+                imageVector = Icons.Outlined.OpenInBrowser,
+                contentDescription = "Open build run for ${entry.title}",
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+        }
+      }
+
+      if (activities.size > 5) {
+        TextButton(
+          onClick = { expanded = !expanded },
+          modifier = Modifier.align(Alignment.End).height(48.dp).testTag("toggle_build_activity_expand"),
+        ) {
+          Text(if (expanded) "Show less" else "Show all (${activities.size})")
+        }
       }
     }
   }

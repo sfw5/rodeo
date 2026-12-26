@@ -771,7 +771,7 @@ fun SettingsTab(
           ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
               Text(
-                text = "Build Successful, Ready & Installed",
+                text = "Build Started, Complete & Installed",
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
               )

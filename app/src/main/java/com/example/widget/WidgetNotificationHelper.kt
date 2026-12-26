@@ -45,6 +45,8 @@ object WidgetNotificationHelper {
   const val EXTRA_SKIP_CONFIRM_ONCE = "extra_skip_confirm_once"
   const val EXTRA_CANCEL_NOTIF_ID = "extra_cancel_notif_id"
   const val EXTRA_REPO_SLUG = "extra_repo_slug"
+  const val EXTRA_OPEN_BUILD_ACTIVITY = "extra_open_build_activity"
+  const val EXTRA_ACTIVITY_REPO = "extra_activity_repo"
 
   private val startedActivityCount = AtomicInteger(0)
 
@@ -369,6 +371,76 @@ object WidgetNotificationHelper {
     }
 
     return builder.build()
+  }
+
+  fun showBuildStartedNotification(
+    context: Context,
+    titleLabel: String,
+    detail: String = "",
+    runNumber: Int = 0,
+    startedAtMs: Long = System.currentTimeMillis(),
+    progressPercent: Int = 0,
+    htmlUrl: String = "",
+  ) {
+    if (isAppInForeground() || !hasPermission(context)) return
+    val cleanLabel = titleLabel.trim().ifBlank { "Archive Watcher" }
+    ensureChannels(context)
+    val slugHash = cleanLabel.lowercase().hashCode()
+    val openIntent =
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        putExtra(EXTRA_OPEN_BUILD_ACTIVITY, true)
+        putExtra(EXTRA_ACTIVITY_REPO, cleanLabel)
+      }
+    val openPi =
+      PendingIntent.getActivity(
+        context,
+        slugHash + 41,
+        openIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    val ts = FormatUtils.formatInstallTimestamp(startedAtMs)
+    val baseDetail =
+      when {
+        detail.isNotBlank() -> detail
+        runNumber > 0 -> "Run #$runNumber building now"
+        else -> "Compiling APK in the background"
+      }
+    val contentText =
+      if (ts.isNotBlank()) "$baseDetail · $ts"
+      else baseDetail
+    val builder =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(android.R.drawable.stat_sys_download)
+        .setContentTitle("Build Started · $cleanLabel")
+        .setContentText(contentText)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setNumber(1)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setAutoCancel(true)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(openPi)
+    if (progressPercent in 1..99) {
+      builder.setProgress(100, progressPercent, false)
+    } else {
+      builder.setProgress(0, 0, true)
+    }
+    if (startedAtMs > 0L) {
+      builder.setWhen(startedAtMs).setShowWhen(true)
+    }
+    if (htmlUrl.isNotBlank()) {
+      val viewPi =
+        PendingIntent.getActivity(
+          context,
+          slugHash + 42,
+          Intent(Intent.ACTION_VIEW, Uri.parse(htmlUrl)),
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      builder.addAction(0, "View Run", viewPi)
+    }
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.notify(repoNotifId(cleanLabel), builder.build())
   }
 
   fun showBuildSuccessfulNotification(context: Context, item: RepoWidgetItem) {
@@ -868,7 +940,7 @@ object WidgetNotificationHelper {
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
         .setContentTitle("GitHub Assistant Alerts Active")
-        .setContentText("You'll receive Ready to Install and Installed alerts here.")
+        .setContentText("You'll receive Build Started, Build Complete, and Installed alerts here.")
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setContentIntent(openPi)

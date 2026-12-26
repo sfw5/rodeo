@@ -1306,6 +1306,15 @@ object TermuxApkBuilder {
             command = cmd,
           )
         recordJob(appCtx, job)
+        com.example.widget.WidgetSyncEngine.notifyBuildStarted(
+          context = appCtx,
+          repoSlug = job.projectName,
+          branch = variant.ifBlank { "debug" },
+          workflowTitle = "Termux build",
+          startedAtMs = nowMs,
+          source = com.example.widget.InstallSource.EXPORTS,
+          dedupeId = "build_started:termux:$jobId",
+        )
         com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(appCtx)
         com.example.widget.WidgetSyncService.startWatchTermuxBuild(
           context = appCtx,
@@ -1502,6 +1511,17 @@ object TermuxApkBuilder {
             command = cmd,
           )
         recordJob(appCtx, job)
+        if (!continuousWatch) {
+          com.example.widget.WidgetSyncEngine.notifyBuildStarted(
+            context = appCtx,
+            repoSlug = job.projectName,
+            branch = "debug",
+            workflowTitle = "Download/*.zip auto-pipeline",
+            startedAtMs = nowMs,
+            source = com.example.widget.InstallSource.EXPORTS,
+            dedupeId = "build_started:termux:$jobId",
+          )
+        }
         if (background && !continuousWatch) {
           com.example.widget.WidgetSyncService.startWatchTermuxBuild(
             context = appCtx,

@@ -9,6 +9,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.*
 import com.example.widget.AssistantEvent
+import com.example.widget.BuildActivityEntry
+import com.example.widget.BuildActivityStore
+import com.example.widget.BuildActivityType
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
@@ -86,6 +89,8 @@ data class ZipUiState(
   val isExtractingPickedZip: Boolean = false,
   val isInstallingAll: Boolean = false,
   val lastInstallConfirmation: InstallConfirmation? = null,
+  val activeBuildStartedBanner: BuildActivityEntry? = null,
+  val buildActivities: List<BuildActivityEntry> = emptyList(),
   val pendingInstallConfirmation: PendingInstallConfirmationState? = null,
   val installedViaDialog: InstalledViaDialogState? = null,
   val pendingSignatureMismatch: PendingSignatureMismatchState? = null,
@@ -106,17 +111,22 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private val _openSettingsTabEvents = MutableSharedFlow<Unit>()
   val openSettingsTabEvents: SharedFlow<Unit> = _openSettingsTabEvents.asSharedFlow()
 
+  private val _openBuildsTabEvents = MutableSharedFlow<Unit>()
+  val openBuildsTabEvents: SharedFlow<Unit> = _openBuildsTabEvents.asSharedFlow()
+
   private var monitorJob: Job? = null
   private var activeSyncJob: Job? = null
   private var termuxEventJob: Job? = null
   private var widgetSnapshotJob: Job? = null
   private var widgetEventJob: Job? = null
+  private var buildActivityJob: Job? = null
   private val activeSyncCount = AtomicInteger(0)
   @Volatile private var lastAutoSyncAtMs: Long = 0L
 
   init {
     startWidgetSnapshotListener()
     startWidgetEventListener()
+    startBuildActivityListener()
     startTermuxEventListener()
     startSyncJob(
       emitReadyToast = true,
@@ -150,6 +160,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
     val zips = ZipExtractionEngine(appCtx).listUsedZips()
     val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
+    val activities = BuildActivityStore.load(appCtx)
 
     _uiState.update {
       it.copy(
@@ -162,6 +173,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
         usedZips = zips,
         canInstallPackages = canInstall,
         lastInstallConfirmation = lastConfirm ?: it.lastInstallConfirmation,
+        buildActivities = activities,
       )
     }
   }
@@ -1119,6 +1131,46 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun dismissBuildStartedBanner() {
+    _uiState.update { it.copy(activeBuildStartedBanner = null) }
+  }
+
+  fun clearBuildActivities() {
+    viewModelScope.launch(Dispatchers.IO) {
+      BuildActivityStore.clear(appCtx)
+      _uiState.update { it.copy(buildActivities = emptyList(), activeBuildStartedBanner = null) }
+    }
+  }
+
+  fun openBuildActivityFromNotification(repoLabel: String = "") {
+    viewModelScope.launch(Dispatchers.IO) {
+      val activities = BuildActivityStore.load(appCtx)
+      val cleanLabel = repoLabel.trim()
+      val matchedStarted =
+        activities.firstOrNull { entry ->
+          entry.type == BuildActivityType.BUILD_STARTED &&
+            (cleanLabel.isBlank() || entry.title.equals(cleanLabel, ignoreCase = true))
+        } ?: activities.firstOrNull { it.type == BuildActivityType.BUILD_STARTED }
+      _uiState.update {
+        it.copy(
+          buildActivities = activities,
+          activeBuildStartedBanner = matchedStarted ?: it.activeBuildStartedBanner,
+        )
+      }
+      _openBuildsTabEvents.emit(Unit)
+    }
+  }
+
+  private fun startBuildActivityListener() {
+    buildActivityJob?.cancel()
+    buildActivityJob =
+      viewModelScope.launch(Dispatchers.IO) {
+        BuildActivityStore.liveActivity.collect { entries ->
+          _uiState.update { it.copy(buildActivities = entries) }
+        }
+      }
+  }
+
   private fun startTermuxEventListener() {
     termuxEventJob?.cancel()
     termuxEventJob =
@@ -1163,6 +1215,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       viewModelScope.launch(Dispatchers.IO) {
         WidgetSyncEngine.events.collect { event ->
           when (event) {
+            is AssistantEvent.BuildStarted -> {
+              val startedEntry =
+                BuildActivityEntry(
+                  id = event.activityId.ifBlank { "build_started:${event.repoSlug.lowercase()}:${event.startedAtMs}" },
+                  type = BuildActivityType.BUILD_STARTED,
+                  title = event.repoSlug,
+                  detail = listOfNotNull(
+                    if (event.runNumber > 0) "Run #${event.runNumber}" else null,
+                    event.branch.ifBlank { null },
+                    event.workflowTitle.ifBlank { null },
+                  ).joinToString(" · "),
+                  source = event.source,
+                  runNumber = event.runNumber,
+                  timestampMs = event.startedAtMs,
+                  htmlUrl = event.htmlUrl,
+                )
+              _uiState.update { it.copy(activeBuildStartedBanner = startedEntry) }
+              val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
+              emitMessage("Build started · ${event.repoSlug}$runPart")
+            }
+
             is AssistantEvent.PackageInstalled -> {
               val confirmation =
                 InstallConfirmation(
@@ -1184,7 +1257,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                     existing.packageName.equals(event.packageName, ignoreCase = true) &&
                     existing.installedVia != InstallSource.UNKNOWN &&
                     event.installedVia == InstallSource.UNKNOWN
-                current.copy(lastInstallConfirmation = if (keepExisting) existing else confirmation)
+                val clearBanner =
+                  current.activeBuildStartedBanner?.title?.equals(event.repoSlug, ignoreCase = true) == true
+                current.copy(
+                  lastInstallConfirmation = if (keepExisting) existing else confirmation,
+                  activeBuildStartedBanner = if (clearBanner) null else current.activeBuildStartedBanner,
+                )
               }
               ZipExtractionEngine(appCtx).cleanExportsPredatingInstalls()
               reloadState()
@@ -1243,5 +1321,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     termuxEventJob?.cancel()
     widgetSnapshotJob?.cancel()
     widgetEventJob?.cancel()
+    buildActivityJob?.cancel()
   }
 }

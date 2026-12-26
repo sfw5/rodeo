@@ -36,7 +36,7 @@
     <string name="notif_channel_sync_name">GitHub Assistant Monitor</string>
     <string name="notif_channel_sync_desc">Live background monitoring and build artifact downloads</string>
     <string name="notif_channel_builds_name">Build &amp; Install Alerts</string>
-    <string name="notif_channel_builds_desc">Notifications for passing builds, ready-to-install APKs, and completed installs</string>
+    <string name="notif_channel_builds_desc">Notifications for build started, passing builds, ready-to-install APKs, and completed installs</string>
     <string name="notif_channel_badge_name">New Build &amp; Compile Dot</string>
     <string name="notif_channel_badge_desc">Shows an app icon notification dot when a new build or compile is running or ready</string>
 </resources>

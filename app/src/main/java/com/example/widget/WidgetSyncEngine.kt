@@ -235,6 +235,17 @@ data class InstallConfirmation(
 )
 
 sealed interface AssistantEvent {
+  data class BuildStarted(
+    val repoSlug: String,
+    val runNumber: Int = 0,
+    val branch: String = "",
+    val workflowTitle: String = "",
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val htmlUrl: String = "",
+    val source: InstallSource = InstallSource.GITHUB,
+    val activityId: String = "",
+  ) : AssistantEvent
+
   data class ReadyForAutoInstall(
     val repoSlug: String,
     val apkPath: String,
@@ -291,6 +302,7 @@ object WidgetSyncEngine {
   private const val KEY_PENDING_INSTALL = "pending_install_json"
   private const val KEY_PENDING_INSTALLS_MAP = "pending_installs_map_json"
   private const val KEY_NOTIFIED_RUNS = "notified_runs"
+  private const val KEY_NOTIFIED_STARTED_RUNS = "notified_started_runs"
   private const val KEY_NOTIFIED_STAGED_RUNS = "notified_staged_runs"
   private const val KEY_NOTIFIED_INSTALLED_RUNS = "notified_installed_runs"
   private const val KEY_AUTO_DOWNLOADED_RUNS = "auto_downloaded_runs"
@@ -1675,6 +1687,24 @@ object WidgetSyncEngine {
         saveAndBroadcast(appCtx, snap.copy(repos = sortReposForProductivity(updatedRepos)))
         WidgetNotificationHelper.syncAppBadgeDot(appCtx)
         val notifRunKey = confirmation.runNumber.toLong().takeIf { it > 0L } ?: confirmedAt
+        val installedDetail =
+          listOfNotNull(
+            if (confirmation.runNumber > 0) "Run #${confirmation.runNumber}" else null,
+            confirmation.versionName.takeIf { it.isNotBlank() }?.let { "v$it" },
+            confirmation.packageName.takeIf { it.isNotBlank() },
+          ).joinToString(" · ")
+        BuildActivityStore.record(
+          appCtx,
+          BuildActivityEntry(
+            id = "installed:${pending.repoSlug.lowercase()}:$notifRunKey",
+            type = BuildActivityType.INSTALLED,
+            title = pending.repoSlug,
+            detail = installedDetail.ifBlank { pending.packageName },
+            source = confirmation.installedVia,
+            runNumber = confirmation.runNumber,
+            timestampMs = confirmedAt,
+          ),
+        )
         if (loadConfig(appCtx).notificationsEnabled &&
           markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, pending.repoSlug, notifRunKey)
         ) {
@@ -1709,6 +1739,73 @@ object WidgetSyncEngine {
     }
   }
 
+  fun notifyBuildStarted(
+    context: Context,
+    repoSlug: String,
+    runNumber: Int = 0,
+    branch: String = "",
+    workflowTitle: String = "",
+    startedAtMs: Long = System.currentTimeMillis(),
+    progressPercent: Int = 0,
+    htmlUrl: String = "",
+    source: InstallSource = InstallSource.GITHUB,
+    dedupeId: String = "",
+  ): BuildActivityEntry {
+    val appCtx = context.applicationContext
+    val cleanLabel = repoSlug.trim().ifBlank { "Archive Watcher" }
+    val resolvedTs = startedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+    val detail =
+      listOfNotNull(
+        if (runNumber > 0) "Run #$runNumber" else null,
+        branch.trim().ifBlank { null },
+        workflowTitle.trim().ifBlank { null },
+      ).joinToString(" · ").ifBlank {
+        if (source == InstallSource.EXPORTS) "Compiling APK in Termux" else "Building on GitHub Actions"
+      }
+    val activityId =
+      dedupeId.trim().ifBlank {
+        "build_started:${cleanLabel.lowercase()}:${if (runNumber > 0) runNumber.toLong() else resolvedTs}"
+      }
+    val entry =
+      BuildActivityEntry(
+        id = activityId,
+        type = BuildActivityType.BUILD_STARTED,
+        title = cleanLabel,
+        detail = detail,
+        source = source,
+        runNumber = runNumber,
+        timestampMs = resolvedTs,
+        htmlUrl = htmlUrl,
+      )
+    val isNew = BuildActivityStore.record(appCtx, entry)
+    if (isNew && loadConfig(appCtx).notificationsEnabled) {
+      WidgetNotificationHelper.showBuildStartedNotification(
+        context = appCtx,
+        titleLabel = cleanLabel,
+        detail = detail,
+        runNumber = runNumber,
+        startedAtMs = resolvedTs,
+        progressPercent = progressPercent,
+        htmlUrl = htmlUrl,
+      )
+    }
+    if (isNew) {
+      _events.tryEmit(
+        AssistantEvent.BuildStarted(
+          repoSlug = cleanLabel,
+          runNumber = runNumber,
+          branch = branch,
+          workflowTitle = workflowTitle,
+          startedAtMs = resolvedTs,
+          htmlUrl = htmlUrl,
+          source = source,
+          activityId = activityId,
+        ),
+      )
+    }
+    return entry
+  }
+
   fun notifyInstalledFallback(context: Context, packageName: String, repoLabel: String) {
     val appCtx = context.applicationContext
     val cleanPkg = packageName.trim()
@@ -1717,6 +1814,16 @@ object WidgetSyncEngine {
     val installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, cleanPkg)
     val installedAt = installed?.lastUpdateTime?.takeIf { it > 0L } ?: System.currentTimeMillis()
     val notifKey = installed?.versionCode?.takeIf { it > 0L } ?: installedAt
+    BuildActivityStore.record(
+      appCtx,
+      BuildActivityEntry(
+        id = "installed:${label.lowercase()}:$notifKey",
+        type = BuildActivityType.INSTALLED,
+        title = label,
+        detail = listOfNotNull(installed?.versionName?.takeIf { it.isNotBlank() }?.let { "v$it" }, cleanPkg).joinToString(" · "),
+        timestampMs = installedAt,
+      ),
+    )
     if (loadConfig(appCtx).notificationsEnabled &&
       markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, label, notifKey)
     ) {
@@ -2269,6 +2376,44 @@ object WidgetSyncEngine {
         result.onSuccess { item ->
           updatedItems.add(item)
           if (
+            (item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.QUEUED) &&
+            item.runId > 0L &&
+            markRunIfNew(appCtx, KEY_NOTIFIED_STARTED_RUNS, slug, item.runId)
+          ) {
+            notifyBuildStarted(
+              context = appCtx,
+              repoSlug = slug,
+              runNumber = item.runNumber,
+              branch = item.branch,
+              workflowTitle = item.workflowTitle.ifBlank {
+                if (item.stage == WidgetRepoStage.QUEUED) "Queued on GitHub" else "Building APK"
+              },
+              startedAtMs = item.runUpdatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+              progressPercent = item.progressPercent,
+              htmlUrl = item.htmlUrl,
+              source = InstallSource.GITHUB,
+              dedupeId = "build_started:${slug.lowercase()}:${item.runId}",
+            )
+          } else if (item.stage == WidgetRepoStage.FAILED && item.runId > 0L) {
+            BuildActivityStore.record(
+              appCtx,
+              BuildActivityEntry(
+                id = "build_failed:${slug.lowercase()}:${item.runId}",
+                type = BuildActivityType.BUILD_FAILED,
+                title = slug,
+                detail = listOfNotNull(
+                  if (item.runNumber > 0) "Run #${item.runNumber}" else null,
+                  item.branch.ifBlank { null },
+                  item.detailText.ifBlank { "Build failed" },
+                ).joinToString(" · "),
+                source = InstallSource.GITHUB,
+                runNumber = item.runNumber,
+                timestampMs = item.runUpdatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                htmlUrl = item.htmlUrl,
+              ),
+            )
+          }
+          if (
             item.stage == WidgetRepoStage.READY &&
             item.downloadUrl.isNotBlank() &&
             item.runId > 0L &&
@@ -2278,6 +2423,23 @@ object WidgetSyncEngine {
             val shouldDownload =
               (!hasRunBeenDownloaded(appCtx, slug, item.runId, item.artifactId) || !stagedExists) &&
                 !isInDownloadCooldown(slug, item.runId, item.artifactId)
+            BuildActivityStore.record(
+              appCtx,
+              BuildActivityEntry(
+                id = "build_complete:${slug.lowercase()}:${item.runId}",
+                type = BuildActivityType.BUILD_COMPLETE,
+                title = slug,
+                detail = listOfNotNull(
+                  if (item.runNumber > 0) "Run #${item.runNumber}" else null,
+                  item.branch.ifBlank { null },
+                  "APK ready",
+                ).joinToString(" · "),
+                source = InstallSource.GITHUB,
+                runNumber = item.runNumber,
+                timestampMs = item.runUpdatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                htmlUrl = item.htmlUrl,
+              ),
+            )
             if (cfg.notificationsEnabled && markRunIfNew(appCtx, KEY_NOTIFIED_RUNS, slug, item.runId)) {
               WidgetNotificationHelper.showBuildSuccessfulNotification(appCtx, item)
             }
@@ -3534,6 +3696,22 @@ object WidgetSyncEngine {
     WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
     val notifKey = matched.runId.takeIf { it > 0L } ?: matched.runNumber.toLong()
+    BuildActivityStore.record(
+      appCtx,
+      BuildActivityEntry(
+        id = "installed:${matched.repoSlug.lowercase()}:$notifKey",
+        type = BuildActivityType.INSTALLED,
+        title = matched.repoSlug,
+        detail = listOfNotNull(
+          if (matched.runNumber > 0) "Run #${matched.runNumber}" else null,
+          installedName.takeIf { it.isNotBlank() }?.let { "v$it" },
+          packageName.takeIf { it.isNotBlank() },
+        ).joinToString(" · "),
+        source = resolvedVia,
+        runNumber = matched.runNumber,
+        timestampMs = resolvedInstalledAt,
+      ),
+    )
     if (loadConfig(appCtx).notificationsEnabled &&
       markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, matched.repoSlug, notifKey)
     ) {

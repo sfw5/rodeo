@@ -71,6 +71,8 @@ class MainActivity : ComponentActivity() {
     val termuxBuildError = intent.getStringExtra(EXTRA_TERMUX_BUILD_ERROR).orEmpty()
     val requestTermuxPermission = intent.getBooleanExtra(EXTRA_REQUEST_TERMUX_PERMISSION, false)
     val openExportSettings = intent.getBooleanExtra(EXTRA_OPEN_EXPORT_SETTINGS, false)
+    val openBuildActivity = intent.getBooleanExtra(WidgetNotificationHelper.EXTRA_OPEN_BUILD_ACTIVITY, false)
+    val activityRepo = intent.getStringExtra(WidgetNotificationHelper.EXTRA_ACTIVITY_REPO).orEmpty()
     if (!stagedFolder.isNullOrBlank()) {
       viewModel.refreshLocalStorage()
     }
@@ -85,6 +87,9 @@ class MainActivity : ComponentActivity() {
     }
     if (openExportSettings) {
       viewModel.openSettingsFromWidgetIntent()
+    }
+    if (openBuildActivity) {
+      viewModel.openBuildActivityFromNotification(activityRepo)
     }
     val repoSlug = intent.getStringExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG).orEmpty()
     val skipConfirmOnce = intent.getBooleanExtra(WidgetNotificationHelper.EXTRA_SKIP_CONFIRM_ONCE, false)

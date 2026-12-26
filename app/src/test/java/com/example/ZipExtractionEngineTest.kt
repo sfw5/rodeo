@@ -3435,5 +3435,82 @@ class ZipExtractionEngineTest {
     assertEquals(42, verified?.runNumber)
     assertEquals(pkgName, verified?.packageName)
   }
+
+  @Test
+  fun `build started records activity and posts background notification once per run`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    com.example.widget.BuildActivityStore.clear(context)
+    WidgetSyncEngine.saveNotificationsEnabled(context, true)
+
+    val app = context as android.app.Application
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+
+    // Backgrounded: should record Build Started activity and post notification
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    val startedAt = System.currentTimeMillis()
+    val entry =
+      WidgetSyncEngine.notifyBuildStarted(
+        context = context,
+        repoSlug = "owner/movement",
+        runNumber = 77,
+        branch = "main",
+        workflowTitle = "Android CI",
+        startedAtMs = startedAt,
+        progressPercent = 25,
+        htmlUrl = "https://github.com/owner/movement/actions/runs/77",
+        source = com.example.widget.InstallSource.GITHUB,
+        dedupeId = "build_started:owner/movement:77",
+      )
+    assertEquals(com.example.widget.BuildActivityType.BUILD_STARTED, entry.type)
+
+    val persisted = com.example.widget.BuildActivityStore.load(context)
+    assertEquals(1, persisted.size)
+    assertEquals("owner/movement", persisted.first().title)
+    assertEquals(77, persisted.first().runNumber)
+    assertTrue(persisted.first().detail.contains("Run #77"))
+
+    val posted = shadowNotifMgr.allNotifications
+    assertEquals("Expected one Build Started notification", 1, posted.size)
+    val title = posted.first().extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty()
+    val text = posted.first().extras.getString(android.app.Notification.EXTRA_TEXT).orEmpty()
+    assertTrue("Expected Build Started title, got: $title", title.contains("Build Started") && title.contains("owner/movement"))
+    assertTrue("Expected run detail in notification body, got: $text", text.contains("Run #77"))
+
+    // Duplicate call with same dedupeId must NOT duplicate activity or repost notification
+    notifMgr.cancelAll()
+    WidgetSyncEngine.notifyBuildStarted(
+      context = context,
+      repoSlug = "owner/movement",
+      runNumber = 77,
+      branch = "main",
+      workflowTitle = "Android CI",
+      startedAtMs = startedAt,
+      dedupeId = "build_started:owner/movement:77",
+    )
+    assertEquals(1, com.example.widget.BuildActivityStore.load(context).size)
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+
+    // Foreground: records new Build Started activity for Termux build without posting background notification
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    WidgetSyncEngine.notifyBuildStarted(
+      context = context,
+      repoSlug = "movement-local",
+      branch = "debug",
+      workflowTitle = "Termux build",
+      source = com.example.widget.InstallSource.EXPORTS,
+      dedupeId = "build_started:termux:job_1",
+    )
+    assertEquals(2, com.example.widget.BuildActivityStore.load(context).size)
+    assertEquals("movement-local", com.example.widget.BuildActivityStore.load(context).first().title)
+    assertEquals(0, shadowNotifMgr.allNotifications.size)
+
+    com.example.widget.BuildActivityStore.clear(context)
+    assertTrue(com.example.widget.BuildActivityStore.load(context).isEmpty())
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+  }
 }
 

@@ -681,9 +681,25 @@ object ExportBuildPipeline {
     }
     AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.DONE, "1 APK")
 
+    val parsedForActivity = ApkPackageInstaller.inspectApkPackage(appCtx, staged.apkFile)
+    com.example.widget.BuildActivityStore.record(
+      appCtx,
+      com.example.widget.BuildActivityEntry(
+        id = "build_complete:termux:${jobId.ifBlank { staged.apkFile.name }}",
+        type = com.example.widget.BuildActivityType.BUILD_COMPLETE,
+        title = staged.displayLabel,
+        detail = listOfNotNull(
+          parsedForActivity?.versionName?.takeIf { it.isNotBlank() }?.let { "v$it" },
+          "Built via Termux",
+        ).joinToString(" · "),
+        source = com.example.widget.InstallSource.EXPORTS,
+        timestampMs = System.currentTimeMillis(),
+      ),
+    )
+
     val inForeground = WidgetNotificationHelper.isAppInForeground()
     if (handsFreeAutoInstall) {
-      val parsed = ApkPackageInstaller.inspectApkPackage(appCtx, staged.apkFile)
+      val parsed = parsedForActivity
       val canInstall = ApkPackageInstaller.canInstallPackages(appCtx)
       if (!inForeground && widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(appCtx)) {
         WidgetNotificationHelper.showExportBuiltNotification(
