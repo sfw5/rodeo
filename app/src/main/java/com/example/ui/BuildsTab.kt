@@ -195,8 +195,9 @@ fun BuildsTab(
       state.isInstallingAll
 
   val showDownloadsBanner =
-    state.exportFolderConfig.isPipelineReady ||
-      (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess)
+    state.exportFolderConfig.autoPipelineEnabled &&
+      (state.exportFolderConfig.isPipelineReady ||
+        (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess))
 
   val topAccentColor =
     when {
@@ -337,20 +338,22 @@ fun BuildsTab(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
               ) {
-                OutlinedButton(
-                  onClick = {
-                    pickZipLauncher.launch(arrayOf("*/*"))
-                  },
-                  enabled = !state.isExtractingPickedZip,
-                  modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
-                ) {
-                  if (state.isExtractingPickedZip) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                  } else {
-                    Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                if (state.exportFolderConfig.autoPipelineEnabled) {
+                  OutlinedButton(
+                    onClick = {
+                      pickZipLauncher.launch(arrayOf("*/*"))
+                    },
+                    enabled = !state.isExtractingPickedZip,
+                    modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
+                  ) {
+                    if (state.isExtractingPickedZip) {
+                      CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                      Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Build .zip", maxLines = 1)
                   }
-                  Spacer(modifier = Modifier.width(6.dp))
-                  Text("Build .zip", maxLines = 1)
                 }
 
                 FilledTonalButton(
@@ -617,7 +620,6 @@ fun BuildsTab(
 
             // Automated Export & /Download Pipeline Strip
             if (showDownloadsBanner) {
-              val autoPipelineEnabled = state.exportFolderConfig.autoPipelineEnabled
               val termuxNeedsPerm =
                 state.termuxConfig.isTermuxInstalled && !state.termuxConfig.hasRunCommandPermission
               val needsDownloadsAccess =
@@ -636,9 +638,7 @@ fun BuildsTab(
                   Icon(
                     imageVector = Icons.Outlined.FolderZip,
                     contentDescription = null,
-                    tint =
-                      if (autoPipelineEnabled) MaterialTheme.colorScheme.primary
-                      else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(20.dp),
                   )
                   Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -647,7 +647,7 @@ fun BuildsTab(
                         if (state.exportFolderConfig.hasDownloadsAccess) "Download/" else "Download/*.zip"
                       }
                     Text(
-                      text = if (autoPipelineEnabled) "Auto Pipeline · $label" else "Auto Pipeline · Paused",
+                      text = "Auto Pipeline · $label",
                       style = MaterialTheme.typography.titleSmall,
                       color = MaterialTheme.colorScheme.onSurface,
                       maxLines = 1,
@@ -656,8 +656,6 @@ fun BuildsTab(
                     Text(
                       text =
                         when {
-                          !autoPipelineEnabled ->
-                            "Turned off in Settings"
                           needsDownloadsAccess ->
                             "Grant All-Files access to catch .zips saved directly in Download/"
                           else ->
@@ -669,14 +667,14 @@ fun BuildsTab(
                       overflow = TextOverflow.Ellipsis,
                     )
                   }
-                  if (autoPipelineEnabled && needsDownloadsAccess) {
+                  if (needsDownloadsAccess) {
                     FilledTonalButton(
                       onClick = onOpenDownloadsAccess,
                       modifier = Modifier.height(48.dp).testTag("builds_allow_downloads_button"),
                     ) {
                       Text("Allow", maxLines = 1)
                     }
-                  } else if (autoPipelineEnabled && termuxNeedsPerm) {
+                  } else if (termuxNeedsPerm) {
                     FilledTonalButton(
                       onClick = { termuxPermissionLauncher.launch(com.example.engine.TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
                       modifier = Modifier.height(48.dp).testTag("builds_allow_termux_button"),
