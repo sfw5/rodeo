@@ -63,10 +63,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
@@ -155,484 +160,657 @@ fun BuildsTab(
       )
     }
 
+  val activeDownloadingRepos =
+    remember(repoItems) {
+      repoItems.filter { it.stage == WidgetRepoStage.DOWNLOADING }
+    }
+  val activeBuildingRepos =
+    remember(repoItems) {
+      repoItems.filter { it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED }
+    }
+  val latestTermuxJob = state.termuxRecentJobs.firstOrNull()
+  val termuxBuiltApkFile =
+    remember(latestTermuxJob?.builtApkPath) {
+      latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+    }
+  val isTermuxFailed = latestTermuxJob?.statusText?.startsWith("Failed", ignoreCase = true) == true
+  val isTermuxReady =
+    latestTermuxJob?.let {
+      it.statusText.contains("APK ready", ignoreCase = true) ||
+        it.statusText.startsWith("Built", ignoreCase = true)
+    } == true
+  val isTermuxRunning =
+    latestTermuxJob != null &&
+      !isTermuxFailed &&
+      !isTermuxReady &&
+      termuxBuiltApkFile == null &&
+      !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true)
+
+  val hasActiveWork =
+    state.widgetSnapshot.isSyncing ||
+      activeDownloadingRepos.isNotEmpty() ||
+      activeBuildingRepos.isNotEmpty() ||
+      isTermuxRunning ||
+      state.activeBuildStartedBanner != null ||
+      state.isInstallingAll
+
+  val showDownloadsBanner =
+    state.exportFolderConfig.isPipelineReady ||
+      (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess)
+
+  val topAccentColor =
+    when {
+      !state.widgetSnapshot.lastError.isNullOrBlank() || isTermuxFailed -> statusColors.error
+      hasActiveWork -> statusColors.active
+      readyCount > 0 || !state.canInstallPackages -> statusColors.warning
+      headerBadgeSummary.totalCount == 0 && repoItems.isNotEmpty() -> statusColors.success
+      else -> MaterialTheme.colorScheme.primary
+    }
+
   LazyColumn(
     modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
-    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    // Header
+    // Unified Top Progress Hub Backdrop (Header + Active Progress + Contextual Banners + Export Controls)
     item {
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.SpaceBetween,
-      ) {
-        Column(modifier = Modifier.weight(1f)) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-          ) {
-            val isAutoWatching = state.isMonitorRunning || state.widgetConfig.autoWatchEnabled
-            val hasRepos = state.widgetConfig.trackedRepos.isNotEmpty()
-            Box(
-              modifier =
-                Modifier.size(8.dp)
-                  .clip(CircleShape)
-                  .background(
-                    when {
-                      state.widgetSnapshot.isSyncing -> statusColors.active
-                      isAutoWatching || hasRepos -> statusColors.success
-                      else -> MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                  ),
-            )
-            Text(
-              text =
-                when {
-                  isAutoWatching -> "REPOS.CONF · WATCHING"
-                  hasRepos -> "REPOS.CONF · LIVE SYNC (${state.widgetConfig.trackedRepos.size})"
-                  else -> "REPOS.CONF · 0 REPOS"
-                },
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-            )
-          }
-          Spacer(modifier = Modifier.height(2.dp))
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Text(
-              text = "Builds",
-              style = MaterialTheme.typography.displaySmall,
-              color = MaterialTheme.colorScheme.onBackground,
-            )
-            if (headerBadgeSummary.totalCount > 0) {
-              val badgeLabel =
-                if (headerBadgeSummary.totalCount > 99) "99+" else "${headerBadgeSummary.totalCount}"
-              val badgeDesc =
-                buildList {
-                  if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} new builds")
-                  if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} downloads")
-                  if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} installs")
-                }.joinToString(", ")
-              Badge(
-                containerColor =
-                  if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.error
-                  else statusColors.active,
-                contentColor =
-                  if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.onError
-                  else MaterialTheme.colorScheme.onPrimary,
-                modifier =
-                  Modifier.testTag("builds_header_notification_dot")
-                    .semantics { contentDescription = badgeDesc },
-              ) {
-                Text(badgeLabel)
-              }
-            }
-          }
-        }
-
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          OutlinedButton(
-            onClick = {
-              pickZipLauncher.launch(arrayOf("*/*"))
-            },
-            enabled = !state.isExtractingPickedZip,
-            modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
-          ) {
-            if (state.isExtractingPickedZip) {
-              CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-            } else {
-              Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Build .zip", maxLines = 1)
-          }
-
-          FilledTonalButton(
-            onClick = onSyncNow,
-            enabled = !state.widgetSnapshot.isSyncing,
-            modifier = Modifier.height(48.dp).testTag("sync_builds_button"),
-          ) {
-            if (state.widgetSnapshot.isSyncing) {
-              CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            } else {
-              Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Sync", maxLines = 1)
-          }
-        }
-      }
-    }
-
-    // Live Build Started Banner
-    item {
-      AnimatedVisibility(visible = state.activeBuildStartedBanner != null) {
-        state.activeBuildStartedBanner?.let { started ->
-          BuildStartedBanner(
-            entry = started,
-            onOpenAction = {
-              when {
-                started.htmlUrl.isNotBlank() -> {
-                  runCatching {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(started.htmlUrl)))
-                  }.onFailure { onMessage("No browser available") }
-                }
-                started.source == InstallSource.EXPORTS -> onOpenTermux()
-              }
-            },
-            onDismiss = onDismissBuildStarted,
-          )
-        }
-      }
-    }
-
-    // Fresh Install Confirmation Banner
-    item {
-      AnimatedVisibility(visible = state.lastInstallConfirmation != null) {
-        state.lastInstallConfirmation?.let { confirmation ->
-          InstallSuccessBanner(
-            confirmation = confirmation,
-            onOpenDetails = { onOpenInstalledViaConfirmation(confirmation) },
-            onOpenApp = {
-              val launchIntent =
-                context.packageManager.getLaunchIntentForPackage(confirmation.packageName)
-              if (launchIntent != null) {
-                runCatching { context.startActivity(launchIntent) }
-                  .onFailure { onMessage("Could not open ${confirmation.packageName}") }
-              } else {
-                onMessage("${confirmation.packageName} has no launch screen")
-              }
-            },
-            onDismiss = onDismissInstallConfirmation,
-          )
-        }
-      }
-    }
-
-    // Unknown Sources Permission Banner (only when not granted yet)
-    if (!state.canInstallPackages) {
-      item {
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = MaterialTheme.shapes.large,
-          color = statusColors.warningContainer,
-          border = BorderStroke(1.dp, statusColors.warning.copy(alpha = 0.45f)),
-        ) {
-          Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.Security,
-              contentDescription = null,
-              tint = statusColors.warning,
-              modifier = Modifier.size(22.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-              Text(
-                text = "Allow Package Installs",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-              )
-              Text(
-                text = "Enable 'Install unknown apps' once to install builds directly.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-              )
-            }
-            FilledTonalButton(
-              onClick = onOpenInstallPermission,
-              modifier = Modifier.height(48.dp).testTag("allow_installs_banner_button"),
-            ) {
-              Text("Allow", maxLines = 1)
-            }
-          }
-        }
-      }
-    }
-
-    // Compact Summary + Install All Strip
-    if (repoItems.isNotEmpty() || headerBadgeSummary.totalCount > 0) {
-      val pendingSummaryParts =
-        buildList {
-          if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} to install")
-          if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} to download")
-          if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} building")
-          if (state.widgetSnapshot.failedCount > 0) add("${state.widgetSnapshot.failedCount} failed")
-        }
-      val displaySummary =
+      val backdropTopTint =
         when {
-          state.widgetSnapshot.isSyncing -> state.widgetSnapshot.summaryText
-          pendingSummaryParts.isNotEmpty() -> pendingSummaryParts.joinToString(" · ")
-          else -> state.widgetSnapshot.summaryText
+          hasActiveWork -> statusColors.activeContainer.copy(alpha = 0.72f)
+          readyCount > 0 -> statusColors.warningContainer.copy(alpha = 0.42f)
+          else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.36f)
         }
-      item {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-          Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(
-              text = displaySummary,
-              style = MaterialTheme.typography.titleSmall,
-              color = MaterialTheme.colorScheme.onSurface,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            val updated =
-              when {
-                state.widgetSnapshot.isSyncing -> "Syncing latest build status…"
-                state.widgetSnapshot.updatedAt > 0L ->
-                  "Synced ${FormatUtils.formatInstallTimestamp(state.widgetSnapshot.updatedAt)} (${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)})"
-                else -> "Tap Sync to fetch latest build status"
-              }
-            Text(
-              text = updated,
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
+      val backdropBottomTint = MaterialTheme.colorScheme.surfaceContainerLow
+      val hubBorderColor =
+        when {
+          hasActiveWork -> statusColors.active.copy(alpha = 0.42f)
+          readyCount > 0 -> statusColors.warning.copy(alpha = 0.35f)
+          else -> MaterialTheme.colorScheme.outlineVariant
+        }
 
-          if (readyCount > 0 || state.isInstallingAll) {
-            Button(
-              onClick = onInstallAllReady,
-              enabled = !state.isInstallingAll,
-              modifier = Modifier.height(48.dp).testTag("install_all_ready_button"),
-            ) {
-              if (state.isInstallingAll) {
-                CircularProgressIndicator(
-                  modifier = Modifier.size(16.dp),
-                  strokeWidth = 2.dp,
-                  color = MaterialTheme.colorScheme.onPrimary,
+      Surface(
+        modifier = Modifier.fillMaxWidth().testTag("builds_top_progress_backdrop"),
+        shape = MaterialTheme.shapes.extraLarge,
+        color = Color.Transparent,
+        tonalElevation = 2.dp,
+        border = BorderStroke(1.dp, hubBorderColor),
+      ) {
+        Box(
+          modifier =
+            Modifier.fillMaxWidth()
+              .background(
+                Brush.verticalGradient(
+                  colors = listOf(backdropTopTint, backdropBottomTint),
+                ),
+              )
+              .drawBehind {
+                drawCircle(
+                  brush =
+                    Brush.radialGradient(
+                      colors = listOf(
+                        topAccentColor.copy(alpha = if (hasActiveWork) 0.22f else 0.12f),
+                        Color.Transparent,
+                      ),
+                      center = Offset(size.width * 0.88f, size.height * 0.08f),
+                      radius = size.maxDimension * 0.72f,
+                    ),
                 )
-              } else {
-                Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-              }
-              Spacer(modifier = Modifier.width(6.dp))
-              val buttonText =
-                if (state.isInstallingAll) {
-                  if (state.installAllRemainingCount > 0) "Installing (${state.installAllRemainingCount})…"
-                  else "Installing…"
-                } else {
-                  "Install All ($readyCount)"
-                }
-              Text(buttonText, maxLines = 1)
-            }
-          }
-        }
-      }
-    }
-
-    // Automated Export & /Download Pipeline Strip
-    val showDownloadsBanner =
-      state.exportFolderConfig.isPipelineReady ||
-        (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess)
-    if (showDownloadsBanner) {
-      item {
-        val termuxNeedsPerm =
-          state.termuxConfig.isTermuxInstalled && !state.termuxConfig.hasRunCommandPermission
-        val needsDownloadsAccess =
-          android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess
-        Surface(
-          modifier = Modifier.fillMaxWidth().testTag("builds_export_folder_card"),
-          shape = MaterialTheme.shapes.large,
-          color = MaterialTheme.colorScheme.surface,
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Outlined.FolderZip,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
-              modifier = Modifier.size(20.dp),
-            )
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              val label =
-                state.exportFolderConfig.folderLabel.ifBlank {
-                  if (state.exportFolderConfig.hasDownloadsAccess) "Download/" else "Download/*.zip"
-                }
-              Text(
-                text = "Auto Pipeline · $label",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text =
-                  when {
-                    needsDownloadsAccess ->
-                      "Grant All-Files access to catch .zips saved directly in Download/"
-                    else ->
-                      state.lastExportScanStatus ?: "Auto-moving, building & installing Download .zips"
-                  },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            if (needsDownloadsAccess) {
-              FilledTonalButton(
-                onClick = onOpenDownloadsAccess,
-                modifier = Modifier.height(48.dp).testTag("builds_allow_downloads_button"),
-              ) {
-                Text("Allow", maxLines = 1)
-              }
-            } else if (termuxNeedsPerm) {
-              FilledTonalButton(
-                onClick = { termuxPermissionLauncher.launch(com.example.engine.TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
-                modifier = Modifier.height(48.dp).testTag("builds_allow_termux_button"),
-              ) {
-                Text("Allow", maxLines = 1)
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Recent Termux Build Status Card (shown when a Termux build has been triggered)
-    state.termuxRecentJobs.firstOrNull()?.let { latestJob ->
-      item {
-        val isFailed = latestJob.statusText.startsWith("Failed", ignoreCase = true)
-        val isReady =
-          latestJob.statusText.contains("APK ready", ignoreCase = true) ||
-            latestJob.statusText.startsWith("Built", ignoreCase = true)
-        val builtApkFile =
-          remember(latestJob.builtApkPath) {
-            latestJob.builtApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
-          }
-        val isTermuxRunning =
-          !isFailed && !isReady && builtApkFile == null && !latestJob.statusText.startsWith("Finished", ignoreCase = true)
-
-        Surface(
-          modifier = Modifier.fillMaxWidth().testTag("builds_termux_job_card"),
-          shape = MaterialTheme.shapes.large,
-          color = MaterialTheme.colorScheme.surface,
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+              },
         ) {
           Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
           ) {
+            // Header row
             Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.Bottom,
+              horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-              val jobTint =
-                when {
-                  isFailed -> statusColors.error
-                  isReady -> statusColors.success
-                  else -> statusColors.active
-                }
-              Icon(
-                imageVector = Icons.Outlined.Terminal,
-                contentDescription = null,
-                tint = jobTint,
-                modifier = Modifier.size(20.dp),
-              )
-              Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                val queueSuffix =
-                  if (state.queuedTermuxBuildCount > 0) " (+${state.queuedTermuxBuildCount} queued)"
-                  else ""
-                Text(
-                  text = "Termux · ${latestJob.projectName}$queueSuffix",
-                  style = MaterialTheme.typography.titleSmall,
-                  color = MaterialTheme.colorScheme.onSurface,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                )
-                val whenText =
-                  if (latestJob.triggeredAtMs > 0L) FormatUtils.formatInstallTimestamp(latestJob.triggeredAtMs)
-                  else ""
-                Text(
-                  text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (isFailed) statusColors.error else if (isReady) statusColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
-                  maxLines = 2,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-              if (builtApkFile != null) {
+              Column(modifier = Modifier.weight(1f)) {
                 Row(
                   verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(4.dp),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                  IconButton(
-                    onClick = onOpenTermux,
-                    modifier = Modifier.testTag("builds_open_termux_button"),
-                  ) {
-                    Icon(
-                      imageVector = Icons.Outlined.Terminal,
-                      contentDescription = "Open Termux window",
-                      modifier = Modifier.size(20.dp),
-                    )
-                  }
-                  Button(
-                    onClick = { onInstallApk(builtApkFile) },
-                    modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
-                  ) {
-                    Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Install", maxLines = 1)
+                  val isAutoWatching = state.isMonitorRunning || state.widgetConfig.autoWatchEnabled
+                  val hasRepos = state.widgetConfig.trackedRepos.isNotEmpty()
+                  Box(
+                    modifier =
+                      Modifier.size(8.dp)
+                        .clip(CircleShape)
+                        .background(
+                          when {
+                            hasActiveWork -> statusColors.active
+                            isAutoWatching || hasRepos -> statusColors.success
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                          },
+                        ),
+                  )
+                  Text(
+                    text =
+                      when {
+                        isAutoWatching -> "REPOS.CONF · WATCHING"
+                        hasRepos -> "REPOS.CONF · LIVE SYNC (${state.widgetConfig.trackedRepos.size})"
+                        else -> "REPOS.CONF · 0 REPOS"
+                      },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = "Builds",
+                    style = MaterialTheme.typography.displaySmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                  )
+                  if (headerBadgeSummary.totalCount > 0) {
+                    val badgeLabel =
+                      if (headerBadgeSummary.totalCount > 99) "99+" else "${headerBadgeSummary.totalCount}"
+                    val badgeDesc =
+                      buildList {
+                        if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} new builds")
+                        if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} downloads")
+                        if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} installs")
+                      }.joinToString(", ")
+                    Badge(
+                      containerColor =
+                        if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.error
+                        else statusColors.active,
+                      contentColor =
+                        if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.onError
+                        else MaterialTheme.colorScheme.onPrimary,
+                      modifier =
+                        Modifier.testTag("builds_header_notification_dot")
+                          .semantics { contentDescription = badgeDesc },
+                    ) {
+                      Text(badgeLabel)
+                    }
                   }
                 }
-              } else if (!state.exportFolderConfig.isPipelineReady) {
-                FilledTonalButton(
-                  onClick = {
-                    pickApkLauncher.launch(arrayOf("*/*"))
-                  },
-                  modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
-                ) {
-                  Text("Install APK", maxLines = 1)
-                }
-              } else {
+              }
+
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
                 OutlinedButton(
-                  onClick = onOpenTermux,
-                  modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+                  onClick = {
+                    pickZipLauncher.launch(arrayOf("*/*"))
+                  },
+                  enabled = !state.isExtractingPickedZip,
+                  modifier = Modifier.height(48.dp).testTag("builds_pick_zip_button"),
                 ) {
-                  Text("Termux", maxLines = 1)
+                  if (state.isExtractingPickedZip) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                  } else {
+                    Icon(Icons.Outlined.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                  }
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Build .zip", maxLines = 1)
+                }
+
+                FilledTonalButton(
+                  onClick = onSyncNow,
+                  enabled = !state.widgetSnapshot.isSyncing,
+                  modifier = Modifier.height(48.dp).testTag("sync_builds_button"),
+                ) {
+                  if (state.widgetSnapshot.isSyncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                  } else {
+                    Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                  }
+                  Spacer(modifier = Modifier.width(6.dp))
+                  Text("Sync", maxLines = 1)
                 }
               }
             }
-            if (isTermuxRunning) {
-              LinearProgressIndicator(
-                color = statusColors.active,
-                trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).testTag("termux_progress_bar"),
-              )
+
+            // Live Build Started Banner
+            AnimatedVisibility(visible = state.activeBuildStartedBanner != null) {
+              state.activeBuildStartedBanner?.let { started ->
+                BuildStartedBanner(
+                  entry = started,
+                  onOpenAction = {
+                    when {
+                      started.htmlUrl.isNotBlank() -> {
+                        runCatching {
+                          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(started.htmlUrl)))
+                        }.onFailure { onMessage("No browser available") }
+                      }
+                      started.source == InstallSource.EXPORTS -> onOpenTermux()
+                    }
+                  },
+                  onDismiss = onDismissBuildStarted,
+                )
+              }
+            }
+
+            // Fresh Install Confirmation Banner
+            AnimatedVisibility(visible = state.lastInstallConfirmation != null) {
+              state.lastInstallConfirmation?.let { confirmation ->
+                InstallSuccessBanner(
+                  confirmation = confirmation,
+                  onOpenDetails = { onOpenInstalledViaConfirmation(confirmation) },
+                  onOpenApp = {
+                    val launchIntent =
+                      context.packageManager.getLaunchIntentForPackage(confirmation.packageName)
+                    if (launchIntent != null) {
+                      runCatching { context.startActivity(launchIntent) }
+                        .onFailure { onMessage("Could not open ${confirmation.packageName}") }
+                    } else {
+                      onMessage("${confirmation.packageName} has no launch screen")
+                    }
+                  },
+                  onDismiss = onDismissInstallConfirmation,
+                )
+              }
+            }
+
+            // Unknown Sources Permission Banner (only when not granted yet)
+            if (!state.canInstallPackages) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = statusColors.warningContainer.copy(alpha = 0.9f),
+                border = BorderStroke(1.dp, statusColors.warning.copy(alpha = 0.45f)),
+              ) {
+                Row(
+                  modifier = Modifier.padding(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.Security,
+                    contentDescription = null,
+                    tint = statusColors.warning,
+                    modifier = Modifier.size(22.dp),
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Allow Package Installs",
+                      style = MaterialTheme.typography.titleSmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = "Enable 'Install unknown apps' once to install builds directly.",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  FilledTonalButton(
+                    onClick = onOpenInstallPermission,
+                    modifier = Modifier.height(48.dp).testTag("allow_installs_banner_button"),
+                  ) {
+                    Text("Allow", maxLines = 1)
+                  }
+                }
+              }
+            }
+
+            // Inset Active Progress & Summary Panel
+            if (repoItems.isNotEmpty() || headerBadgeSummary.totalCount > 0 || state.widgetSnapshot.isSyncing) {
+              val pendingSummaryParts =
+                buildList {
+                  if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} to install")
+                  if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} to download")
+                  if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} building")
+                  if (state.widgetSnapshot.failedCount > 0) add("${state.widgetSnapshot.failedCount} failed")
+                }
+              val displaySummary =
+                when {
+                  state.widgetSnapshot.isSyncing -> state.widgetSnapshot.summaryText.ifBlank { "Syncing builds…" }
+                  pendingSummaryParts.isNotEmpty() -> pendingSummaryParts.joinToString(" · ")
+                  else -> state.widgetSnapshot.summaryText.ifBlank { "All tracked apps up to date" }
+                }
+
+              Surface(
+                modifier = Modifier.fillMaxWidth().testTag("builds_active_progress_panel"),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                border =
+                  BorderStroke(
+                    width = 1.dp,
+                    color =
+                      if (hasActiveWork) statusColors.active.copy(alpha = 0.35f)
+                      else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f),
+                  ),
+              ) {
+                Column(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                      Text(
+                        text = displaySummary,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (hasActiveWork) statusColors.active else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      val updated =
+                        when {
+                          state.widgetSnapshot.isSyncing -> "Syncing latest build status…"
+                          state.widgetSnapshot.updatedAt > 0L ->
+                            "Synced ${FormatUtils.formatInstallTimestamp(state.widgetSnapshot.updatedAt)} (${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)})"
+                          else -> "Tap Sync to fetch latest build status"
+                        }
+                      Text(
+                        text = updated,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+
+                    if (readyCount > 0 || state.isInstallingAll) {
+                      Button(
+                        onClick = onInstallAllReady,
+                        enabled = !state.isInstallingAll,
+                        modifier = Modifier.height(48.dp).testTag("install_all_ready_button"),
+                      ) {
+                        if (state.isInstallingAll) {
+                          CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                          )
+                        } else {
+                          Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        Spacer(modifier = Modifier.width(6.dp))
+                        val buttonText =
+                          if (state.isInstallingAll) {
+                            if (state.installAllRemainingCount > 0) "Installing (${state.installAllRemainingCount})…"
+                            else "Installing…"
+                          } else {
+                            "Install All ($readyCount)"
+                          }
+                        Text(buttonText, maxLines = 1)
+                      }
+                    }
+                  }
+
+                  // Live active task detail + progress indicator directly in the backdrop panel
+                  val primaryDownload = activeDownloadingRepos.firstOrNull()
+                  val primaryBuild = activeBuildingRepos.firstOrNull()
+                  when {
+                    primaryDownload != null -> {
+                      val pct = primaryDownload.progressPercent.coerceIn(0, 100)
+                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Text(
+                            text = "Downloading ${primaryDownload.repoSlug}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                          )
+                          Text(
+                            text = "$pct%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = statusColors.active,
+                          )
+                        }
+                        LinearProgressIndicator(
+                          progress = { pct / 100f },
+                          color = statusColors.active,
+                          trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                          modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                        )
+                      }
+                    }
+                    state.widgetSnapshot.isSyncing -> {
+                      LinearProgressIndicator(
+                        color = statusColors.active,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                      )
+                    }
+                    primaryBuild != null -> {
+                      val pct = primaryBuild.progressPercent.coerceIn(0, 100)
+                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                          text =
+                            if (primaryBuild.stage == WidgetRepoStage.QUEUED) "Queued · ${primaryBuild.repoSlug}"
+                            else "Building · ${primaryBuild.repoSlug}" +
+                              (if (primaryBuild.runNumber > 0) " #${primaryBuild.runNumber}" else ""),
+                          style = MaterialTheme.typography.labelMedium,
+                          color = MaterialTheme.colorScheme.onSurface,
+                          maxLines = 1,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                        if (pct > 0) {
+                          LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            color = statusColors.active,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                          )
+                        } else {
+                          LinearProgressIndicator(
+                            color = statusColors.active,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // Automated Export & /Download Pipeline Strip
+            if (showDownloadsBanner) {
+              val termuxNeedsPerm =
+                state.termuxConfig.isTermuxInstalled && !state.termuxConfig.hasRunCommandPermission
+              val needsDownloadsAccess =
+                android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && !state.exportFolderConfig.hasDownloadsAccess
+              Surface(
+                modifier = Modifier.fillMaxWidth().testTag("builds_export_folder_card"),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)),
+              ) {
+                Row(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.FolderZip,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val label =
+                      state.exportFolderConfig.folderLabel.ifBlank {
+                        if (state.exportFolderConfig.hasDownloadsAccess) "Download/" else "Download/*.zip"
+                      }
+                    Text(
+                      text = "Auto Pipeline · $label",
+                      style = MaterialTheme.typography.titleSmall,
+                      color = MaterialTheme.colorScheme.onSurface,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text =
+                        when {
+                          needsDownloadsAccess ->
+                            "Grant All-Files access to catch .zips saved directly in Download/"
+                          else ->
+                            state.lastExportScanStatus ?: "Auto-moving, building & installing Download .zips"
+                        },
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  if (needsDownloadsAccess) {
+                    FilledTonalButton(
+                      onClick = onOpenDownloadsAccess,
+                      modifier = Modifier.height(48.dp).testTag("builds_allow_downloads_button"),
+                    ) {
+                      Text("Allow", maxLines = 1)
+                    }
+                  } else if (termuxNeedsPerm) {
+                    FilledTonalButton(
+                      onClick = { termuxPermissionLauncher.launch(com.example.engine.TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
+                      modifier = Modifier.height(48.dp).testTag("builds_allow_termux_button"),
+                    ) {
+                      Text("Allow", maxLines = 1)
+                    }
+                  }
+                }
+              }
+            }
+
+            // Recent Termux Build Status Card
+            if (latestTermuxJob != null) {
+              Surface(
+                modifier = Modifier.fillMaxWidth().testTag("builds_termux_job_card"),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                border =
+                  BorderStroke(
+                    width = 1.dp,
+                    color =
+                      when {
+                        isTermuxFailed -> statusColors.error.copy(alpha = 0.45f)
+                        isTermuxRunning -> statusColors.active.copy(alpha = 0.45f)
+                        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)
+                      },
+                  ),
+              ) {
+                Column(
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    val jobTint =
+                      when {
+                        isTermuxFailed -> statusColors.error
+                        isTermuxReady -> statusColors.success
+                        else -> statusColors.active
+                      }
+                    Icon(
+                      imageVector = Icons.Outlined.Terminal,
+                      contentDescription = null,
+                      tint = jobTint,
+                      modifier = Modifier.size(20.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      val queueSuffix =
+                        if (state.queuedTermuxBuildCount > 0) " (+${state.queuedTermuxBuildCount} queued)"
+                        else ""
+                      Text(
+                        text = "Termux · ${latestTermuxJob.projectName}$queueSuffix",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      val whenText =
+                        if (latestTermuxJob.triggeredAtMs > 0L) FormatUtils.formatInstallTimestamp(latestTermuxJob.triggeredAtMs)
+                        else ""
+                      Text(
+                        text = listOf(latestTermuxJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isTermuxFailed) statusColors.error else if (isTermuxReady) statusColors.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                    if (termuxBuiltApkFile != null) {
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
+                        IconButton(
+                          onClick = onOpenTermux,
+                          modifier = Modifier.testTag("builds_open_termux_button"),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Outlined.Terminal,
+                            contentDescription = "Open Termux window",
+                            modifier = Modifier.size(20.dp),
+                          )
+                        }
+                        Button(
+                          onClick = { onInstallApk(termuxBuiltApkFile) },
+                          modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+                        ) {
+                          Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                          Spacer(modifier = Modifier.width(6.dp))
+                          Text("Install", maxLines = 1)
+                        }
+                      }
+                    } else if (!state.exportFolderConfig.isPipelineReady) {
+                      FilledTonalButton(
+                        onClick = {
+                          pickApkLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
+                      ) {
+                        Text("Install APK", maxLines = 1)
+                      }
+                    } else {
+                      OutlinedButton(
+                        onClick = onOpenTermux,
+                        modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+                      ) {
+                        Text("Termux", maxLines = 1)
+                      }
+                    }
+                  }
+                  if (isTermuxRunning) {
+                    LinearProgressIndicator(
+                      color = statusColors.active,
+                      trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                      modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape).testTag("termux_progress_bar"),
+                    )
+                  }
+                }
+              }
+            }
+
+            // Sync Error Banner
+            if (!state.widgetSnapshot.lastError.isNullOrBlank()) {
+              Surface(
+                shape = MaterialTheme.shapes.small,
+                color = statusColors.errorContainer,
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Text(
+                  text = state.widgetSnapshot.lastError,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = statusColors.error,
+                  modifier = Modifier.padding(12.dp),
+                )
+              }
             }
           }
-        }
-      }
-    }
-
-    if (!state.widgetSnapshot.lastError.isNullOrBlank()) {
-      item {
-        Surface(
-          shape = MaterialTheme.shapes.small,
-          color = statusColors.errorContainer,
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Text(
-            text = state.widgetSnapshot.lastError,
-            style = MaterialTheme.typography.bodySmall,
-            color = statusColors.error,
-            modifier = Modifier.padding(12.dp),
-          )
         }
       }
     }

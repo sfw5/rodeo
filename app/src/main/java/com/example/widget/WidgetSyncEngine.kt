@@ -323,12 +323,33 @@ object WidgetSyncEngine {
   private val activeDownloads = ConcurrentHashMap.newKeySet<String>()
   private val failedDownloadAtMs = ConcurrentHashMap<String, Long>()
   private val attemptedAutoInstallKeys = ConcurrentHashMap.newKeySet<String>()
+  private val recentPackageInstalledAtMs = ConcurrentHashMap<String, Long>()
   private val discoveredRepoPackageCache = ConcurrentHashMap<String, String>()
   private val _liveSnapshot = MutableStateFlow(WidgetSnapshot())
   val liveSnapshot: StateFlow<WidgetSnapshot> = _liveSnapshot.asStateFlow()
 
   private val _events = MutableSharedFlow<AssistantEvent>(extraBufferCapacity = 16)
   val events: SharedFlow<AssistantEvent> = _events.asSharedFlow()
+
+  fun clearPackageInstalledCooldownsForTest() {
+    recentPackageInstalledAtMs.clear()
+  }
+
+  private fun emitPackageInstalledDeduped(event: AssistantEvent.PackageInstalled): Boolean {
+    val key =
+      "${event.packageName.trim().lowercase()}:${event.versionCode}:${event.apkSha256.trim().lowercase()}:${event.runNumber}"
+    val now = System.currentTimeMillis()
+    val prev = recentPackageInstalledAtMs[key]
+    if (prev != null && (now - prev) in 0L until 15_000L) {
+      return false
+    }
+    if (recentPackageInstalledAtMs.size > 64) {
+      recentPackageInstalledAtMs.entries.removeIf { (_, ts) -> now - ts > 60_000L }
+    }
+    recentPackageInstalledAtMs[key] = now
+    _events.tryEmit(event)
+    return true
+  }
 
   fun loadConfig(context: Context): WidgetConfig {
     val appCtx = context.applicationContext
@@ -1733,7 +1754,7 @@ object WidgetSyncEngine {
         ) {
           WidgetNotificationHelper.showInstalledNotification(appCtx, pending.packageName, pending.repoSlug, confirmedAt)
         }
-        _events.tryEmit(
+        emitPackageInstalledDeduped(
           AssistantEvent.PackageInstalled(
             repoSlug = confirmation.repoSlug,
             packageName = confirmation.packageName,
@@ -1852,7 +1873,7 @@ object WidgetSyncEngine {
     ) {
       WidgetNotificationHelper.showInstalledNotification(appCtx, cleanPkg, label, installedAt)
     }
-    _events.tryEmit(
+    emitPackageInstalledDeduped(
       AssistantEvent.PackageInstalled(
         repoSlug = label,
         packageName = cleanPkg,
@@ -2596,6 +2617,20 @@ object WidgetSyncEngine {
       return false
     }
     val parsed = ApkPackageInstaller.inspectApkPackage(appCtx, apkFile)
+    if (parsed != null) {
+      val stagedSha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
+      if (ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+          context = appCtx,
+          packageName = parsed.packageName,
+          requiredVersionCode = parsed.versionCode,
+          requiredVersionName = parsed.versionName,
+          stagedApkSha256 = stagedSha,
+          stagedApkFile = apkFile,
+        )
+      ) {
+        return false
+      }
+    }
     val installed = parsed?.packageName?.let { ApkPackageInstaller.getInstalledAppInfo(appCtx, it) }
     val cleanLabel = displayLabel.trim().ifBlank { parsed?.packageName ?: apkFile.nameWithoutExtension }
     when (val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, apkFile)) {
@@ -2839,6 +2874,7 @@ object WidgetSyncEngine {
                         detailText = "${FormatUtils.formatBytes(downloaded)} / ${FormatUtils.formatBytes(total)}",
                       ),
                     )
+                    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
                   }
                 }
               }
@@ -2891,6 +2927,7 @@ object WidgetSyncEngine {
             detailText = if (treatAsZipWrapper) "Extracting APK…" else "Verifying APK…",
           ),
         )
+        WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
         val savedTree =
           appCtx.getSharedPreferences("zip_extractor_prefs", Context.MODE_PRIVATE)
@@ -3606,7 +3643,7 @@ object WidgetSyncEngine {
           ) {
             WidgetNotificationHelper.showInstalledNotification(appCtx, installedPkgHint, matched.repoSlug)
           }
-          _events.tryEmit(
+          emitPackageInstalledDeduped(
             AssistantEvent.PackageInstalled(
               repoSlug = matched.repoSlug,
               packageName = installedPkgHint,
@@ -3749,7 +3786,7 @@ object WidgetSyncEngine {
     ) {
       WidgetNotificationHelper.showInstalledNotification(appCtx, packageName, matched.repoSlug, resolvedInstalledAt)
     }
-    _events.tryEmit(
+    emitPackageInstalledDeduped(
       AssistantEvent.PackageInstalled(
         repoSlug = matched.repoSlug,
         packageName = packageName,

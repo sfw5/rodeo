@@ -397,9 +397,15 @@ object TermuxApkBuilder {
       extract_short_err() {
         local lf="${'$'}{1:-}"
         if [ -n "${'$'}lf" ] && [ -f "${'$'}lf" ]; then
-          grep -E '(\[ERROR\]|FAILURE:|What went wrong|SDK location not found|Permission denied|command not found|Could not find)' "${'$'}lf" | tail -n1 | tr '\r\n|' '   ' | cut -c1-160 || true
+          local line=""
+          line="${'$'}(grep -E '(CANNOT LINK EXECUTABLE|syntax error|couldn'\''t find import|AidlCompileRunnable|process .*aidl.*finished with non-zero|Execution failed for task|SDK location not found|Permission denied|command not found|Could not find|\[ERROR\]|^e: |error: )' "${'$'}lf" | grep -vE '^\* What went wrong:' | tail -n1 | tr '\r\n|' '   ' | cut -c1-160 || true)"
+          if [ -z "${'$'}line" ]; then
+            line="${'$'}(grep -E '(FAILURE:|What went wrong)' "${'$'}lf" | tail -n1 | tr '\r\n|' '   ' | cut -c1-160 || true)"
+          fi
+          printf '%s' "${'$'}line"
         fi
       }
+      ${buildRepairAidlFunction()}
       setup_termux_toolchain_env() {
         export PREFIX="${'$'}{PREFIX:-/data/data/com.termux/files/usr}"
         export PATH="${'$'}PREFIX/bin:${'$'}HOME/.local/bin:${'$'}PATH"
@@ -421,6 +427,654 @@ object TermuxApkBuilder {
             export ANDROID_HOME="${'$'}cand"
             export ANDROID_SDK_ROOT="${'$'}cand"
             break
+          fi
+        done
+      }
+    """.trimIndent()
+  }
+
+  private fun buildRepairAidlFunction(): String {
+    return """
+      aw_smoke_test_aidl() {
+        local bin_path="${'$'}{1:-}"
+        local fw_file="${'$'}{2:-}"
+        local ld_override="${'$'}{3:-}"
+        [ -n "${'$'}bin_path" ] && [ -x "${'$'}bin_path" ] || return 1
+        local tmp_d="${'$'}HOME/.archivewatcher/aidl_smoke_${'$'}${'$'}"
+        rm -rf "${'$'}tmp_d" 2>/dev/null || true
+        mkdir -p "${'$'}tmp_d/in/com/aw/test" "${'$'}tmp_d/out"
+        printf 'package com.aw.test;\ninterface IPing {\n  void ping(in String msg);\n  int getVersion();\n}\n' > "${'$'}tmp_d/in/com/aw/test/IPing.aidl"
+        local fw_arg=""
+        [ -n "${'$'}fw_file" ] && [ -s "${'$'}fw_file" ] && fw_arg="-p${'$'}fw_file"
+        local ok=1
+        (
+          [ -n "${'$'}ld_override" ] && export LD_LIBRARY_PATH="${'$'}ld_override"
+          "${'$'}bin_path" ${'$'}fw_arg -o"${'$'}tmp_d/out" -I"${'$'}tmp_d/in" "${'$'}tmp_d/in/com/aw/test/IPing.aidl"
+        ) >/dev/null 2>&1 && [ -s "${'$'}tmp_d/out/com/aw/test/IPing.java" ] && ok=0 || ok=1
+        rm -rf "${'$'}tmp_d" 2>/dev/null || true
+        return "${'$'}ok"
+      }
+      aw_ensure_java_aidl() {
+        local cls_dir="${'$'}HOME/.archivewatcher/aw_aidl"
+        if [ -f "${'$'}cls_dir/AwAidl.class" ]; then
+          return 0
+        fi
+        command -v javac >/dev/null 2>&1 || return 1
+        command -v java >/dev/null 2>&1 || return 1
+        mkdir -p "${'$'}cls_dir"
+        cat > "${'$'}cls_dir/AwAidl.java" <<'AW_AIDL_JAVA_EOF'
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.regex.*;
+
+public class AwAidl {
+  static class Param {
+    String dir;
+    String rawType;
+    String javaType;
+    String name;
+    boolean isInterface;
+  }
+  static class MethodSig {
+    boolean oneway;
+    String rawRet;
+    String javaRet;
+    boolean retIsInterface;
+    String name;
+    String txConst;
+    List<Param> params = new ArrayList<>();
+  }
+  static class ConstDef {
+    String type;
+    String name;
+    String value;
+  }
+
+  private static String stripComments(String src) {
+    StringBuilder out = new StringBuilder(src.length());
+    int n = src.length();
+    boolean inStr = false, inChar = false, inLine = false, inBlock = false;
+    for (int i = 0; i < n; i++) {
+      char c = src.charAt(i);
+      char next = (i + 1 < n) ? src.charAt(i + 1) : '\0';
+      if (inLine) {
+        if (c == '\n') { inLine = false; out.append('\n'); }
+        continue;
+      }
+      if (inBlock) {
+        if (c == '*' && next == '/') { inBlock = false; i++; }
+        else if (c == '\n') out.append('\n');
+        continue;
+      }
+      if (inStr) {
+        out.append(c);
+        if (c == '\\' && i + 1 < n) { out.append(next); i++; }
+        else if (c == '"') inStr = false;
+        continue;
+      }
+      if (inChar) {
+        out.append(c);
+        if (c == '\\' && i + 1 < n) { out.append(next); i++; }
+        else if (c == '\'') inChar = false;
+        continue;
+      }
+      if (c == '/' && next == '/') { inLine = true; i++; continue; }
+      if (c == '/' && next == '*') { inBlock = true; i++; continue; }
+      if (c == '"') inStr = true;
+      if (c == '\'') inChar = true;
+      out.append(c);
+    }
+    return out.toString();
+  }
+
+  private static String stripAnnotations(String s) {
+    StringBuilder out = new StringBuilder();
+    int i = 0, n = s.length();
+    while (i < n) {
+      char c = s.charAt(i);
+      if (c == '@') {
+        i++;
+        while (i < n && (Character.isJavaIdentifierPart(s.charAt(i)) || s.charAt(i) == '.')) i++;
+        while (i < n && Character.isWhitespace(s.charAt(i))) i++;
+        if (i < n && s.charAt(i) == '(') {
+          int depth = 0;
+          while (i < n) {
+            char pc = s.charAt(i++);
+            if (pc == '(') depth++;
+            else if (pc == ')' && --depth <= 0) break;
+          }
+        }
+        out.append(' ');
+      } else {
+        out.append(c);
+        i++;
+      }
+    }
+    return out.toString();
+  }
+
+  private static List<String> splitTopLevel(String s, char sep) {
+    List<String> parts = new ArrayList<>();
+    int depthParen = 0, depthAngle = 0, depthBrace = 0;
+    boolean inStr = false;
+    int start = 0;
+    for (int i = 0; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '"' && (i == 0 || s.charAt(i - 1) != '\\')) inStr = !inStr;
+      if (inStr) continue;
+      if (c == '(') depthParen++;
+      else if (c == ')') depthParen--;
+      else if (c == '<') depthAngle++;
+      else if (c == '>') depthAngle--;
+      else if (c == '{') depthBrace++;
+      else if (c == '}') depthBrace--;
+      else if (c == sep && depthParen == 0 && depthAngle == 0 && depthBrace == 0) {
+        parts.add(s.substring(start, i));
+        start = i + 1;
+      }
+    }
+    if (start < s.length()) parts.add(s.substring(start));
+    return parts;
+  }
+
+  private static String resolveType(String raw, String pkg, Map<String, String> imports, List<String> incDirs) {
+    String t = raw.trim().replaceAll("\\s+", " ");
+    if (t.endsWith("[]")) {
+      return resolveType(t.substring(0, t.length() - 2), pkg, imports, incDirs) + "[]";
+    }
+    int lt = t.indexOf('<');
+    if (lt > 0 && t.endsWith(">")) {
+      String base = t.substring(0, lt).trim();
+      String inner = t.substring(lt + 1, t.length() - 1);
+      List<String> args = splitTopLevel(inner, ',');
+      StringBuilder sb = new StringBuilder();
+      sb.append(resolveType(base, pkg, imports, incDirs)).append("<");
+      for (int i = 0; i < args.size(); i++) {
+        if (i > 0) sb.append(", ");
+        sb.append(resolveType(args.get(i), pkg, imports, incDirs));
+      }
+      sb.append(">");
+      return sb.toString();
+    }
+    switch (t) {
+      case "void": case "boolean": case "byte": case "short":
+      case "int": case "long": case "float": case "double": case "char":
+        return t;
+      case "String": case "java.lang.String": return "java.lang.String";
+      case "CharSequence": case "java.lang.CharSequence": return "java.lang.CharSequence";
+      case "IBinder": case "android.os.IBinder": return "android.os.IBinder";
+      case "FileDescriptor": case "java.io.FileDescriptor": return "java.io.FileDescriptor";
+      case "List": case "java.util.List": return "java.util.List";
+      case "Map": case "java.util.Map": return "java.util.Map";
+      default: break;
+    }
+    if (imports.containsKey(t)) return imports.get(t);
+    int dot = t.indexOf('.');
+    if (dot > 0) {
+      String first = t.substring(0, dot);
+      if (imports.containsKey(first)) return imports.get(first) + t.substring(dot);
+      return t;
+    }
+    for (String imp : imports.values()) {
+      if (imp.endsWith("." + t)) return imp;
+    }
+    if (pkg != null && !pkg.isEmpty()) {
+      String rel = pkg.replace('.', '/') + "/" + t + ".aidl";
+      for (String inc : incDirs) {
+        if (Files.exists(Paths.get(inc, rel))) return pkg + "." + t;
+      }
+    }
+    return (pkg == null || pkg.isEmpty()) ? t : (pkg + "." + t);
+  }
+
+  private static boolean isAidlInterface(String fqcn, List<String> incDirs) {
+    if (fqcn.endsWith("[]") || fqcn.contains("<")) return false;
+    String rel = fqcn.replace('.', '/') + ".aidl";
+    for (String inc : incDirs) {
+      Path p = Paths.get(inc, rel);
+      if (Files.isRegularFile(p)) {
+        try {
+          String c = stripComments(Files.readString(p, StandardCharsets.UTF_8));
+          if (Pattern.compile("\\binterface\\s+\\w+").matcher(c).find()) return true;
+        } catch (IOException ignored) {}
+      }
+    }
+    return false;
+  }
+
+  private static String baseName(String type) {
+    int lt = type.indexOf('<');
+    return (lt >= 0) ? type.substring(0, lt).trim() : type.trim();
+  }
+
+  private static void emitWriteParam(StringBuilder sb, String indent, String parcelVar, String valExpr, String javaType, boolean isIfc, String writeFlags) {
+    String bt = baseName(javaType);
+    if (bt.equals("boolean")) { sb.append(indent).append(parcelVar).append(".writeInt(((").append(valExpr).append(")?(1):(0)));\n"); return; }
+    if (bt.equals("byte")) { sb.append(indent).append(parcelVar).append(".writeByte(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("short") || bt.equals("char")) { sb.append(indent).append(parcelVar).append(".writeInt(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("int")) { sb.append(indent).append(parcelVar).append(".writeInt(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("long")) { sb.append(indent).append(parcelVar).append(".writeLong(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("float")) { sb.append(indent).append(parcelVar).append(".writeFloat(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("double")) { sb.append(indent).append(parcelVar).append(".writeDouble(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.lang.String")) { sb.append(indent).append(parcelVar).append(".writeString(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.lang.CharSequence")) { sb.append(indent).append("android.text.TextUtils.writeToParcel(").append(valExpr).append(", ").append(parcelVar).append(", ").append(writeFlags).append(");\n"); return; }
+    if (bt.equals("android.os.IBinder")) { sb.append(indent).append(parcelVar).append(".writeStrongBinder(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.io.FileDescriptor")) { sb.append(indent).append(parcelVar).append(".writeFileDescriptor(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("int[]")) { sb.append(indent).append(parcelVar).append(".writeIntArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("long[]")) { sb.append(indent).append(parcelVar).append(".writeLongArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("boolean[]")) { sb.append(indent).append(parcelVar).append(".writeBooleanArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("byte[]")) { sb.append(indent).append(parcelVar).append(".writeByteArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("float[]")) { sb.append(indent).append(parcelVar).append(".writeFloatArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("double[]")) { sb.append(indent).append(parcelVar).append(".writeDoubleArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.lang.String[]")) { sb.append(indent).append(parcelVar).append(".writeStringArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("android.os.IBinder[]")) { sb.append(indent).append(parcelVar).append(".writeBinderArray(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.util.List")) { sb.append(indent).append(parcelVar).append(".writeList(").append(valExpr).append(");\n"); return; }
+    if (bt.equals("java.util.Map")) { sb.append(indent).append(parcelVar).append(".writeMap(").append(valExpr).append(");\n"); return; }
+    if (isIfc) {
+      sb.append(indent).append(parcelVar).append(".writeStrongBinder((((").append(valExpr).append(")!=null))?(").append(valExpr).append(".asBinder()):(null));\n");
+      return;
+    }
+    if (bt.endsWith("[]")) {
+      sb.append(indent).append(parcelVar).append(".writeTypedArray(").append(valExpr).append(", ").append(writeFlags).append(");\n");
+      return;
+    }
+    sb.append(indent).append("if ((").append(valExpr).append("!=null)) {\n");
+    sb.append(indent).append("  ").append(parcelVar).append(".writeInt(1);\n");
+    sb.append(indent).append("  ").append(valExpr).append(".writeToParcel(").append(parcelVar).append(", ").append(writeFlags).append(");\n");
+    sb.append(indent).append("} else {\n");
+    sb.append(indent).append("  ").append(parcelVar).append(".writeInt(0);\n");
+    sb.append(indent).append("}\n");
+  }
+
+  private static String readExpr(String parcelVar, String javaType, boolean isIfc) {
+    String bt = baseName(javaType);
+    switch (bt) {
+      case "boolean": return "(0!=" + parcelVar + ".readInt())";
+      case "byte": return parcelVar + ".readByte()";
+      case "short": return "(short)" + parcelVar + ".readInt()";
+      case "char": return "(char)" + parcelVar + ".readInt()";
+      case "int": return parcelVar + ".readInt()";
+      case "long": return parcelVar + ".readLong()";
+      case "float": return parcelVar + ".readFloat()";
+      case "double": return parcelVar + ".readDouble()";
+      case "java.lang.String": return parcelVar + ".readString()";
+      case "java.lang.CharSequence": return "((0!=" + parcelVar + ".readInt())?(android.text.TextUtils.CHAR_SEQUENCE_CREATOR.createFromParcel(" + parcelVar + ")):(null))";
+      case "android.os.IBinder": return parcelVar + ".readStrongBinder()";
+      case "java.io.FileDescriptor": return parcelVar + ".readRawFileDescriptor()";
+      case "int[]": return parcelVar + ".createIntArray()";
+      case "long[]": return parcelVar + ".createLongArray()";
+      case "boolean[]": return parcelVar + ".createBooleanArray()";
+      case "byte[]": return parcelVar + ".createByteArray()";
+      case "float[]": return parcelVar + ".createFloatArray()";
+      case "double[]": return parcelVar + ".createDoubleArray()";
+      case "java.lang.String[]": return parcelVar + ".createStringArray()";
+      case "android.os.IBinder[]": return parcelVar + ".createBinderArray()";
+      case "java.util.List": return parcelVar + ".readArrayList(this.getClass().getClassLoader())";
+      case "java.util.Map": return parcelVar + ".readHashMap(this.getClass().getClassLoader())";
+      default: break;
+    }
+    if (isIfc) return bt + ".Stub.asInterface(" + parcelVar + ".readStrongBinder())";
+    if (bt.endsWith("[]")) {
+      String comp = bt.substring(0, bt.length() - 2);
+      return parcelVar + ".createTypedArray(" + comp + ".CREATOR)";
+    }
+    return "((0!=" + parcelVar + ".readInt())?(" + bt + ".CREATOR.createFromParcel(" + parcelVar + ")):(null))";
+  }
+
+  private static String defaultVal(String javaType) {
+    switch (baseName(javaType)) {
+      case "boolean": return "false";
+      case "byte": case "short": case "int": case "long": case "float": case "double": case "char": return "0";
+      default: return "null";
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
+    String outDir = null, depFile = null, inputFile = null;
+    List<String> incDirs = new ArrayList<>();
+    for (int i = 0; i < args.length; i++) {
+      String a = args[i];
+      if (a.equals("--help") || a.equals("-h") || a.equals("--version")) {
+        System.out.println("AwAidl compat 1.0");
+        return;
+      } else if (a.startsWith("-o")) {
+        outDir = a.length() > 2 ? a.substring(2) : args[++i];
+      } else if (a.startsWith("-I")) {
+        incDirs.add(a.length() > 2 ? a.substring(2) : args[++i]);
+      } else if (a.startsWith("-p")) {
+        if (a.length() == 2) i++;
+      } else if (a.startsWith("-d")) {
+        depFile = a.length() > 2 ? a.substring(2) : args[++i];
+      } else if (a.startsWith("-")) {
+        continue;
+      } else {
+        inputFile = a;
+      }
+    }
+    if (inputFile == null) {
+      System.err.println("AwAidl: no input aidl file");
+      System.exit(1);
+    }
+    Path inPath = Paths.get(inputFile).toAbsolutePath().normalize();
+    String clean = stripComments(Files.readString(inPath, StandardCharsets.UTF_8));
+    Matcher pkgM = Pattern.compile("\\bpackage\\s+([A-Za-z0-9_.]+)\\s*;").matcher(clean);
+    String pkg = pkgM.find() ? pkgM.group(1) : "";
+    if (!pkg.isEmpty()) {
+      int segs = pkg.split("\\.").length + 1;
+      Path cur = inPath;
+      for (int s = 0; s < segs && cur.getParent() != null; s++) cur = cur.getParent();
+      if (cur != null) incDirs.add(cur.toString());
+    }
+    Map<String, String> imports = new LinkedHashMap<>();
+    Matcher impM = Pattern.compile("\\bimport\\s+([A-Za-z0-9_.]+)\\s*;").matcher(clean);
+    while (impM.find()) {
+      String fq = impM.group(1);
+      int lastDot = fq.lastIndexOf('.');
+      if (lastDot > 0) imports.put(fq.substring(lastDot + 1), fq);
+      imports.put(fq, fq);
+    }
+    Matcher ifcM = Pattern.compile("\\b(oneway\\s+)?interface\\s+(\\w+)\\s*\\{").matcher(clean);
+    if (!ifcM.find()) {
+      if (depFile != null) {
+        Path dp = Paths.get(depFile);
+        if (dp.getParent() != null) Files.createDirectories(dp.getParent());
+        Files.writeString(dp, "", StandardCharsets.UTF_8);
+      }
+      return;
+    }
+    boolean ifcOneway = ifcM.group(1) != null;
+    String ifcName = ifcM.group(2);
+    int openIdx = ifcM.end() - 1;
+    int closeIdx = clean.lastIndexOf('}');
+    String body = (closeIdx > openIdx) ? clean.substring(openIdx + 1, closeIdx) : "";
+    body = stripAnnotations(body);
+
+    List<ConstDef> consts = new ArrayList<>();
+    List<MethodSig> methods = new ArrayList<>();
+    Map<String, Integer> nameCounts = new HashMap<>();
+    for (String stmtRaw : splitTopLevel(body, ';')) {
+      String stmt = stmtRaw.trim();
+      if (stmt.isEmpty()) continue;
+      Matcher cm = Pattern.compile("^const\\s+([A-Za-z0-9_.<>\\[\\]]+)\\s+(\\w+)\\s*=\\s*(.+)$", Pattern.DOTALL).matcher(stmt);
+      if (cm.matches()) {
+        ConstDef cd = new ConstDef();
+        cd.type = resolveType(cm.group(1), pkg, imports, incDirs);
+        cd.name = cm.group(2);
+        cd.value = cm.group(3).trim();
+        consts.add(cd);
+        continue;
+      }
+      Matcher mm = Pattern.compile("^(?:(oneway)\\s+)?(.+?)\\s+(\\w+)\\s*\\((.*)\\)$", Pattern.DOTALL).matcher(stmt);
+      if (!mm.matches()) continue;
+      MethodSig ms = new MethodSig();
+      ms.oneway = ifcOneway || (mm.group(1) != null);
+      ms.rawRet = mm.group(2).trim();
+      ms.javaRet = resolveType(ms.rawRet, pkg, imports, incDirs);
+      ms.retIsInterface = !ms.javaRet.equals("void") && isAidlInterface(ms.javaRet, incDirs);
+      ms.name = mm.group(3).trim();
+      nameCounts.put(ms.name, nameCounts.getOrDefault(ms.name, 0) + 1);
+      String pStr = mm.group(4).trim();
+      if (!pStr.isEmpty()) {
+        int pidx = 0;
+        for (String prRaw : splitTopLevel(pStr, ',')) {
+          String pr = prRaw.trim();
+          if (pr.isEmpty()) continue;
+          String dir = "in";
+          if (pr.startsWith("in ") || pr.startsWith("in\t")) { dir = "in"; pr = pr.substring(2).trim(); }
+          else if (pr.startsWith("out ") || pr.startsWith("out\t")) { dir = "out"; pr = pr.substring(3).trim(); }
+          else if (pr.startsWith("inout ") || pr.startsWith("inout\t")) { dir = "inout"; pr = pr.substring(5).trim(); }
+          int sp = pr.lastIndexOf(' ');
+          String rType = (sp > 0) ? pr.substring(0, sp).trim() : pr;
+          String pName = (sp > 0) ? pr.substring(sp + 1).trim() : ("arg" + pidx);
+          Param p = new Param();
+          p.dir = dir;
+          p.rawType = rType;
+          p.javaType = resolveType(rType, pkg, imports, incDirs);
+          p.isInterface = isAidlInterface(p.javaType, incDirs);
+          p.name = pName;
+          ms.params.add(p);
+          pidx++;
+        }
+      }
+      methods.add(ms);
+    }
+    Map<String, Integer> seen = new HashMap<>();
+    for (MethodSig ms : methods) {
+      int total = nameCounts.getOrDefault(ms.name, 1);
+      int idx = seen.getOrDefault(ms.name, 0);
+      seen.put(ms.name, idx + 1);
+      ms.txConst = total > 1 ? ("TRANSACTION_" + ms.name + "_" + idx) : ("TRANSACTION_" + ms.name);
+    }
+
+    String fqIfc = pkg.isEmpty() ? ifcName : (pkg + "." + ifcName);
+    StringBuilder java = new StringBuilder();
+    java.append("/* Auto-generated by AwAidl compat */\n");
+    if (!pkg.isEmpty()) java.append("package ").append(pkg).append(";\n\n");
+    java.append("@SuppressWarnings({\"unchecked\", \"deprecation\", \"rawtypes\"})\n");
+    java.append("public interface ").append(ifcName).append(" extends android.os.IInterface {\n");
+    for (ConstDef cd : consts) {
+      java.append("  public static final ").append(cd.type).append(" ").append(cd.name).append(" = ").append(cd.value).append(";\n");
+    }
+    // Default class
+    java.append("  public static class Default implements ").append(fqIfc).append(" {\n");
+    for (MethodSig ms : methods) {
+      java.append("    @Override public ").append(ms.javaRet).append(" ").append(ms.name).append("(");
+      for (int i = 0; i < ms.params.size(); i++) {
+        if (i > 0) java.append(", ");
+        Param p = ms.params.get(i);
+        java.append(p.javaType).append(" ").append(p.name);
+      }
+      java.append(") throws android.os.RemoteException {\n");
+      if (!ms.javaRet.equals("void")) java.append("      return ").append(defaultVal(ms.javaRet)).append(";\n");
+      java.append("    }\n");
+    }
+    java.append("    @Override public android.os.IBinder asBinder() { return null; }\n  }\n\n");
+
+    // Stub class
+    java.append("  public static abstract class Stub extends android.os.Binder implements ").append(fqIfc).append(" {\n");
+    java.append("    private static final java.lang.String DESCRIPTOR = \"").append(fqIfc).append("\";\n");
+    java.append("    public Stub() { this.attachInterface(this, DESCRIPTOR); }\n");
+    java.append("    public static ").append(fqIfc).append(" asInterface(android.os.IBinder obj) {\n");
+    java.append("      if ((obj==null)) return null;\n");
+    java.append("      android.os.IInterface iin = obj.queryLocalInterface(DESCRIPTOR);\n");
+    java.append("      if (((iin!=null)&&(iin instanceof ").append(fqIfc).append("))) return ((").append(fqIfc).append(")iin);\n");
+    java.append("      return new ").append(fqIfc).append(".Stub.Proxy(obj);\n");
+    java.append("    }\n");
+    java.append("    @Override public android.os.IBinder asBinder() { return this; }\n");
+    java.append("    @Override public boolean onTransact(int code, android.os.Parcel data, android.os.Parcel reply, int flags) throws android.os.RemoteException {\n");
+    java.append("      java.lang.String descriptor = DESCRIPTOR;\n");
+    java.append("      if (code >= android.os.IBinder.FIRST_CALL_TRANSACTION && code <= android.os.IBinder.LAST_CALL_TRANSACTION) {\n");
+    java.append("        data.enforceInterface(descriptor);\n      }\n");
+    java.append("      switch (code) {\n");
+    java.append("        case INTERFACE_TRANSACTION: { reply.writeString(descriptor); return true; }\n");
+    for (MethodSig ms : methods) {
+      java.append("        case ").append(ms.txConst).append(": {\n");
+      for (int i = 0; i < ms.params.size(); i++) {
+        Param p = ms.params.get(i);
+        if (p.dir.equals("out")) {
+          java.append("          ").append(p.javaType).append(" _arg").append(i).append(" = new ").append(baseName(p.javaType)).append("();\n");
+        } else {
+          java.append("          ").append(p.javaType).append(" _arg").append(i).append(" = ").append(readExpr("data", p.javaType, p.isInterface)).append(";\n");
+        }
+      }
+      if (!ms.javaRet.equals("void")) {
+        java.append("          ").append(ms.javaRet).append(" _result = this.").append(ms.name).append("(");
+      } else {
+        java.append("          this.").append(ms.name).append("(");
+      }
+      for (int i = 0; i < ms.params.size(); i++) {
+        if (i > 0) java.append(", ");
+        java.append("_arg").append(i);
+      }
+      java.append(");\n");
+      if (!ms.oneway) {
+        java.append("          reply.writeNoException();\n");
+        if (!ms.javaRet.equals("void")) {
+          emitWriteParam(java, "          ", "reply", "_result", ms.javaRet, ms.retIsInterface, "android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE");
+        }
+        for (int i = 0; i < ms.params.size(); i++) {
+          Param p = ms.params.get(i);
+          if (p.dir.equals("out") || p.dir.equals("inout")) {
+            emitWriteParam(java, "          ", "reply", "_arg" + i, p.javaType, p.isInterface, "android.os.Parcelable.PARCELABLE_WRITE_RETURN_VALUE");
+          }
+        }
+      }
+      java.append("          return true;\n        }\n");
+    }
+    java.append("        default: return super.onTransact(code, data, reply, flags);\n");
+    java.append("      }\n    }\n\n");
+
+    // Proxy class
+    java.append("    private static class Proxy implements ").append(fqIfc).append(" {\n");
+    java.append("      private android.os.IBinder mRemote;\n");
+    java.append("      Proxy(android.os.IBinder remote) { mRemote = remote; }\n");
+    java.append("      @Override public android.os.IBinder asBinder() { return mRemote; }\n");
+    java.append("      public java.lang.String getInterfaceDescriptor() { return DESCRIPTOR; }\n");
+    for (MethodSig ms : methods) {
+      java.append("      @Override public ").append(ms.javaRet).append(" ").append(ms.name).append("(");
+      for (int i = 0; i < ms.params.size(); i++) {
+        if (i > 0) java.append(", ");
+        Param p = ms.params.get(i);
+        java.append(p.javaType).append(" ").append(p.name);
+      }
+      java.append(") throws android.os.RemoteException {\n");
+      java.append("        android.os.Parcel _data = android.os.Parcel.obtain();\n");
+      if (!ms.oneway) java.append("        android.os.Parcel _reply = android.os.Parcel.obtain();\n");
+      if (!ms.javaRet.equals("void")) java.append("        ").append(ms.javaRet).append(" _result;\n");
+      java.append("        try {\n");
+      java.append("          _data.writeInterfaceToken(DESCRIPTOR);\n");
+      for (Param p : ms.params) {
+        if (!p.dir.equals("out")) {
+          emitWriteParam(java, "          ", "_data", p.name, p.javaType, p.isInterface, "0");
+        }
+      }
+      String replyArg = ms.oneway ? "null" : "_reply";
+      String flagArg = ms.oneway ? "android.os.IBinder.FLAG_ONEWAY" : "0";
+      java.append("          mRemote.transact(Stub.").append(ms.txConst).append(", _data, ").append(replyArg).append(", ").append(flagArg).append(");\n");
+      if (!ms.oneway) {
+        java.append("          _reply.readException();\n");
+        if (!ms.javaRet.equals("void")) {
+          java.append("          _result = ").append(readExpr("_reply", ms.javaRet, ms.retIsInterface)).append(";\n");
+        }
+        for (Param p : ms.params) {
+          if ((p.dir.equals("out") || p.dir.equals("inout")) && !p.isInterface && !p.javaType.endsWith("[]")) {
+            java.append("          if ((0!=_reply.readInt())) { ").append(p.name).append(".readFromParcel(_reply); }\n");
+          }
+        }
+      }
+      java.append("        } finally {\n");
+      if (!ms.oneway) java.append("          _reply.recycle();\n");
+      java.append("          _data.recycle();\n        }\n");
+      if (!ms.javaRet.equals("void")) java.append("        return _result;\n");
+      java.append("      }\n");
+    }
+    java.append("    }\n");
+    int txIdx = 0;
+    for (MethodSig ms : methods) {
+      java.append("    static final int ").append(ms.txConst).append(" = (android.os.IBinder.FIRST_CALL_TRANSACTION + ").append(txIdx++).append(");\n");
+    }
+    java.append("  }\n\n");
+    for (MethodSig ms : methods) {
+      java.append("  public ").append(ms.javaRet).append(" ").append(ms.name).append("(");
+      for (int i = 0; i < ms.params.size(); i++) {
+        if (i > 0) java.append(", ");
+        Param p = ms.params.get(i);
+        java.append(p.javaType).append(" ").append(p.name);
+      }
+      java.append(") throws android.os.RemoteException;\n");
+    }
+    java.append("}\n");
+
+    if (outDir == null || outDir.isEmpty()) outDir = ".";
+    String relJava = pkg.isEmpty() ? (ifcName + ".java") : (pkg.replace('.', '/') + "/" + ifcName + ".java");
+    Path outJava = Paths.get(outDir, relJava);
+    if (outJava.getParent() != null) Files.createDirectories(outJava.getParent());
+    Files.writeString(outJava, java.toString(), StandardCharsets.UTF_8);
+    if (depFile != null && !depFile.isEmpty()) {
+      Path dp = Paths.get(depFile);
+      if (dp.getParent() != null) Files.createDirectories(dp.getParent());
+      Files.writeString(dp, outJava.toString() + " : \\\n  " + inPath.toString() + "\n", StandardCharsets.UTF_8);
+    }
+  }
+}
+AW_AIDL_JAVA_EOF
+        javac -d "${'$'}cls_dir" "${'$'}cls_dir/AwAidl.java" >/dev/null 2>&1
+      }
+      repair_termux_aidl() {
+        local sdk="${'$'}{ANDROID_SDK_ROOT:-${'$'}{ANDROID_HOME:-}}"
+        [ -n "${'$'}sdk" ] && [ -d "${'$'}sdk" ] || return 0
+        local good_fw=""
+        for fw in "${'$'}sdk"/platforms/android-*/framework.aidl; do
+          if [ -s "${'$'}fw" ]; then
+            good_fw="${'$'}fw"
+            break
+          fi
+        done
+        if [ -n "${'$'}good_fw" ]; then
+          for pdir in "${'$'}sdk"/platforms/android-*; do
+            [ -d "${'$'}pdir" ] || continue
+            if [ ! -s "${'$'}pdir/framework.aidl" ]; then
+              cp -f "${'$'}good_fw" "${'$'}pdir/framework.aidl" 2>/dev/null || true
+            fi
+          done
+        fi
+        [ -d "${'$'}sdk/build-tools" ] || return 0
+        local working_native=""
+        local sys_aidl="${'$'}(command -v aidl 2>/dev/null || true)"
+        [ -z "${'$'}sys_aidl" ] && [ -x "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/bin/aidl" ] && sys_aidl="${'$'}{PREFIX:-/data/data/com.termux/files/usr}/bin/aidl"
+        if [ -n "${'$'}sys_aidl" ] && ! head -n 3 "${'$'}sys_aidl" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "${'$'}sys_aidl" "${'$'}good_fw"; then
+          working_native="${'$'}sys_aidl"
+        fi
+        if [ -z "${'$'}working_native" ]; then
+          for cand in "${'$'}sdk"/build-tools/*/aidl.aw.orig "${'$'}sdk"/build-tools/*/aidl; do
+            [ -x "${'$'}cand" ] || continue
+            head -n 3 "${'$'}cand" 2>/dev/null | grep -q "AwAidl" && continue
+            local c_dir="${'$'}(dirname "${'$'}cand")"
+            local c_ld="${'$'}c_dir/lib64:${'$'}{PREFIX:-/data/data/com.termux/files/usr}/lib:${'$'}{LD_LIBRARY_PATH:-}"
+            if aw_smoke_test_aidl "${'$'}cand" "${'$'}good_fw" "${'$'}c_ld"; then
+              working_native="${'$'}cand"
+              break
+            fi
+          done
+        fi
+        for bt_dir in "${'$'}sdk"/build-tools/*; do
+          [ -d "${'$'}bt_dir" ] || continue
+          local aidl_bin="${'$'}bt_dir/aidl"
+          local bt_ld="${'$'}bt_dir/lib64:${'$'}{PREFIX:-/data/data/com.termux/files/usr}/lib:${'$'}{LD_LIBRARY_PATH:-}"
+          if [ -x "${'$'}aidl_bin" ] && [ ! -e "${'$'}bt_dir/aidl.aw.orig" ] && ! head -n 3 "${'$'}aidl_bin" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "${'$'}aidl_bin" "${'$'}good_fw"; then
+            continue
+          fi
+          local orig_bin="${'$'}bt_dir/aidl.aw.orig"
+          if [ -x "${'$'}aidl_bin" ] && [ ! -e "${'$'}orig_bin" ]; then
+            if [ -f "${'$'}aidl_bin" ] && ! head -c 80 "${'$'}aidl_bin" 2>/dev/null | grep -q "AwAidl"; then
+              mv -f "${'$'}aidl_bin" "${'$'}orig_bin" 2>/dev/null || true
+            fi
+          fi
+          if [ -x "${'$'}orig_bin" ] && aw_smoke_test_aidl "${'$'}orig_bin" "${'$'}good_fw" "${'$'}bt_ld"; then
+            printf '#!/usr/bin/env sh\nexport LD_LIBRARY_PATH="%s:%s:${'$'}{LD_LIBRARY_PATH:-}"\nexec "%s" "$@"\n' "${'$'}bt_dir/lib64" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/lib" "${'$'}orig_bin" > "${'$'}aidl_bin"
+            chmod +x "${'$'}aidl_bin" 2>/dev/null || true
+            echo "[ArchiveWatcher] Repaired AIDL LD_LIBRARY_PATH wrapper in ${'$'}bt_dir"
+            continue
+          fi
+          if [ -z "${'$'}working_native" ] && command -v pkg >/dev/null 2>&1; then
+            pkg install -y aidl >/dev/null 2>&1 || true
+            local pkg_aidl="${'$'}(command -v aidl 2>/dev/null || true)"
+            [ -n "${'$'}pkg_aidl" ] && ! head -n 3 "${'$'}pkg_aidl" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "${'$'}pkg_aidl" "${'$'}good_fw" && working_native="${'$'}pkg_aidl"
+          fi
+          if [ -n "${'$'}working_native" ] && [ "${'$'}working_native" != "${'$'}aidl_bin" ]; then
+            local w_dir="${'$'}(dirname "${'$'}working_native")"
+            printf '#!/usr/bin/env sh\nexport LD_LIBRARY_PATH="%s:%s:${'$'}{LD_LIBRARY_PATH:-}"\nexec "%s" "$@"\n' "${'$'}w_dir/lib64" "${'$'}{PREFIX:-/data/data/com.termux/files/usr}/lib" "${'$'}working_native" > "${'$'}aidl_bin"
+            chmod +x "${'$'}aidl_bin" 2>/dev/null || true
+            echo "[ArchiveWatcher] Linked working AIDL (${'$'}working_native) into ${'$'}bt_dir"
+            continue
+          fi
+          if aw_ensure_java_aidl; then
+            local jbin="${'$'}(command -v java 2>/dev/null || echo java)"
+            printf '#!/usr/bin/env sh\n# AwAidl compat wrapper\nexec "%s" -cp "%s" AwAidl "$@"\n' "${'$'}jbin" "${'$'}HOME/.archivewatcher/aw_aidl" > "${'$'}aidl_bin"
+            chmod +x "${'$'}aidl_bin" 2>/dev/null || true
+            echo "[ArchiveWatcher] Installed pure-Java AIDL fallback wrapper in ${'$'}bt_dir"
           fi
         done
       }
@@ -986,6 +1640,7 @@ object TermuxApkBuilder {
                 bump_project_version "${'$'}src_root" "${'$'}stem" 0 "${'$'}INSTALLED_FLOORS" || true
                 echo "[ArchiveWatcher] Build version: v${'$'}NEXT_VN (code=${'$'}NEXT_VC)" >>"${'$'}log_file"
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
+                repair_termux_aidl >>"${'$'}log_file" 2>&1 || true
                 local aapt_arg=""
                 [ -n "${'$'}AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=${'$'}AAPT2_BIN"
                 local init_arg=""
@@ -1195,6 +1850,7 @@ object TermuxApkBuilder {
       if [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ]; then
         printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}SRC_ROOT/local.properties"
       fi
+      repair_termux_aidl >>"${'$'}LOG_FILE" 2>&1 || true
       command -v aapt2 >/dev/null 2>&1 || pkg install -y aapt2 >/dev/null 2>&1 || true
       AAPT2_BIN="${'$'}(command -v aapt2 2>/dev/null || true)"
       AAPT_ARG=""

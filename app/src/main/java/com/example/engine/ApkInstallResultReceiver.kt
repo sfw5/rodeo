@@ -5,9 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.widget.Toast
+import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetSyncEngine
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -98,9 +97,14 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
               } else {
                 "Updated $repoLabel successfully"
               }
-            Handler(Looper.getMainLooper()).post {
-              Toast.makeText(appCtx, toastText, Toast.LENGTH_LONG).show()
-            }
+            WidgetNotificationHelper.showDeduplicatedToast(
+              context = appCtx,
+              dedupeKey = "install_success:${targetPkg.ifBlank { repoLabel }}",
+              message = toastText,
+              cooldownMs = 25_000L,
+              suppressInForeground = true,
+              duration = Toast.LENGTH_SHORT,
+            )
           } finally {
             pendingResult.finish()
           }
@@ -174,9 +178,14 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             uniqueKey = resolvedPkg.ifBlank { repoLabel },
           )
         }
-        Handler(Looper.getMainLooper()).post {
-          Toast.makeText(appCtx, friendly, Toast.LENGTH_LONG).show()
-        }
+        WidgetNotificationHelper.showDeduplicatedToast(
+          context = appCtx,
+          dedupeKey = "install_error:${resolvedPkg.ifBlank { repoLabel }}:${friendly.hashCode()}",
+          message = friendly,
+          cooldownMs = 25_000L,
+          suppressInForeground = true,
+          duration = Toast.LENGTH_SHORT,
+        )
       }
     }
   }

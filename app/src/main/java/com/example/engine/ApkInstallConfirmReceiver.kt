@@ -1,9 +1,9 @@
 package com.example.engine
 
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.example.widget.WidgetNotificationHelper
 
 /**
  * Handles lightweight notification confirmation actions (such as "Skip / Cancel" on an install
@@ -14,10 +14,7 @@ class ApkInstallConfirmReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     if (intent.action == ACTION_DISMISS_CONFIRM) {
       val notifId = intent.getIntExtra(EXTRA_NOTIF_ID, -1)
-      if (notifId > 0) {
-        val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        mgr?.cancel(notifId)
-      }
+      WidgetNotificationHelper.onDismissConfirmNotification(context, notifId)
     }
   }
 

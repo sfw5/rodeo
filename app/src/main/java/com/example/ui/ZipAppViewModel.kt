@@ -318,6 +318,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var buildActivityJob: Job? = null
   private val activeSyncCount = AtomicInteger(0)
   private val installAllCoordinator = InstallAllQueueCoordinator()
+  private val recentSnackbarAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
   @Volatile private var lastAutoSyncAtMs: Long = 0L
 
   init {
@@ -326,7 +327,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     startBuildActivityListener()
     startTermuxEventListener()
     startSyncJob(
-      emitReadyToast = true,
+      emitReadyToast = false,
       loadLocalStateFirst = true,
       ensureMonitorStarted = true,
     )
@@ -341,8 +342,17 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun emitMessage(msg: String) {
+    val clean = msg.trim()
+    if (clean.isBlank()) return
+    val now = System.currentTimeMillis()
+    val prev = recentSnackbarAtMs[clean]
+    if (prev != null && (now - prev) in 0L until 5_000L) return
+    if (recentSnackbarAtMs.size > 48) {
+      recentSnackbarAtMs.entries.removeIf { (_, ts) -> now - ts > 30_000L }
+    }
+    recentSnackbarAtMs[clean] = now
     viewModelScope.launch {
-      _snackbarEvents.emit(msg)
+      _snackbarEvents.emit(clean)
     }
   }
 
@@ -775,7 +785,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, resolvedLabel)
     return when (res) {
       is InstallLaunchResult.Launched -> {
-        emitMessage("Launching installer for $resolvedLabel")
+        if (!fromInstallAllQueue) {
+          emitMessage("Launching installer for $resolvedLabel")
+        }
         true
       }
       is InstallLaunchResult.PermissionRequired -> {

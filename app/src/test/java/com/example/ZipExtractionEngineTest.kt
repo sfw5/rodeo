@@ -696,7 +696,7 @@ class ZipExtractionEngineTest {
     com.example.widget.WidgetNotificationHelper.showInstalledNotification(context, "com.example.demo", "owner/demo")
     assertEquals(0, shadowNotifMgr.allNotifications.size)
 
-    // When app is in the background, Build Complete notifications include Download & Install actions and coalesce to 1 slot per repo
+    // When app is in the background, Build Complete notifications omit Download & Install action buttons and coalesce cleanly
     com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
     assertFalse(com.example.widget.WidgetNotificationHelper.isAppInForeground())
     org.robolectric.Shadows.shadowOf(context as android.app.Application)
@@ -710,7 +710,13 @@ class ZipExtractionEngineTest {
       "Build Complete · owner/demo",
       buildNotif.extras.getString(android.app.Notification.EXTRA_TITLE),
     )
-    assertEquals(listOf("Download", "Install"), buildNotif.actions.map { it.title.toString() })
+    assertTrue(
+      "Expected no Download or Install action buttons on build notification",
+      buildNotif.actions.orEmpty().none {
+        val title = it.title.toString()
+        title == "Download" || title == "Install"
+      },
+    )
 
     com.example.widget.WidgetNotificationHelper.showReadyToInstallNotification(context, item)
     assertEquals(1, shadowNotifMgr.allNotifications.size)
@@ -719,7 +725,13 @@ class ZipExtractionEngineTest {
       "Build Complete · owner/demo",
       stagedNotif.extras.getString(android.app.Notification.EXTRA_TITLE),
     )
-    assertEquals(listOf("Download", "Install"), stagedNotif.actions.map { it.title.toString() })
+    assertTrue(
+      "Expected no Download or Install action buttons on staged notification",
+      stagedNotif.actions.orEmpty().none {
+        val title = it.title.toString()
+        title == "Download" || title == "Install"
+      },
+    )
 
     com.example.widget.WidgetNotificationHelper.cancelRepoNotification(context, "owner/demo")
     assertEquals(0, shadowNotifMgr.allNotifications.size)
@@ -1662,7 +1674,7 @@ class ZipExtractionEngineTest {
     assertEquals(1, shadowNotifMgr.allNotifications.size)
     val notif = shadowNotifMgr.allNotifications.first()
     assertEquals("Confirm Update · Demo App", notif.extras.getString(android.app.Notification.EXTRA_TITLE))
-    assertEquals(listOf("Confirm Update", "Cancel"), notif.actions.map { it.title.toString() })
+    assertEquals(listOf("Cancel"), notif.actions.map { it.title.toString() })
 
     val notifId = com.example.widget.WidgetNotificationHelper.installConfirmNotifId(tempApk)
     com.example.engine.ApkInstallConfirmReceiver().onReceive(
@@ -1844,7 +1856,10 @@ class ZipExtractionEngineTest {
     // Background mismatch & install error notifications work, and respect foreground muting
     val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
     val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
-    notifMgr.cancelAll()
+    com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
+    WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot())
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
     org.robolectric.Shadows.shadowOf(context as android.app.Application)
       .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
     val sampleApk = File(context.cacheDir, "mismatch_sample.apk").apply { writeText("apk") }
@@ -1884,7 +1899,13 @@ class ZipExtractionEngineTest {
       message = "Termux is not installed",
       uniqueKey = "termux_needed_test",
     )
-    assertEquals(2, shadowNotifMgr.allNotifications.size)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    val unifiedAlert = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
+    assertNotNull(unifiedAlert)
+    assertEquals("Termux Build Needed", unifiedAlert!!.extras.getString(android.app.Notification.EXTRA_TITLE))
+    val bigText = unifiedAlert.extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+    assertTrue("Expected consolidated alert history to keep key mismatch line: $bigText", bigText.contains("Key Mismatch · DemoApp"))
+    assertTrue("Expected consolidated alert history to include Termux error: $bigText", bigText.contains("Termux Build Needed"))
     sampleApk.delete()
   }
 
@@ -2152,7 +2173,8 @@ class ZipExtractionEngineTest {
     assertTrue(staged.apkFile.exists())
     val recordedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).first { it.id == active1.jobId }
     assertEquals(staged.apkFile.absolutePath, recordedJob.builtApkPath)
-    assertEquals(2, shadowNotifMgr.allNotifications.size)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
 
     // Duplicate callback for same jobId is ignored (no duplicate notifications)
     val dup =
@@ -2166,7 +2188,7 @@ class ZipExtractionEngineTest {
         launcher = fakeLauncher,
       )
     assertEquals(null, dup)
-    assertEquals(2, shadowNotifMgr.allNotifications.size)
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
 
     // SecondApp was automatically dequeued and started
     assertEquals(listOf("FirstApp", "SecondApp"), launchedNames)
@@ -2483,7 +2505,7 @@ class ZipExtractionEngineTest {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
     val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
-    notifMgr.cancelAll()
+    com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
     com.example.engine.TermuxApkBuilder.clearJobs(context)
     com.example.engine.ExportBuildPipeline.clearForTest(context)
     context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
@@ -2502,7 +2524,7 @@ class ZipExtractionEngineTest {
     assertTrue(buildsChannel!!.canShowBadge())
     assertTrue(badgeChannel!!.canShowBadge())
 
-    // 2. While backgrounded with an active compiling build, syncAppBadgeDot posts the launcher dot notification
+    // 2. While backgrounded with an active compiling build, syncAppBadgeDot posts the unified progress notification
     com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
     WidgetSyncEngine.saveSnapshot(
       context,
@@ -2519,14 +2541,16 @@ class ZipExtractionEngineTest {
       ),
     )
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
-    val compilingNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
-    assertNotNull("Expected launcher dot notification for active build", compilingNotif)
+    val compilingNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
+    assertNotNull("Expected unified notification for active build", compilingNotif)
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
     assertEquals(1, compilingNotif!!.number)
     assertTrue(
       compilingNotif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty().contains("Compiling"),
     )
 
-    // 3. When a new build is READY and a Termux compile is also running, count reflects both
+    // 3. When a new build is READY and a Termux compile is also running, unified notification reflects both
     com.example.engine.TermuxApkBuilder.recordJob(
       context,
       com.example.engine.TermuxBuildJob(
@@ -2557,19 +2581,22 @@ class ZipExtractionEngineTest {
       ),
     )
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
-    val combinedNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
+    val combinedNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
     assertNotNull(combinedNotif)
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
     assertEquals(2, combinedNotif!!.number)
     assertTrue(
       combinedNotif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty().contains("1 new build ready"),
     )
 
-    // 4. Opening the app clears the launcher dot notification
-    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    // 4. Opening the app clears the unified notification when no monitor or approval is active
+    com.example.widget.WidgetNotificationHelper.onActivityStarted(context)
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
-    assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID))
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
 
-    // 5. Returning to background after everything is installed keeps the launcher dot cleared
+    // 5. Returning to background after everything is installed keeps the notification cleared
     com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
     com.example.engine.TermuxApkBuilder.clearJobs(context)
     WidgetSyncEngine.saveSnapshot(
@@ -2587,7 +2614,8 @@ class ZipExtractionEngineTest {
       ),
     )
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
-    assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID))
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
   }
 
   @Test
@@ -2943,15 +2971,17 @@ class ZipExtractionEngineTest {
     assertEquals(4, summary.readyCount)
     assertEquals(7, summary.totalCount)
 
-    // Launcher badge notification reflects totalCount when backgrounded
+    // Unified notification reflects totalCount and breakdown when backgrounded
     com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
     WidgetSyncEngine.saveTrackedRepos(context, repos.map { it.repoSlug })
     WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = repos))
     com.example.engine.TermuxApkBuilder.recordJob(context, readyTermuxJob)
     com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
 
-    val badgeNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
+    val badgeNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
     assertNotNull(badgeNotif)
+    assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+    assertEquals(1, shadowNotifMgr.allNotifications.size)
     // Persisted snapshot + 1 recorded Termux job (queued count = 0 in prefs) -> 2 + 2 + 2 = 6
     assertEquals(6, badgeNotif!!.number)
     val bodyText = badgeNotif.extras.getString(android.app.Notification.EXTRA_TEXT).orEmpty()
@@ -3879,5 +3909,306 @@ class ZipExtractionEngineTest {
     assertTrue("Expected latest build custom-launcher, got: $latestTitle", latestTitle.contains("sfw5/custom-launcher"))
     assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
   }
+
+  @Test
+  fun `toast and PackageInstalled deduplication prevents update spam`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    com.example.widget.WidgetNotificationHelper.clearToastCooldownsForTest()
+    WidgetSyncEngine.clearPackageInstalledCooldownsForTest()
+    org.robolectric.shadows.ShadowToast.reset()
+
+    // 1. Suppress in foreground when suppressInForeground = true
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(true)
+    val shownFg =
+      com.example.widget.WidgetNotificationHelper.showDeduplicatedToast(
+        context = context,
+        dedupeKey = "installed:com.example.demo:1",
+        message = "Installed Demo",
+        suppressInForeground = true,
+      )
+    assertFalse("Foreground update toast should be suppressed", shownFg)
+    assertEquals(0, org.robolectric.shadows.ShadowToast.shownToastCount())
+
+    // 2. Background shows first toast and deduplicates rapid repeats for the same key
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    val shownFirst =
+      com.example.widget.WidgetNotificationHelper.showDeduplicatedToast(
+        context = context,
+        dedupeKey = "installed:com.example.demo:1",
+        message = "Installed Demo",
+        cooldownMs = 20_000L,
+        suppressInForeground = true,
+      )
+    val shownDuplicate =
+      com.example.widget.WidgetNotificationHelper.showDeduplicatedToast(
+        context = context,
+        dedupeKey = "installed:com.example.demo:1",
+        message = "Installed Demo",
+        cooldownMs = 20_000L,
+        suppressInForeground = true,
+      )
+    assertTrue("First background toast should show", shownFirst)
+    assertFalse("Duplicate toast within cooldown must be dropped", shownDuplicate)
+    assertEquals(1, org.robolectric.shadows.ShadowToast.shownToastCount())
+    assertEquals("Installed Demo", org.robolectric.shadows.ShadowToast.getTextOfLatestToast())
+
+    // 3. Distinct key still shows cleanly
+    val shownSecondKey =
+      com.example.widget.WidgetNotificationHelper.showDeduplicatedToast(
+        context = context,
+        dedupeKey = "installed:com.example.other:2",
+        message = "Installed Other",
+        cooldownMs = 20_000L,
+        suppressInForeground = true,
+      )
+    assertTrue("Distinct dedupe key should be allowed", shownSecondKey)
+    assertEquals(2, org.robolectric.shadows.ShadowToast.shownToastCount())
+    assertEquals("Installed Other", org.robolectric.shadows.ShadowToast.getTextOfLatestToast())
+
+    // 4. Rapid duplicate PackageInstalled events for the same package/version only emit once
+    val pkg = "com.example.dedup.event"
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    shadowPm.installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = pkg
+        versionName = "3.0.0"
+        longVersionCode = 300L
+      },
+    )
+    var count = 0
+    val collector =
+      backgroundScope.launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+        WidgetSyncEngine.events.collect { ev ->
+          if (ev is com.example.widget.AssistantEvent.PackageInstalled && ev.packageName == pkg) {
+            count++
+          }
+        }
+      }
+    try {
+      WidgetSyncEngine.notifyInstalledFallback(context, pkg, "sfw5/dedup-app")
+      WidgetSyncEngine.notifyInstalledFallback(context, pkg, "sfw5/dedup-app")
+      WidgetSyncEngine.notifyInstalledFallback(context, pkg, "sfw5/dedup-app")
+      assertEquals("Rapid duplicate PackageInstalled events should deduplicate to 1", 1, count)
+    } finally {
+      collector.cancel()
+    }
+  }
+
+  @Test
+  fun `unified notification combines download progress, active build, and ready installs into single notification`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val app = context as android.app.Application
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    WidgetSyncEngine.saveNotificationsEnabled(context, true)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    val readyApk = File(context.cacheDir, "unified_ready.apk").apply { writeText("apk-bytes") }
+    try {
+      val repos =
+        listOf(
+          RepoWidgetItem(
+            repoSlug = "sfw5/still",
+            runNumber = 566,
+            stage = WidgetRepoStage.DOWNLOADING,
+            progressPercent = 55,
+            detailText = "Downloading APK",
+          ),
+          RepoWidgetItem(
+            repoSlug = "sfw5/custom-launcher",
+            runNumber = 42,
+            stage = WidgetRepoStage.BUILDING,
+            progressPercent = 30,
+          ),
+          RepoWidgetItem(
+            repoSlug = "sfw5/rodeo",
+            runNumber = 88,
+            stage = WidgetRepoStage.STAGED,
+            stagedApkPath = readyApk.absolutePath,
+            progressPercent = 100,
+          ),
+        )
+      WidgetSyncEngine.saveTrackedRepos(context, repos.map { it.repoSlug })
+      WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = repos))
+
+      com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+
+      assertEquals(1, shadowNotifMgr.allNotifications.size)
+      val unified = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
+      assertNotNull(unified)
+      assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+      assertEquals(55, unified!!.extras.getInt(android.app.Notification.EXTRA_PROGRESS))
+      assertEquals(100, unified.extras.getInt(android.app.Notification.EXTRA_PROGRESS_MAX))
+      assertFalse(unified.extras.getBoolean(android.app.Notification.EXTRA_PROGRESS_INDETERMINATE, true))
+
+      val bigText = unified!!.extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+      assertTrue("Expected download line in unified BigText: $bigText", bigText.contains("sfw5/still") && bigText.contains("55%"))
+      assertTrue("Expected active build line in unified BigText: $bigText", bigText.contains("sfw5/custom-launcher"))
+      assertTrue("Expected staged install line in unified BigText: $bigText", bigText.contains("sfw5/rodeo"))
+      assertTrue(
+        "Unified notification must not expose Download/Install action buttons",
+        unified.actions.orEmpty().none {
+          val t = it.title.toString()
+          t == "Download" || t == "Install"
+        },
+      )
+
+      com.example.widget.WidgetNotificationHelper.onActivityStarted(context)
+      assertEquals(0, shadowNotifMgr.allNotifications.size)
+    } finally {
+      readyApk.delete()
+    }
+  }
+
+  @Test
+  fun `repair_termux_aidl heals failing build-tools 36_0_0 aidl and compiles ILauncherOverlay aidl`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val buildCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/tmp/Still_566.zip",
+        outputDir = "/tmp/out",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "Still_566",
+      )
+
+    // Verify helper functions & bash syntax of bundled asset scripts
+    assertTrue(buildCmd.contains("repair_termux_aidl()"))
+    assertTrue(buildCmd.contains("aw_ensure_java_aidl()"))
+    assertTrue(buildCmd.contains("AwAidl"))
+    assertTrue(buildCmd.contains("repair_termux_aidl >>"))
+
+    val assetsDir =
+      listOf(
+        File("app/src/main/assets"),
+        File("src/main/assets"),
+      ).firstOrNull { it.isDirectory }
+    if (assetsDir != null) {
+      listOf("termux-build-apk.sh", "termux-watch-downloads.sh").forEach { name ->
+        val f = File(assetsDir, name)
+        assertTrue("Expected asset $name to exist", f.exists())
+        val check = ProcessBuilder("bash", "-n", f.absolutePath).redirectErrorStream(true).start()
+        val out = check.inputStream.bufferedReader().readText()
+        assertEquals("bash -n failed for $name: $out", 0, check.waitFor())
+      }
+    }
+
+    // Extract helper block (extract_short_err .. repair_termux_aidl) directly from buildTermuxBuildCommand
+    val fnStart = buildCmd.indexOf("extract_short_err()")
+    val fnEnd = buildCmd.indexOf("setup_termux_toolchain_env()")
+    assertTrue("Could not locate helper functions in TermuxApkBuilder script", fnStart >= 0 && fnEnd > fnStart)
+    val helperScript = buildCmd.substring(fnStart, fnEnd)
+
+    val sandbox = File(context.cacheDir, "aidl_repair_test_${System.currentTimeMillis()}").apply { mkdirs() }
+    try {
+      val fakeHome = File(sandbox, "home").apply { mkdirs() }
+      val sdkDir = File(sandbox, "android-sdk").apply { mkdirs() }
+      val bt36 = File(sdkDir, "build-tools/36.0.0").apply { mkdirs() }
+      val p35 = File(sdkDir, "platforms/android-35").apply { mkdirs() }
+      val p361 = File(sdkDir, "platforms/android-36.1").apply { mkdirs() }
+
+      // Valid framework.aidl in 35, missing in 36.1
+      File(p35, "framework.aidl").writeText("parcelable android.view.WindowManager.LayoutParams;\n")
+
+      // Broken build-tools/36.0.0/aidl binary (always exits 1 with stderr, matching Termux issue)
+      val brokenAidl =
+        File(bt36, "aidl").apply {
+          writeText("#!/usr/bin/env sh\necho 'CANNOT LINK EXECUTABLE \"aidl\": library \"libc++.so\" not found' >&2\nexit 1\n")
+          setExecutable(true)
+        }
+
+      // Sample Launcher3 AIDL sources (ILauncherOverlay + ILauncherOverlayCallback)
+      val aidlRoot = File(sandbox, "proj/app/src/main/aidl")
+      val launcherPkgDir = File(aidlRoot, "com/android/launcher3").apply { mkdirs() }
+      File(launcherPkgDir, "ILauncherOverlayCallback.aidl").writeText(
+        """
+        package com.android.launcher3;
+        oneway interface ILauncherOverlayCallback {
+          void overlayScrollChanged(float progress);
+          void overlayStatusChanged(int status);
+        }
+        """.trimIndent(),
+      )
+      val overlayAidl =
+        File(launcherPkgDir, "ILauncherOverlay.aidl").apply {
+          writeText(
+            """
+            package com.android.launcher3;
+            import android.view.WindowManager;
+            import com.android.launcher3.ILauncherOverlayCallback;
+            oneway interface ILauncherOverlay {
+              void startScroll();
+              void windowAttached(in WindowManager.LayoutParams lp, in ILauncherOverlayCallback callback, int flags);
+              void windowDetached(boolean isChangingConfigurations);
+            }
+            """.trimIndent(),
+          )
+        }
+      val outDir = File(sandbox, "gen_out").apply { mkdirs() }
+      val depFile = File(sandbox, "aidl.d")
+      val sampleLog =
+        File(sandbox, "build.log").apply {
+          writeText(
+            """
+            > Task :app:compileDebugAidl FAILED
+            Caused by: org.gradle.process.ProcessExecutionException: Process 'command '/data/data/com.termux/files/home/android-sdk/build-tools/36.0.0/aidl'' finished with non-zero exit value 1
+
+            * What went wrong:
+            Execution failed for task ':app:compileDebugAidl'.
+            """.trimIndent(),
+          )
+        }
+
+      // Run repair_termux_aidl in isolated HOME/ANDROID_SDK_ROOT, then invoke repaired build-tools/36.0.0/aidl
+      val driver =
+        File(sandbox, "run_test.sh").apply {
+          writeText(
+            """
+            #!/usr/bin/env bash
+            set -e
+            export HOME="${fakeHome.absolutePath}"
+            export ANDROID_SDK_ROOT="${sdkDir.absolutePath}"
+            export ANDROID_HOME="${sdkDir.absolutePath}"
+            export PREFIX="${File(sandbox, "empty_prefix").absolutePath}"
+            $helperScript
+            ERR_LINE="${'$'}(extract_short_err "${sampleLog.absolutePath}")"
+            echo "EXTRACTED_ERR=${'$'}ERR_LINE"
+            repair_termux_aidl
+            "${brokenAidl.absolutePath}" -p"${File(p361, "framework.aidl").absolutePath}" -o"${outDir.absolutePath}" -I"${aidlRoot.absolutePath}" -d"${depFile.absolutePath}" "${overlayAidl.absolutePath}"
+            "${brokenAidl.absolutePath}" -p"${File(p361, "framework.aidl").absolutePath}" -o"${outDir.absolutePath}" -I"${aidlRoot.absolutePath}" "${File(launcherPkgDir, "ILauncherOverlayCallback.aidl").absolutePath}"
+            """.trimIndent(),
+          )
+          setExecutable(true)
+        }
+
+      val proc = ProcessBuilder("bash", driver.absolutePath).redirectErrorStream(true).start()
+      val output = proc.inputStream.bufferedReader().readText()
+      val exit = proc.waitFor()
+      assertEquals("AIDL repair driver failed (exit=$exit):\n$output", 0, exit)
+
+      // 1. framework.aidl copied to android-36.1
+      assertTrue("Expected framework.aidl synced to android-36.1", File(p361, "framework.aidl").length() > 0L)
+      // 2. extract_short_err surfaces actual task/process error rather than bare '* What went wrong:'
+      assertTrue("Expected actionable short error, got:\n$output", output.contains("EXTRACTED_ERR=Execution failed for task ':app:compileDebugAidl'.") || output.contains("finished with non-zero exit value 1"))
+      // 3. Generated Java Stub/Proxy compiles against ILauncherOverlayCallback
+      val genOverlay = File(outDir, "com/android/launcher3/ILauncherOverlay.java")
+      val genCallback = File(outDir, "com/android/launcher3/ILauncherOverlayCallback.java")
+      assertTrue("Expected generated ILauncherOverlay.java", genOverlay.exists())
+      assertTrue("Expected generated ILauncherOverlayCallback.java", genCallback.exists())
+      val overlaySrc = genOverlay.readText()
+      assertTrue(overlaySrc.contains("public interface ILauncherOverlay extends android.os.IInterface"))
+      assertTrue(overlaySrc.contains("TRANSACTION_windowAttached"))
+      assertTrue(overlaySrc.contains("android.os.IBinder.FLAG_ONEWAY"))
+      assertTrue(overlaySrc.contains("com.android.launcher3.ILauncherOverlayCallback.Stub.asInterface"))
+      assertTrue("Expected depfile generated", depFile.exists() && depFile.readText().contains("ILauncherOverlay.java"))
+    } finally {
+      sandbox.deleteRecursively()
+    }
+  }
 }
+
 

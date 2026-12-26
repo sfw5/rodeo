@@ -9,6 +9,7 @@ import com.example.engine.ExportFolderWatcher
 import com.example.engine.TermuxApkBuilder
 import com.example.widget.AutoPipelineStatus
 import com.example.widget.AutoPipelineWidgetEngine
+import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetSyncService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -52,7 +53,14 @@ class AutoPipelineTrampolineActivity : Activity() {
       CoroutineScope(Dispatchers.IO).launch {
         AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Allow Download")
       }
-      Toast.makeText(appCtx, "Allow /Download access or choose an Export Subfolder in Settings", Toast.LENGTH_LONG).show()
+      WidgetNotificationHelper.showDeduplicatedToast(
+        context = appCtx,
+        dedupeKey = "auto_pipe_allow_dl",
+        message = "Allow /Download access or choose an Export Subfolder in Settings",
+        cooldownMs = 15_000L,
+        suppressInForeground = false,
+        duration = Toast.LENGTH_LONG,
+      )
       startActivity(
         Intent(appCtx, MainActivity::class.java).apply {
           flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -67,7 +75,14 @@ class AutoPipelineTrampolineActivity : Activity() {
       AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.RUNNING, "Running…")
     }
 
-    Toast.makeText(appCtx, "Running Auto Pipeline…", Toast.LENGTH_SHORT).show()
+    WidgetNotificationHelper.showDeduplicatedToast(
+      context = appCtx,
+      dedupeKey = "auto_pipe_running",
+      message = "Running Auto Pipeline…",
+      cooldownMs = 8_000L,
+      suppressInForeground = false,
+      duration = Toast.LENGTH_SHORT,
+    )
     WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_RUN_AUTO_PIPELINE)
     finishSilently()
   }

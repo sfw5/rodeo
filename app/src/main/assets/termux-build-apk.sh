@@ -188,6 +188,91 @@ if [ -n "${ANDROID_SDK_ROOT:-}" ] && [ ! -f "$SRC_ROOT/local.properties" ]; then
   printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > "$SRC_ROOT/local.properties"
 fi
 
+aw_smoke_test_aidl() {
+  local bin_path="${1:-}" fw_file="${2:-}" ld_override="${3:-}"
+  [ -n "$bin_path" ] && [ -x "$bin_path" ] || return 1
+  local tmp_d="$HOME/.archivewatcher/aidl_smoke_$$"
+  rm -rf "$tmp_d" 2>/dev/null || true
+  mkdir -p "$tmp_d/in/com/aw/test" "$tmp_d/out"
+  printf 'package com.aw.test;\ninterface IPing {\n  void ping(in String msg);\n  int getVersion();\n}\n' > "$tmp_d/in/com/aw/test/IPing.aidl"
+  local fw_arg=""
+  [ -n "$fw_file" ] && [ -s "$fw_file" ] && fw_arg="-p$fw_file"
+  local ok=1
+  (
+    [ -n "$ld_override" ] && export LD_LIBRARY_PATH="$ld_override"
+    "$bin_path" $fw_arg -o"$tmp_d/out" -I"$tmp_d/in" "$tmp_d/in/com/aw/test/IPing.aidl"
+  ) >/dev/null 2>&1 && [ -s "$tmp_d/out/com/aw/test/IPing.java" ] && ok=0 || ok=1
+  rm -rf "$tmp_d" 2>/dev/null || true
+  return "$ok"
+}
+
+repair_termux_aidl() {
+  local sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+  [ -n "$sdk" ] && [ -d "$sdk" ] || return 0
+  local good_fw=""
+  for fw in "$sdk"/platforms/android-*/framework.aidl; do
+    if [ -s "$fw" ]; then good_fw="$fw"; break; fi
+  done
+  if [ -n "$good_fw" ]; then
+    for pdir in "$sdk"/platforms/android-*; do
+      [ -d "$pdir" ] || continue
+      [ -s "$pdir/framework.aidl" ] || cp -f "$good_fw" "$pdir/framework.aidl" 2>/dev/null || true
+    done
+  fi
+  [ -d "$sdk/build-tools" ] || return 0
+  local working_native=""
+  local sys_aidl
+  sys_aidl="$(command -v aidl 2>/dev/null || true)"
+  [ -z "$sys_aidl" ] && [ -x "${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl" ] && sys_aidl="${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl"
+  if [ -n "$sys_aidl" ] && ! head -n 3 "$sys_aidl" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "$sys_aidl" "$good_fw"; then
+    working_native="$sys_aidl"
+  fi
+  if [ -z "$working_native" ]; then
+    for cand in "$sdk"/build-tools/*/aidl.aw.orig "$sdk"/build-tools/*/aidl; do
+      [ -x "$cand" ] || continue
+      head -n 3 "$cand" 2>/dev/null | grep -q "AwAidl" && continue
+      local c_dir c_ld
+      c_dir="$(dirname "$cand")"
+      c_ld="$c_dir/lib64:${PREFIX:-/data/data/com.termux/files/usr}/lib:${LD_LIBRARY_PATH:-}"
+      if aw_smoke_test_aidl "$cand" "$good_fw" "$c_ld"; then working_native="$cand"; break; fi
+    done
+  fi
+  for bt_dir in "$sdk"/build-tools/*; do
+    [ -d "$bt_dir" ] || continue
+    local aidl_bin="$bt_dir/aidl" orig_bin="$bt_dir/aidl.aw.orig"
+    local bt_ld="$bt_dir/lib64:${PREFIX:-/data/data/com.termux/files/usr}/lib:${LD_LIBRARY_PATH:-}"
+    if [ -x "$aidl_bin" ] && [ ! -e "$orig_bin" ] && ! head -n 3 "$aidl_bin" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "$aidl_bin" "$good_fw"; then
+      continue
+    fi
+    if [ -x "$aidl_bin" ] && [ ! -e "$orig_bin" ] && ! head -c 80 "$aidl_bin" 2>/dev/null | grep -q "AwAidl"; then
+      mv -f "$aidl_bin" "$orig_bin" 2>/dev/null || true
+    fi
+    if [ -x "$orig_bin" ] && aw_smoke_test_aidl "$orig_bin" "$good_fw" "$bt_ld"; then
+      printf '#!/usr/bin/env sh\nexport LD_LIBRARY_PATH="%s:%s:${LD_LIBRARY_PATH:-}"\nexec "%s" "$@"\n' "$bt_dir/lib64" "${PREFIX:-/data/data/com.termux/files/usr}/lib" "$orig_bin" > "$aidl_bin"
+      chmod +x "$aidl_bin" 2>/dev/null || true
+      continue
+    fi
+    if [ -z "$working_native" ] && command -v pkg >/dev/null 2>&1; then
+      pkg install -y aidl >/dev/null 2>&1 || true
+      local pkg_aidl
+      pkg_aidl="$(command -v aidl 2>/dev/null || true)"
+      [ -n "$pkg_aidl" ] && ! head -n 3 "$pkg_aidl" 2>/dev/null | grep -q "AwAidl" && aw_smoke_test_aidl "$pkg_aidl" "$good_fw" && working_native="$pkg_aidl"
+    fi
+    if [ -n "$working_native" ] && [ "$working_native" != "$aidl_bin" ]; then
+      local w_dir
+      w_dir="$(dirname "$working_native")"
+      printf '#!/usr/bin/env sh\nexport LD_LIBRARY_PATH="%s:%s:${LD_LIBRARY_PATH:-}"\nexec "%s" "$@"\n' "$w_dir/lib64" "${PREFIX:-/data/data/com.termux/files/usr}/lib" "$working_native" > "$aidl_bin"
+      chmod +x "$aidl_bin" 2>/dev/null || true
+      continue
+    fi
+    if [ -f "$HOME/.archivewatcher/aw_aidl/AwAidl.class" ] && command -v java >/dev/null 2>&1; then
+      printf '#!/usr/bin/env sh\n# AwAidl compat wrapper\nexec "%s" -cp "%s" AwAidl "$@"\n' "$(command -v java)" "$HOME/.archivewatcher/aw_aidl" > "$aidl_bin"
+      chmod +x "$aidl_bin" 2>/dev/null || true
+    fi
+  done
+}
+repair_termux_aidl || true
+
 cd "$SRC_ROOT"
 TASK="assembleDebug"
 if [ "$VARIANT_LOWER" = "release" ]; then

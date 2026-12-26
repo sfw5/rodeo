@@ -9,14 +9,22 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.InstallTrampolineActivity
 import com.example.MainActivity
 import com.example.R
 import com.example.engine.ApkInstallConfirmReceiver
+import com.example.engine.ExportBuildPipeline
 import com.example.engine.FormatUtils
+import com.example.engine.TermuxApkBuilder
 import java.io.File
+import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class PendingBuildDotSummary(
@@ -36,6 +44,7 @@ object WidgetNotificationHelper {
   const val CHANNEL_BUILDS = "widget_builds_channel"
   const val CHANNEL_BUILD_BADGE = "widget_build_badge_channel"
   const val SYNC_NOTIF_ID = 7001
+  const val UNIFIED_NOTIF_ID = SYNC_NOTIF_ID
   const val BADGE_NOTIF_ID = 7099
   private const val BUILD_NOTIF_BASE = 7100
   const val EXTRA_STAGED_FOLDER_PATH = "extra_staged_folder_path"
@@ -47,8 +56,73 @@ object WidgetNotificationHelper {
   const val EXTRA_REPO_SLUG = "extra_repo_slug"
   const val EXTRA_OPEN_BUILD_ACTIVITY = "extra_open_build_activity"
   const val EXTRA_ACTIVITY_REPO = "extra_activity_repo"
+  private const val EXTRA_IS_PENDING_SYS_INSTALL = "aw_pending_sys_install"
+  const val EXTRA_IS_BUILDING_NOTIF = "aw_is_building_notif"
+  private const val TRANSIENT_EVENT_TTL_MS = 30L * 60L * 1000L
+
+  private enum class TransientKind {
+    BUILD_STARTED,
+    BUILD_COMPLETE,
+    READY_TO_INSTALL,
+    EXPORT_BUILT,
+    INSTALLED,
+    SIG_MISMATCH,
+    ERROR,
+    TEST,
+  }
+
+  private data class PendingSystemInstallState(
+    val repoLabel: String,
+    val apkPath: String,
+    val confirmIntent: Intent,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+  )
+
+  private data class PendingConfirmState(
+    val apkFile: File,
+    val displayLabel: String,
+    val isUpdate: Boolean,
+    val packageName: String,
+    val versionName: String,
+    val fileSizeBytes: Long,
+    val hasSignatureMismatch: Boolean,
+    val hasVersionDowngrade: Boolean,
+    val updatedAtMs: Long = System.currentTimeMillis(),
+  )
+
+  private data class TransientAlertState(
+    val kind: TransientKind,
+    val repoLabel: String,
+    val title: String,
+    val message: String,
+    val apkFile: File? = null,
+    val stagedApkPath: String = "",
+    val stagedFolderPath: String = "",
+    val downloadUrl: String = "",
+    val htmlUrl: String = "",
+    val runNumber: Int = 0,
+    val progressPercent: Int = 0,
+    val autoInstalling: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis(),
+  )
+
+  data class ActiveBuildNotificationInfo(
+    val label: String,
+    val detail: String = "",
+    val runNumber: Int = 0,
+    val startedAtMs: Long = 0L,
+    val progressPercent: Int = 0,
+    val htmlUrl: String = "",
+  )
 
   private val startedActivityCount = AtomicInteger(0)
+  private val stateLock = Any()
+  @Volatile private var pendingSystemInstallState: PendingSystemInstallState? = null
+  @Volatile private var pendingConfirmState: PendingConfirmState? = null
+  @Volatile private var transientAlertState: TransientAlertState? = null
+
+  private val recentToastAtMs = ConcurrentHashMap<String, Long>()
+  @Volatile private var activeToastRef: WeakReference<Toast>? = null
 
   fun isAppInForeground(): Boolean = startedActivityCount.get() > 0
 
@@ -65,8 +139,54 @@ object WidgetNotificationHelper {
     startedActivityCount.set(if (inForeground) 1 else 0)
   }
 
-  private fun repoNotifId(repoSlug: String): Int =
-    BUILD_NOTIF_BASE + (repoSlug.lowercase().hashCode() and 0x7F)
+  fun clearToastCooldownsForTest() {
+    recentToastAtMs.clear()
+    activeToastRef = null
+  }
+
+  /**
+   * Shows at most one short OS Toast at a time, deduplicating identical event keys within
+   * [cooldownMs] and suppressing noisy update toasts when Archive Watcher is already open.
+   */
+  fun showDeduplicatedToast(
+    context: Context,
+    dedupeKey: String,
+    message: String,
+    cooldownMs: Long = 20_000L,
+    suppressInForeground: Boolean = true,
+    duration: Int = Toast.LENGTH_SHORT,
+  ): Boolean {
+    val cleanMsg = message.trim()
+    if (cleanMsg.isBlank()) return false
+    if (suppressInForeground && isAppInForeground()) return false
+
+    val now = System.currentTimeMillis()
+    val normKey = dedupeKey.trim().lowercase().ifBlank { cleanMsg.lowercase() }
+    val prevAt = recentToastAtMs[normKey]
+    if (prevAt != null && (now - prevAt) in 0L until cooldownMs) {
+      return false
+    }
+    if (recentToastAtMs.size > 64) {
+      recentToastAtMs.entries.removeIf { (_, ts) -> now - ts > 60_000L }
+    }
+    recentToastAtMs[normKey] = now
+
+    val appCtx = context.applicationContext
+    val showRunnable = Runnable {
+      runCatching {
+        activeToastRef?.get()?.cancel()
+        val toast = Toast.makeText(appCtx, cleanMsg, duration)
+        activeToastRef = WeakReference(toast)
+        toast.show()
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      showRunnable.run()
+    } else {
+      Handler(Looper.getMainLooper()).post(showRunnable)
+    }
+    return true
+  }
 
   fun ensureChannels(context: Context) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -103,6 +223,15 @@ object WidgetNotificationHelper {
         enableVibration(false)
       },
     )
+  }
+
+  fun hasPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+    } else {
+      true
+    }
   }
 
   fun computeBadgeSummary(
@@ -184,23 +313,24 @@ object WidgetNotificationHelper {
     )
   }
 
-  /**
-   * Computes how many new builds, downloads, or pending installs should display on the notification badge.
-   */
-  fun computePendingBuildDotSummary(context: Context): PendingBuildDotSummary {
+  private fun loadScopedRepos(context: Context): List<RepoWidgetItem> {
     val appCtx = context.applicationContext
     val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
     val trackedSlugs =
       WidgetSyncEngine.loadConfig(appCtx).trackedRepos.map { it.lowercase() }.toSet()
-    val scopedRepos =
-      if (trackedSlugs.isNotEmpty()) {
-        snapshot.repos.filter { it.repoSlug.lowercase() in trackedSlugs }
-      } else {
-        snapshot.repos
-      }
-    val termuxJobs = com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx)
-    val activeTermuxBuild = com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx)
-    val queuedTermuxCount = com.example.engine.ExportBuildPipeline.getQueuedCount(appCtx)
+    return if (trackedSlugs.isNotEmpty()) {
+      snapshot.repos.filter { it.repoSlug.lowercase() in trackedSlugs }
+    } else {
+      snapshot.repos
+    }
+  }
+
+  fun computePendingBuildDotSummary(context: Context): PendingBuildDotSummary {
+    val appCtx = context.applicationContext
+    val scopedRepos = loadScopedRepos(appCtx)
+    val termuxJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+    val activeTermuxBuild = ExportBuildPipeline.loadActiveBuild(appCtx)
+    val queuedTermuxCount = ExportBuildPipeline.getQueuedCount(appCtx)
     return computeBadgeSummary(
       repos = scopedRepos,
       termuxRecentJobs = termuxJobs,
@@ -210,137 +340,13 @@ object WidgetNotificationHelper {
     )
   }
 
-  /**
-   * Keeps the Android launcher app icon notification badge number in sync whenever new builds,
-   * downloads, or installs are pending while the app is in the background. Clears automatically
-   * once builds are installed or the app is opened.
-   */
-  fun syncAppBadgeDot(context: Context, forceClear: Boolean = false) {
-    val appCtx = context.applicationContext
-    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    if (forceClear || isAppInForeground() || !hasPermission(appCtx)) {
-      mgr.cancel(BADGE_NOTIF_ID)
-      return
-    }
-    if (!WidgetSyncEngine.loadConfig(appCtx).notificationsEnabled) {
-      mgr.cancel(BADGE_NOTIF_ID)
-      return
-    }
-    val summary = computePendingBuildDotSummary(appCtx)
-    if (summary.totalCount <= 0) {
-      mgr.cancel(BADGE_NOTIF_ID)
-      return
-    }
-    val buildingNotifVisible = hasVisibleBuildingNotification(mgr)
-    if (buildingNotifVisible && summary.readyCount == 0) {
-      mgr.cancel(BADGE_NOTIF_ID)
-      return
-    }
-    ensureChannels(appCtx)
-    val openPi =
-      PendingIntent.getActivity(
-        appCtx,
-        BADGE_NOTIF_ID,
-        Intent(appCtx, MainActivity::class.java).apply {
-          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val displayCompilingCount = if (buildingNotifVisible) 0 else summary.newBuildsCount
-    val displayTotalCount = if (buildingNotifVisible) summary.readyCount else summary.totalCount
-    val title =
-      when {
-        summary.readyCount > 0 && displayCompilingCount > 0 ->
-          "${summary.readyCount} new build${if (summary.readyCount == 1) "" else "s"} ready · $displayCompilingCount compiling"
-        summary.installsCount == 1 && summary.downloadsCount == 0 ->
-          "Ready to install · ${summary.headline.ifBlank { "Archive Watcher" }}"
-        summary.downloadsCount == 1 && summary.installsCount == 0 ->
-          "New build ready · ${summary.headline.ifBlank { "Archive Watcher" }}"
-        summary.readyCount > 1 ->
-          "${summary.readyCount} new builds ready"
-        displayCompilingCount == 1 ->
-          "Compiling · ${summary.headline.ifBlank { "New build" }}"
-        else ->
-          "$displayCompilingCount builds compiling"
-      }
-    val breakdown =
-      buildList {
-        if (displayCompilingCount > 0) add("$displayCompilingCount building")
-        if (summary.downloadsCount > 0) add("${summary.downloadsCount} to download")
-        if (summary.installsCount > 0) add("${summary.installsCount} to install")
-      }.joinToString(" · ")
-    val body =
-      when {
-        breakdown.isNotBlank() && summary.readyCount > 0 -> "$breakdown · Tap to open & install"
-        breakdown.isNotBlank() -> "$breakdown · Tap to view live progress"
-        summary.readyCount > 0 -> "Tap to open Archive Watcher and install"
-        else -> "Tap to view live compile progress"
-      }
-    val iconRes =
-      if (summary.readyCount > 0) android.R.drawable.stat_sys_download_done
-      else android.R.drawable.stat_sys_download
-    val notif =
-      NotificationCompat.Builder(appCtx, CHANNEL_BUILD_BADGE)
-        .setSmallIcon(iconRes)
-        .setContentTitle(title)
-        .setContentText(body)
-        .setNumber(displayTotalCount)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setSilent(true)
-        .setOnlyAlertOnce(true)
-        .setAutoCancel(true)
-        .setContentIntent(openPi)
-        .build()
-    mgr.notify(BADGE_NOTIF_ID, notif)
-  }
-
-  fun cancelAllNotifications(context: Context) {
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.cancelAll()
-  }
-
-  private const val EXTRA_IS_PENDING_SYS_INSTALL = "aw_pending_sys_install"
-  const val EXTRA_IS_BUILDING_NOTIF = "aw_is_building_notif"
-
-  data class ActiveBuildNotificationInfo(
-    val label: String,
-    val detail: String = "",
-    val runNumber: Int = 0,
-    val startedAtMs: Long = 0L,
-    val progressPercent: Int = 0,
-    val htmlUrl: String = "",
-  )
-
-  private fun hasVisibleBuildingNotification(mgr: NotificationManager): Boolean =
-    runCatching {
-      mgr.activeNotifications.any { sbn ->
-        sbn.notification.extras.getBoolean(EXTRA_IS_BUILDING_NOTIF, false)
-      }
-    }.getOrDefault(false)
-
-  private fun hasVisibleSyncNotification(mgr: NotificationManager): Boolean =
-    runCatching {
-      mgr.activeNotifications.any { sbn -> sbn.id == SYNC_NOTIF_ID }
-    }.getOrDefault(false)
-
-  private fun cancelOtherBuildingNotifications(mgr: NotificationManager, keepId: Int) {
-    runCatching {
-      mgr.activeNotifications
-        .filter { sbn ->
-          sbn.id != keepId &&
-            sbn.notification.extras.getBoolean(EXTRA_IS_BUILDING_NOTIF, false)
-        }
-        .forEach { mgr.cancel(it.id) }
-    }
-  }
-
   fun resolveCurrentActiveBuildInfo(context: Context): ActiveBuildNotificationInfo? {
     val appCtx = context.applicationContext
-    val activeTermux = com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx)
+    val activeTermux = ExportBuildPipeline.loadActiveBuild(appCtx)
     if (activeTermux != null) {
       val label = activeTermux.projectName.trim().ifBlank { "Export" }
       val recentJob =
-        com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx)
+        TermuxApkBuilder.loadRecentJobs(appCtx)
           .firstOrNull { it.id == activeTermux.jobId || it.projectName.equals(label, ignoreCase = true) }
       val statusDetail =
         recentJob?.statusText?.takeIf {
@@ -385,116 +391,221 @@ object WidgetNotificationHelper {
     )
   }
 
-  fun cancelBuildAlertNotifications(context: Context) {
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+  private fun cancelSecondaryNotifications(mgr: NotificationManager) {
+    mgr.cancel(BADGE_NOTIF_ID)
     runCatching {
       mgr.activeNotifications
-        .filter { sbn ->
-          sbn.id != SYNC_NOTIF_ID &&
-            !sbn.notification.extras.getBoolean(EXTRA_IS_PENDING_SYS_INSTALL, false)
-        }
+        .filter { it.id != UNIFIED_NOTIF_ID }
         .forEach { mgr.cancel(it.id) }
     }
   }
 
+  private fun clearExpiredTransient() {
+    val now = System.currentTimeMillis()
+    synchronized(stateLock) {
+      transientAlertState?.let { t ->
+        if (now - t.timestampMs > TRANSIENT_EVENT_TTL_MS) transientAlertState = null
+      }
+      pendingConfirmState?.let { c ->
+        if (!c.apkFile.exists() || now - c.updatedAtMs > TRANSIENT_EVENT_TTL_MS) {
+          pendingConfirmState = null
+        }
+      }
+    }
+  }
+
+  fun cancelAllNotifications(context: Context) {
+    synchronized(stateLock) {
+      pendingSystemInstallState = null
+      pendingConfirmState = null
+      transientAlertState = null
+    }
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.cancelAll()
+  }
+
+  fun cancelBuildAlertNotifications(context: Context) {
+    synchronized(stateLock) {
+      pendingConfirmState = null
+      transientAlertState = null
+    }
+    val appCtx = context.applicationContext
+    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    cancelSecondaryNotifications(mgr)
+    refreshUnifiedNotification(appCtx)
+  }
+
   fun cancelRepoNotification(context: Context, repoSlug: String) {
     if (repoSlug.isBlank()) return
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.cancel(repoNotifId(repoSlug))
+    val clean = repoSlug.trim()
+    synchronized(stateLock) {
+      if (transientAlertState?.repoLabel.equals(clean, ignoreCase = true)) {
+        transientAlertState = null
+      }
+      if (pendingConfirmState?.displayLabel.equals(clean, ignoreCase = true)) {
+        pendingConfirmState = null
+      }
+      if (pendingSystemInstallState?.repoLabel.equals(clean, ignoreCase = true)) {
+        pendingSystemInstallState = null
+      }
+    }
+    refreshUnifiedNotification(context.applicationContext)
   }
 
-  fun installConfirmNotifId(apkFile: File): Int {
-    val reqCode = apkFile.absolutePath.hashCode() and 0x7FFF
-    return BUILD_NOTIF_BASE + 200 + (reqCode and 0x7F)
-  }
+  fun installConfirmNotifId(apkFile: File): Int = UNIFIED_NOTIF_ID
 
   fun cancelInstallConfirmNotification(context: Context, apkFile: File) {
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.cancel(installConfirmNotifId(apkFile))
-  }
-
-  fun hasPermission(context: Context): Boolean {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      ContextCompat.checkSelfPermission(context, android.Manifest.permission.POST_NOTIFICATIONS) ==
-        PackageManager.PERMISSION_GRANTED
-    } else {
-      true
-    }
-  }
-
-  private fun buildBuildingNotification(
-    context: Context,
-    info: ActiveBuildNotificationInfo,
-    ongoing: Boolean = false,
-    includeStopAction: Boolean = false,
-  ): Notification {
-    val cleanLabel = info.label.trim().ifBlank { "Archive Watcher" }
-    val slugHash = cleanLabel.lowercase().hashCode()
-    val openIntent =
-      Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(EXTRA_OPEN_BUILD_ACTIVITY, true)
-        putExtra(EXTRA_ACTIVITY_REPO, cleanLabel)
+    synchronized(stateLock) {
+      val current = pendingConfirmState
+      if (current != null &&
+        (current.apkFile.absolutePath == apkFile.absolutePath ||
+          runCatching { current.apkFile.canonicalPath == apkFile.canonicalPath }.getOrDefault(false))
+      ) {
+        pendingConfirmState = null
       }
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        slugHash + 41,
-        openIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    }
+    refreshUnifiedNotification(context.applicationContext)
+  }
+
+  fun onDismissConfirmNotification(context: Context, notifId: Int) {
+    synchronized(stateLock) {
+      pendingConfirmState = null
+      if (transientAlertState?.kind in setOf(TransientKind.SIG_MISMATCH, TransientKind.ERROR)) {
+        transientAlertState = null
+      }
+    }
+    val appCtx = context.applicationContext
+    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    if (notifId > 0 && notifId != UNIFIED_NOTIF_ID) {
+      mgr.cancel(notifId)
+    }
+    refreshUnifiedNotification(appCtx)
+  }
+
+  fun pendingSystemInstallNotifId(repoLabel: String): Int = UNIFIED_NOTIF_ID
+
+  fun cancelPendingSystemInstallNotification(context: Context, repoLabel: String) {
+    if (repoLabel.isBlank()) return
+    synchronized(stateLock) {
+      val cur = pendingSystemInstallState
+      if (cur == null || cur.repoLabel.equals(repoLabel.trim(), ignoreCase = true)) {
+        pendingSystemInstallState = null
+      }
+    }
+    refreshUnifiedNotification(context.applicationContext)
+  }
+
+  /**
+   * Synchronizes the single unified live-progress notification ([UNIFIED_NOTIF_ID]) whenever repo
+   * status, downloads, compiles, installs, or foreground visibility changes.
+   */
+  fun syncAppBadgeDot(context: Context, forceClear: Boolean = false) {
+    val appCtx = context.applicationContext
+    if (forceClear) {
+      synchronized(stateLock) {
+        pendingConfirmState = null
+        transientAlertState = null
+        pendingSystemInstallState = null
+      }
+      val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      cancelSecondaryNotifications(mgr)
+      if (!WidgetSyncService.isMonitorRunning.value) {
+        mgr.cancel(UNIFIED_NOTIF_ID)
+      } else {
+        mgr.notify(
+          UNIFIED_NOTIF_ID,
+          buildSyncNotification(appCtx, "Watching for GitHub builds & export .zips", isMonitorMode = true),
+        )
+      }
+      return
+    }
+    refreshUnifiedNotification(appCtx)
+  }
+
+  /**
+   * Renders the single consolidated notification combining current builds, download %,
+   * staged/ready installs, pending approvals, and recent install/error status.
+   */
+  private fun refreshUnifiedNotification(context: Context) {
+    val appCtx = context.applicationContext
+    val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    cancelSecondaryNotifications(mgr)
+    clearExpiredTransient()
+
+    val isMonitor = WidgetSyncService.isMonitorRunning.value
+    val inForeground = isAppInForeground()
+    val notificationsEnabled = WidgetSyncEngine.loadConfig(appCtx).notificationsEnabled
+
+    val sysInstall = pendingSystemInstallState
+    val confirm = if (inForeground) null else pendingConfirmState
+    val alert = if (inForeground) null else transientAlertState
+
+    if (!hasPermission(appCtx)) {
+      if (!isMonitor) mgr.cancel(UNIFIED_NOTIF_ID)
+      return
+    }
+
+    if (inForeground) {
+      if (sysInstall != null) {
+        mgr.notify(UNIFIED_NOTIF_ID, composeUnifiedNotification(appCtx, idleText = "", isMonitorMode = isMonitor))
+      } else if (isMonitor) {
+        mgr.notify(
+          UNIFIED_NOTIF_ID,
+          buildSyncNotification(appCtx, "Watching for GitHub builds & export .zips", isMonitorMode = true),
+        )
+      } else {
+        mgr.cancel(UNIFIED_NOTIF_ID)
+      }
+      return
+    }
+
+    if (!notificationsEnabled && sysInstall == null) {
+      if (isMonitor) {
+        mgr.notify(
+          UNIFIED_NOTIF_ID,
+          buildSyncNotification(appCtx, "Watching for GitHub builds & export .zips", isMonitorMode = true),
+        )
+      } else {
+        mgr.cancel(UNIFIED_NOTIF_ID)
+      }
+      return
+    }
+
+    val scopedRepos = loadScopedRepos(appCtx)
+    val termuxJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+    val activeTermux = ExportBuildPipeline.loadActiveBuild(appCtx)
+    val queuedTermuxCount = ExportBuildPipeline.getQueuedCount(appCtx)
+    val summary =
+      computeBadgeSummary(
+        repos = scopedRepos,
+        termuxRecentJobs = termuxJobs,
+        queuedTermuxBuildCount = queuedTermuxCount,
+        hasActiveTermuxBuild = activeTermux != null,
+        activeTermuxProjectName = activeTermux?.projectName.orEmpty(),
       )
-    val ts = if (info.startedAtMs > 0L) FormatUtils.formatInstallTimestamp(info.startedAtMs) else ""
-    val baseDetail =
-      when {
-        info.detail.isNotBlank() -> info.detail
-        info.runNumber > 0 -> "Run #${info.runNumber} building now"
-        else -> "Compiling APK in the background"
+
+    val hasAnyContent =
+      summary.totalCount > 0 || sysInstall != null || confirm != null || alert != null
+    if (!hasAnyContent) {
+      if (isMonitor) {
+        mgr.notify(
+          UNIFIED_NOTIF_ID,
+          buildSyncNotification(appCtx, "Watching for GitHub builds & export .zips", isMonitorMode = true),
+        )
+      } else {
+        mgr.cancel(UNIFIED_NOTIF_ID)
       }
-    val contentText = if (ts.isNotBlank()) "$baseDetail · $ts" else baseDetail
-    val builder =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download)
-        .setContentTitle("Build Started · $cleanLabel")
-        .setContentText(contentText)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setNumber(1)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setOngoing(ongoing)
-        .setAutoCancel(!ongoing)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openPi)
-        .addExtras(android.os.Bundle().apply { putBoolean(EXTRA_IS_BUILDING_NOTIF, true) })
-    if (info.progressPercent in 1..99) {
-      builder.setProgress(100, info.progressPercent, false)
-    } else {
-      builder.setProgress(0, 0, true)
+      return
     }
-    if (info.startedAtMs > 0L) {
-      builder.setWhen(info.startedAtMs).setShowWhen(true)
-    }
-    if (info.htmlUrl.isNotBlank()) {
-      val viewPi =
-        PendingIntent.getActivity(
-          context,
-          slugHash + 42,
-          Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)),
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-      builder.addAction(0, "View Run", viewPi)
-    }
-    if (includeStopAction) {
-      val stopPi =
-        servicePendingIntent(
-          context,
-          12,
-          Intent(context, WidgetSyncService::class.java).apply {
-            action = WidgetSyncService.ACTION_STOP_MONITOR
-          },
-        )
-      builder.addAction(0, "Stop", stopPi)
-    }
-    return builder.build()
+
+    mgr.notify(
+      UNIFIED_NOTIF_ID,
+      composeUnifiedNotification(
+        context = appCtx,
+        idleText = "",
+        isMonitorMode = isMonitor,
+      ),
+    )
   }
 
   fun buildSyncNotification(
@@ -504,38 +615,598 @@ object WidgetNotificationHelper {
     activeBuildOverride: ActiveBuildNotificationInfo? = null,
   ): Notification {
     ensureChannels(context)
-    val activeBuild = activeBuildOverride ?: resolveCurrentActiveBuildInfo(context)
-    if (activeBuild != null) {
-      val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-      cancelOtherBuildingNotifications(mgr, keepId = SYNC_NOTIF_ID)
-      if (computePendingBuildDotSummary(context).readyCount == 0) {
-        mgr.cancel(BADGE_NOTIF_ID)
-      }
-      return buildBuildingNotification(
-        context = context,
-        info = activeBuild,
-        ongoing = true,
-        includeStopAction = isMonitorMode,
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    cancelSecondaryNotifications(mgr)
+    return composeUnifiedNotification(
+      context = context,
+      idleText = text,
+      isMonitorMode = isMonitorMode,
+      activeBuildOverride = activeBuildOverride,
+      forceOngoing = true,
+    )
+  }
+
+  private fun composeUnifiedNotification(
+    context: Context,
+    idleText: String,
+    isMonitorMode: Boolean,
+    activeBuildOverride: ActiveBuildNotificationInfo? = null,
+    forceOngoing: Boolean = false,
+  ): Notification {
+    ensureChannels(context)
+    clearExpiredTransient()
+
+    val inForeground = isAppInForeground()
+    val sysInstall = pendingSystemInstallState
+    val confirm = if (inForeground) null else pendingConfirmState
+    val alert = if (inForeground) null else transientAlertState
+
+    val allRepos = WidgetSyncEngine.loadSnapshot(context).repos
+    val trackedSlugs =
+      WidgetSyncEngine.loadConfig(context).trackedRepos.map { it.lowercase() }.toSet()
+    val scopedRepos =
+      if (trackedSlugs.isNotEmpty()) allRepos.filter { it.repoSlug.lowercase() in trackedSlugs }
+      else allRepos
+
+    val termuxJobs = TermuxApkBuilder.loadRecentJobs(context)
+    val activeTermux = ExportBuildPipeline.loadActiveBuild(context)
+    val queuedTermuxCount = ExportBuildPipeline.getQueuedCount(context)
+    val summary =
+      computeBadgeSummary(
+        repos = scopedRepos,
+        termuxRecentJobs = termuxJobs,
+        queuedTermuxBuildCount = queuedTermuxCount,
+        hasActiveTermuxBuild = activeTermux != null,
+        activeTermuxProjectName = activeTermux?.projectName.orEmpty(),
       )
+
+    val downloadingRepos = scopedRepos.filter { it.stage == WidgetRepoStage.DOWNLOADING }
+    val buildingRepos =
+      scopedRepos.filter { it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED }
+    val stagedRepos =
+      scopedRepos.filter {
+        !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.STAGED && it.stagedApkPath.isNotBlank()
+      }
+    val readyRepos =
+      scopedRepos.filter {
+        !it.isEffectivelyInstalled && it.stage == WidgetRepoStage.READY && it.downloadUrl.isNotBlank()
+      }
+
+    val activeBuild = activeBuildOverride ?: resolveCurrentActiveBuildInfo(context)
+    val alertIsBuilding = alert?.kind == TransientKind.BUILD_STARTED
+    val effectiveNewBuilds =
+      if (activeBuildOverride != null && summary.newBuildsCount == 0) 1
+      else if (alertIsBuilding && summary.newBuildsCount == 0) 1
+      else summary.newBuildsCount
+    val hasActiveWork =
+      activeBuild != null || downloadingRepos.isNotEmpty() || effectiveNewBuilds > 0
+    val hasAlertOrPending =
+      sysInstall != null || confirm != null || alert != null || summary.totalCount > 0 || hasActiveWork
+
+    val isAlertOnly = !hasActiveWork && !hasAlertOrPending && idleText.isNotBlank()
+    if (isAlertOnly) {
+      val openPi =
+        PendingIntent.getActivity(
+          context,
+          10,
+          Intent(context, MainActivity::class.java),
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      val idleBuilder =
+        NotificationCompat.Builder(context, CHANNEL_SYNC)
+          .setSmallIcon(android.R.drawable.stat_sys_download)
+          .setContentTitle("Archive Watcher")
+          .setContentText(idleText)
+          .setOngoing(true)
+          .setSilent(true)
+          .setOnlyAlertOnce(true)
+          .setContentIntent(openPi)
+      if (isMonitorMode) {
+        addMonitorActions(context, idleBuilder)
+      }
+      return idleBuilder.build()
     }
 
-    val openIntent =
-      PendingIntent.getActivity(
+    // Build detailed multi-line progress lines for BigTextStyle
+    val detailLines = mutableListOf<String>()
+    if (sysInstall != null) {
+      detailLines.add("• Finish Install · ${sysInstall.repoLabel}: tap to approve Android install")
+    }
+    if (confirm != null) {
+      val verb = if (confirm.isUpdate) "Update" else "Install"
+      detailLines.add(
+        when {
+          confirm.hasSignatureMismatch -> "• Key Mismatch · ${confirm.displayLabel}"
+          confirm.hasVersionDowngrade -> "• Older Version · ${confirm.displayLabel}"
+          else -> "• Confirm $verb · ${confirm.displayLabel}" +
+            (if (confirm.versionName.isNotBlank()) " v${confirm.versionName}" else "")
+        },
+      )
+    }
+    if (alert != null) {
+      val prefix =
+        when (alert.kind) {
+          TransientKind.ERROR -> "⚠ ${alert.title}: ${alert.message}"
+          TransientKind.SIG_MISMATCH -> "⚠ ${alert.title}: ${alert.message}"
+          TransientKind.INSTALLED -> "✓ Installed · ${alert.repoLabel}: ${alert.message}"
+          TransientKind.EXPORT_BUILT,
+          TransientKind.BUILD_COMPLETE,
+          TransientKind.READY_TO_INSTALL -> "✓ ${alert.title}: ${alert.message}"
+          TransientKind.BUILD_STARTED ->
+            "⚙ ${alert.repoLabel}${if (alert.runNumber > 0) " #${alert.runNumber}" else ""}: ${alert.message.ifBlank { "Building" }}"
+          TransientKind.TEST -> alert.message
+        }
+      detailLines.add(prefix)
+    }
+    downloadingRepos.forEach { repo ->
+      val pctLabel = "${repo.progressPercent.coerceIn(1, 99)}%"
+      val extra = repo.detailText.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+      detailLines.add("↓ ${repo.repoSlug} ($pctLabel)$extra")
+    }
+    if (activeTermux != null) {
+      val qNote = if (queuedTermuxCount > 0) " (+$queuedTermuxCount queued)" else ""
+      detailLines.add("⚙ ${activeTermux.projectName.ifBlank { "Export" }}: Compiling in Termux$qNote")
+    }
+    buildingRepos.forEach { repo ->
+      val alreadyShownAsAlert =
+        alert?.kind == TransientKind.BUILD_STARTED && alert.repoLabel.equals(repo.repoSlug, ignoreCase = true)
+      if (!alreadyShownAsAlert) {
+        val runPart = if (repo.runNumber > 0) " #${repo.runNumber}" else ""
+        val stateLabel = if (repo.stage == WidgetRepoStage.QUEUED) "Queued" else "Building"
+        val pctPart = if (repo.progressPercent in 1..99) " (${repo.progressPercent}%)" else ""
+        detailLines.add("⚙ ${repo.repoSlug}$runPart: $stateLabel$pctPart")
+      }
+    }
+    if (stagedRepos.isNotEmpty()) {
+      detailLines.add("⬇ Ready to install (${stagedRepos.size}): ${stagedRepos.take(3).joinToString(", ") { it.repoSlug }}")
+    }
+    if (readyRepos.isNotEmpty()) {
+      detailLines.add("⬇ Ready to download (${readyRepos.size}): ${readyRepos.take(3).joinToString(", ") { it.repoSlug }}")
+    }
+
+    val activeBuildingLabel =
+      when {
+        alertIsBuilding && alert != null -> alert.repoLabel
+        activeBuild != null -> activeBuild.label
+        else -> summary.headline
+      }.ifBlank { "Archive Watcher" }
+
+    val breakdown =
+      buildList {
+        if (effectiveNewBuilds > 0) add("$effectiveNewBuilds building")
+        if (summary.downloadsCount > 0) add("${summary.downloadsCount} to download")
+        if (summary.installsCount > 0) add("${summary.installsCount} to install")
+      }.joinToString(" · ")
+
+    val title: String
+    val singleLineBody: String
+    when {
+      sysInstall != null -> {
+        val activeSuffix =
+          if (summary.totalCount > 0) " · ${summary.totalCount} active" else ""
+        title = "Finish Install · ${sysInstall.repoLabel}$activeSuffix"
+        singleLineBody = "Android requires one-time approval for this app — tap to install."
+      }
+      confirm != null && summary.newBuildsCount == 0 && downloadingRepos.isEmpty() && alert == null -> {
+        val verb = if (confirm.isUpdate) "Update" else "Install"
+        title =
+          when {
+            confirm.hasSignatureMismatch -> "Key Mismatch · ${confirm.displayLabel}"
+            confirm.hasVersionDowngrade -> "Older Version · ${confirm.displayLabel}"
+            else -> "Confirm $verb · ${confirm.displayLabel}"
+          }
+        val detailsParts =
+          buildList {
+            if (confirm.versionName.isNotBlank()) add("v${confirm.versionName}")
+            if (confirm.fileSizeBytes > 0L) add(FormatUtils.formatBytes(confirm.fileSizeBytes))
+            if (confirm.packageName.isNotBlank()) add(confirm.packageName)
+          }
+        singleLineBody =
+          when {
+            confirm.hasSignatureMismatch ->
+              "Different signing key detected${if (confirm.packageName.isNotBlank()) " (${confirm.packageName})" else ""} — tap to uninstall old copy once & reinstall."
+            confirm.hasVersionDowngrade ->
+              "Installed app has a newer versionCode than this APK — tap for details."
+            detailsParts.isNotEmpty() -> "${detailsParts.joinToString(" · ")} — Tap to open & install"
+            else -> "Ready to ${verb.lowercase()} — Tap to open Archive Watcher"
+          }
+      }
+      alert?.kind == TransientKind.SIG_MISMATCH -> {
+        title = alert.title
+        singleLineBody = alert.message
+      }
+      alert?.kind == TransientKind.TEST && summary.totalCount == 0 -> {
+        title = alert.title
+        singleLineBody = alert.message
+      }
+      alert?.kind == TransientKind.ERROR && summary.totalCount == 0 -> {
+        title = alert.title
+        singleLineBody = alert.message
+      }
+      summary.readyCount > 0 && effectiveNewBuilds > 0 -> {
+        title =
+          "${summary.readyCount} new build${if (summary.readyCount == 1) "" else "s"} ready · $effectiveNewBuilds compiling"
+        singleLineBody = breakdown.ifBlank { alert?.message.orEmpty() }
+      }
+      downloadingRepos.isNotEmpty() -> {
+        val dl = downloadingRepos.first()
+        val pct = dl.progressPercent.coerceIn(1, 99)
+        title =
+          if (summary.totalCount > 1) {
+            "Downloading ${dl.repoSlug} ($pct%) · ${summary.totalCount} active"
+          } else {
+            "Downloading ${dl.repoSlug} · $pct%"
+          }
+        singleLineBody = breakdown.ifBlank { dl.detailText }
+      }
+      hasActiveWork -> {
+        val countSuffix = if (effectiveNewBuilds > 1) " ($effectiveNewBuilds active)" else ""
+        title = "Build Started · Compiling $activeBuildingLabel$countSuffix"
+        val ts =
+          activeBuild?.startedAtMs?.takeIf { it > 0L }?.let(FormatUtils::formatInstallTimestamp).orEmpty()
+        val baseDetail =
+          when {
+            alertIsBuilding && alert != null && alert.message.isNotBlank() -> alert.message
+            activeBuild != null && activeBuild.detail.isNotBlank() -> activeBuild.detail
+            breakdown.isNotBlank() -> breakdown
+            else -> "Compiling APK in the background"
+          }
+        singleLineBody =
+          listOfNotNull(
+            baseDetail.takeIf { it.isNotBlank() },
+            breakdown.takeIf { it.isNotBlank() && it != baseDetail },
+            ts.takeIf { it.isNotBlank() && !baseDetail.contains(ts) },
+          ).joinToString(" · ")
+      }
+      alert != null && alert.kind in setOf(TransientKind.BUILD_COMPLETE, TransientKind.READY_TO_INSTALL, TransientKind.EXPORT_BUILT) && summary.readyCount <= 1 -> {
+        title = alert.title
+        singleLineBody = alert.message
+      }
+      alert?.kind == TransientKind.INSTALLED && summary.totalCount == 0 -> {
+        title = alert.title
+        singleLineBody = alert.message
+      }
+      summary.readyCount > 0 -> {
+        title =
+          when {
+            summary.installsCount == 1 && summary.downloadsCount == 0 ->
+              "Ready to install · ${summary.headline.ifBlank { "Archive Watcher" }}"
+            summary.downloadsCount == 1 && summary.installsCount == 0 ->
+              "New build ready · ${summary.headline.ifBlank { "Archive Watcher" }}"
+            else -> "${summary.readyCount} new builds ready"
+          }
+        singleLineBody =
+          if (breakdown.isNotBlank()) "$breakdown · Tap to open & install"
+          else "Tap to open Archive Watcher and install"
+      }
+      else -> {
+        title = alert?.title ?: "Archive Watcher"
+        singleLineBody = alert?.message ?: idleText.ifBlank { "Watching builds" }
+      }
+    }
+
+    val expandedText =
+      if (detailLines.size > 1) detailLines.joinToString("\n")
+      else singleLineBody
+
+    val badgeNumber =
+      (summary.totalCount +
+        (if (alertIsBuilding && summary.newBuildsCount == 0) 1 else 0) +
+        (if (confirm != null && summary.installsCount == 0) 1 else 0) +
+        (if (sysInstall != null) 1 else 0)
+        ).coerceAtLeast(if (alert != null || confirm != null || sysInstall != null) 1 else 0)
+
+    val smallIcon =
+      when {
+        alert?.kind == TransientKind.ERROR || alert?.kind == TransientKind.SIG_MISMATCH || confirm?.hasSignatureMismatch == true ->
+          android.R.drawable.stat_notify_error
+        hasActiveWork -> android.R.drawable.stat_sys_download
+        else -> android.R.drawable.stat_sys_download_done
+      }
+
+    val ongoing = forceOngoing || isMonitorMode || hasActiveWork
+    val contentIntent =
+      resolveUnifiedContentIntent(
+        context = context,
+        sysInstall = sysInstall,
+        confirm = confirm,
+        alert = alert,
+        activeBuild = activeBuild,
+      )
+
+    val extras = Bundle().apply {
+      if (hasActiveWork || activeBuild != null || alertIsBuilding) {
+        putBoolean(EXTRA_IS_BUILDING_NOTIF, true)
+      }
+      if (sysInstall != null) {
+        putBoolean(EXTRA_IS_PENDING_SYS_INSTALL, true)
+      }
+    }
+
+    val builder =
+      NotificationCompat.Builder(context, CHANNEL_BUILDS)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(title)
+        .setContentText(singleLineBody)
+        .setStyle(NotificationCompat.BigTextStyle().bigText(expandedText))
+        .setPriority(
+          if (alert?.kind == TransientKind.INSTALLED && summary.totalCount == 0 && !hasActiveWork) {
+            NotificationCompat.PRIORITY_DEFAULT
+          } else {
+            NotificationCompat.PRIORITY_HIGH
+          },
+        )
+        .setNumber(badgeNumber)
+        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+        .setOngoing(ongoing)
+        .setAutoCancel(!ongoing)
+        .setOnlyAlertOnce(true)
+        .setContentIntent(contentIntent)
+        .addExtras(extras)
+
+    when {
+      downloadingRepos.isNotEmpty() -> {
+        val avgPct =
+          downloadingRepos.map { it.progressPercent.coerceIn(1, 99) }.average().toInt().coerceIn(1, 99)
+        builder.setProgress(100, avgPct, false)
+      }
+      activeBuild != null && activeBuild.progressPercent in 1..99 -> {
+        builder.setProgress(100, activeBuild.progressPercent, false)
+      }
+      hasActiveWork -> {
+        builder.setProgress(0, 0, true)
+      }
+      else -> {
+        builder.setProgress(0, 0, false)
+      }
+    }
+
+    val eventWhen =
+      activeBuild?.startedAtMs?.takeIf { it > 0L }
+        ?: alert?.timestampMs?.takeIf { it > 0L }
+        ?: 0L
+    if (eventWhen > 0L) {
+      builder.setWhen(eventWhen).setShowWhen(true)
+    }
+
+    attachUnifiedActions(
+      context = context,
+      builder = builder,
+      isMonitorMode = isMonitorMode,
+      sysInstall = sysInstall,
+      confirm = confirm,
+      alert = alert,
+      activeBuild = activeBuild,
+      stagedRepos = stagedRepos,
+      readyRepos = readyRepos,
+    )
+
+    return builder.build()
+  }
+
+  private fun resolveUnifiedContentIntent(
+    context: Context,
+    sysInstall: PendingSystemInstallState?,
+    confirm: PendingConfirmState?,
+    alert: TransientAlertState?,
+    activeBuild: ActiveBuildNotificationInfo?,
+  ): PendingIntent {
+    if (sysInstall != null) {
+      val directIntent =
+        Intent(sysInstall.confirmIntent).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      return PendingIntent.getActivity(
         context,
-        10,
-        Intent(context, MainActivity::class.java),
+        UNIFIED_NOTIF_ID + 11,
+        directIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
-    val builder =
-      NotificationCompat.Builder(context, CHANNEL_SYNC)
-        .setSmallIcon(android.R.drawable.stat_sys_download)
-        .setContentTitle("Archive Watcher")
-        .setContentText(text)
-        .setOngoing(true)
-        .setSilent(true)
-        .setContentIntent(openIntent)
+    }
+    if (confirm != null) {
+      val popupIntent =
+        Intent(context, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+          if (confirm.hasSignatureMismatch) {
+            putExtra(EXTRA_INSTALL_APK_PATH, confirm.apkFile.absolutePath)
+            putExtra(EXTRA_REPO_SLUG, confirm.displayLabel)
+            putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+          } else {
+            putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, confirm.apkFile.absolutePath)
+            putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, confirm.displayLabel)
+          }
+          putExtra(EXTRA_CANCEL_NOTIF_ID, UNIFIED_NOTIF_ID)
+        }
+      return PendingIntent.getActivity(
+        context,
+        UNIFIED_NOTIF_ID + 12,
+        popupIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    }
+    if (alert?.kind == TransientKind.SIG_MISMATCH && alert.apkFile != null) {
+      val mismatchIntent =
+        Intent(context, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+          putExtra(EXTRA_INSTALL_APK_PATH, alert.apkFile.absolutePath)
+          putExtra(EXTRA_REPO_SLUG, alert.repoLabel)
+          putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+          putExtra(EXTRA_CANCEL_NOTIF_ID, UNIFIED_NOTIF_ID)
+        }
+      return PendingIntent.getActivity(
+        context,
+        UNIFIED_NOTIF_ID + 13,
+        mismatchIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    }
+    if (alert?.kind == TransientKind.READY_TO_INSTALL && alert.stagedApkPath.isNotBlank()) {
+      return if (WidgetSyncEngine.loadConfig(context).confirmBeforeInstall) {
+        val confirmPopupIntent =
+          Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, alert.stagedApkPath)
+            putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, alert.repoLabel)
+            putExtra(EXTRA_CANCEL_NOTIF_ID, UNIFIED_NOTIF_ID)
+          }
+        PendingIntent.getActivity(
+          context,
+          UNIFIED_NOTIF_ID + 14,
+          confirmPopupIntent,
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      } else {
+        installPendingIntent(
+          context = context,
+          reqCode = UNIFIED_NOTIF_ID + 15,
+          repoSlug = alert.repoLabel,
+          apkPath = alert.stagedApkPath,
+          folderPath = alert.stagedFolderPath,
+        )
+      }
+    }
+    if (alert?.kind == TransientKind.BUILD_STARTED || activeBuild != null) {
+      val label = alert?.repoLabel?.takeIf { it.isNotBlank() } ?: activeBuild?.label.orEmpty()
+      val openActivityIntent =
+        Intent(context, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+          putExtra(EXTRA_OPEN_BUILD_ACTIVITY, true)
+          if (label.isNotBlank()) putExtra(EXTRA_ACTIVITY_REPO, label)
+        }
+      return PendingIntent.getActivity(
+        context,
+        UNIFIED_NOTIF_ID + 16,
+        openActivityIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+    }
+    return PendingIntent.getActivity(
+      context,
+      UNIFIED_NOTIF_ID,
+      Intent(context, MainActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      },
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+  }
+
+  private fun attachUnifiedActions(
+    context: Context,
+    builder: NotificationCompat.Builder,
+    isMonitorMode: Boolean,
+    sysInstall: PendingSystemInstallState?,
+    confirm: PendingConfirmState?,
+    alert: TransientAlertState?,
+    activeBuild: ActiveBuildNotificationInfo?,
+    stagedRepos: List<RepoWidgetItem>,
+    readyRepos: List<RepoWidgetItem>,
+  ) {
+    if (sysInstall != null) {
+      if (isMonitorMode) addStopAction(context, builder)
+      return
+    }
+
+    if (confirm != null) {
+      if (confirm.hasSignatureMismatch) {
+        val popupIntent =
+          Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_INSTALL_APK_PATH, confirm.apkFile.absolutePath)
+            putExtra(EXTRA_REPO_SLUG, confirm.displayLabel)
+            putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+            putExtra(EXTRA_CANCEL_NOTIF_ID, UNIFIED_NOTIF_ID)
+          }
+        val popupPi =
+          PendingIntent.getActivity(
+            context,
+            UNIFIED_NOTIF_ID + 23,
+            popupIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+        builder.addAction(0, "Review Key", popupPi)
+      }
+      val cancelPi =
+        PendingIntent.getBroadcast(
+          context,
+          UNIFIED_NOTIF_ID + 24,
+          Intent(context, ApkInstallConfirmReceiver::class.java).apply {
+            action = ApkInstallConfirmReceiver.ACTION_DISMISS_CONFIRM
+            putExtra(ApkInstallConfirmReceiver.EXTRA_NOTIF_ID, UNIFIED_NOTIF_ID)
+          },
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      builder.addAction(0, "Cancel", cancelPi)
+      return
+    }
+
+    if (alert?.kind == TransientKind.SIG_MISMATCH && alert.apkFile != null) {
+      val openPi =
+        PendingIntent.getActivity(
+          context,
+          UNIFIED_NOTIF_ID + 25,
+          Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_INSTALL_APK_PATH, alert.apkFile.absolutePath)
+            putExtra(EXTRA_REPO_SLUG, alert.repoLabel)
+            putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
+            putExtra(EXTRA_CANCEL_NOTIF_ID, UNIFIED_NOTIF_ID)
+          },
+          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+      builder.addAction(0, "Fix Key", openPi)
+      return
+    }
+
+    if (alert?.kind == TransientKind.EXPORT_BUILT) {
+      if (isMonitorMode) addStopAction(context, builder)
+      return
+    }
+
+    if (alert?.kind == TransientKind.BUILD_COMPLETE || alert?.kind == TransientKind.READY_TO_INSTALL) {
+      if (alert.htmlUrl.isNotBlank()) {
+        builder.addAction(
+          0,
+          "View Run",
+          PendingIntent.getActivity(
+            context,
+            UNIFIED_NOTIF_ID + 33,
+            Intent(Intent.ACTION_VIEW, Uri.parse(alert.htmlUrl)),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          ),
+        )
+      }
+      if (isMonitorMode) addStopAction(context, builder)
+      return
+    }
+
+    if (activeBuild != null) {
+      if (activeBuild.htmlUrl.isNotBlank()) {
+        builder.addAction(
+          0,
+          "View Run",
+          PendingIntent.getActivity(
+            context,
+            UNIFIED_NOTIF_ID + 34,
+            Intent(Intent.ACTION_VIEW, Uri.parse(activeBuild.htmlUrl)),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          ),
+        )
+      }
+      if (isMonitorMode) addStopAction(context, builder)
+      return
+    }
 
     if (isMonitorMode) {
+      addMonitorActions(context, builder, skipSyncIfActionPresent = false)
+    }
+  }
+
+  private fun addMonitorActions(
+    context: Context,
+    builder: NotificationCompat.Builder,
+    skipSyncIfActionPresent: Boolean = false,
+  ) {
+    if (!skipSyncIfActionPresent) {
       val syncNowPi =
         servicePendingIntent(
           context,
@@ -544,19 +1215,45 @@ object WidgetNotificationHelper {
             action = WidgetSyncService.ACTION_REFRESH
           },
         )
-      val stopPi =
-        servicePendingIntent(
-          context,
-          12,
-          Intent(context, WidgetSyncService::class.java).apply {
-            action = WidgetSyncService.ACTION_STOP_MONITOR
-          },
-        )
       builder.addAction(0, "Sync Now", syncNowPi)
-      builder.addAction(0, "Stop", stopPi)
     }
+    addStopAction(context, builder)
+  }
 
-    return builder.build()
+  private fun addStopAction(context: Context, builder: NotificationCompat.Builder) {
+    val stopPi =
+      servicePendingIntent(
+        context,
+        12,
+        Intent(context, WidgetSyncService::class.java).apply {
+          action = WidgetSyncService.ACTION_STOP_MONITOR
+        },
+      )
+    builder.addAction(0, "Stop", stopPi)
+  }
+
+  private fun installPendingIntent(
+    context: Context,
+    reqCode: Int,
+    repoSlug: String,
+    apkPath: String,
+    folderPath: String,
+    cancelNotifId: Int = -1,
+  ): PendingIntent {
+    val installIntent =
+      Intent(context, InstallTrampolineActivity::class.java).apply {
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+        putExtra(EXTRA_REPO_SLUG, repoSlug)
+        if (apkPath.isNotBlank()) putExtra(EXTRA_INSTALL_APK_PATH, apkPath)
+        if (folderPath.isNotBlank()) putExtra(EXTRA_STAGED_FOLDER_PATH, folderPath)
+        if (cancelNotifId > 0) putExtra(EXTRA_CANCEL_NOTIF_ID, cancelNotifId)
+      }
+    return PendingIntent.getActivity(
+      context,
+      reqCode,
+      installIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
   }
 
   fun showBuildStartedNotification(
@@ -569,44 +1266,33 @@ object WidgetNotificationHelper {
     htmlUrl: String = "",
   ) {
     if (isAppInForeground() || !hasPermission(context)) return
+    val appCtx = context.applicationContext
     val cleanLabel = titleLabel.trim().ifBlank { "Archive Watcher" }
-    ensureChannels(context)
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    val useSyncSlot = WidgetSyncService.isMonitorRunning.value || hasVisibleSyncNotification(mgr)
-    val targetNotifId = if (useSyncSlot) SYNC_NOTIF_ID else repoNotifId(cleanLabel)
-    val notif =
-      buildBuildingNotification(
-        context = context,
-        info =
-          ActiveBuildNotificationInfo(
-            label = cleanLabel,
-            detail = detail,
-            runNumber = runNumber,
-            startedAtMs = startedAtMs,
-            progressPercent = progressPercent,
-            htmlUrl = htmlUrl,
-          ),
-        ongoing = useSyncSlot,
-        includeStopAction = useSyncSlot && WidgetSyncService.isMonitorRunning.value,
-      )
-    cancelOtherBuildingNotifications(mgr, keepId = targetNotifId)
-    mgr.notify(targetNotifId, notif)
-    if (computePendingBuildDotSummary(context).readyCount == 0) {
-      mgr.cancel(BADGE_NOTIF_ID)
+    val baseDetail =
+      when {
+        detail.isNotBlank() -> detail
+        runNumber > 0 -> "Run #$runNumber building now"
+        else -> "Compiling APK in the background"
+      }
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.BUILD_STARTED,
+          repoLabel = cleanLabel,
+          title = "Build Started · Compiling $cleanLabel",
+          message = baseDetail,
+          htmlUrl = htmlUrl,
+          runNumber = runNumber,
+          progressPercent = progressPercent,
+          timestampMs = startedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+        )
     }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showBuildSuccessfulNotification(context: Context, item: RepoWidgetItem) {
     if (isAppInForeground() || !hasPermission(context)) return
-    ensureChannels(context)
-    val slugHash = item.repoSlug.lowercase().hashCode()
-    val openAppIntent =
-      PendingIntent.getActivity(
-        context,
-        slugHash,
-        Intent(context, MainActivity::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
+    val appCtx = context.applicationContext
     val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
     val prevNote =
       when {
@@ -618,93 +1304,31 @@ object WidgetNotificationHelper {
           " (Installed v${item.installedVersionCode})"
         else -> ""
       }
-    val cfg = WidgetSyncEngine.loadConfig(context)
+    val cfg = WidgetSyncEngine.loadConfig(appCtx)
     val autoInstalling = cfg.autoDownloadEnabled && cfg.autoInstallEnabled && !cfg.confirmBeforeInstall
     val contentText =
       if (autoInstalling) "$runLabel built$prevNote — installing automatically"
-      else "$runLabel passed$prevNote — Download or Install APK"
-    val builder =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Build Complete · ${item.repoSlug}")
-        .setContentText(contentText)
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setNumber(1)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openAppIntent)
-
-    if (item.downloadUrl.isNotBlank()) {
-      val dlIntent =
-        Intent(context, WidgetSyncService::class.java).apply {
-          action = WidgetSyncService.ACTION_DOWNLOAD_REPO
-          putExtra(WidgetSyncService.EXTRA_REPO_SLUG, item.repoSlug)
-          putExtra(WidgetSyncService.EXTRA_FROM_NOTIFICATION, true)
-        }
-      builder.addAction(0, "Download", servicePendingIntent(context, slugHash + 1, dlIntent))
-    }
-
-    val installIntent =
-      Intent(context, InstallTrampolineActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        putExtra(EXTRA_REPO_SLUG, item.repoSlug)
-        if (item.stagedApkPath.isNotBlank()) {
-          putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
-        }
-        if (item.stagedFolderPath.isNotBlank()) {
-          putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
-        }
-      }
-    val installPi =
-      PendingIntent.getActivity(
-        context,
-        slugHash + 3,
-        installIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    builder.addAction(0, "Install", installPi)
-
-    if (item.htmlUrl.isNotBlank()) {
-      val viewPi =
-        PendingIntent.getActivity(
-          context,
-          slugHash + 2,
-          Intent(Intent.ACTION_VIEW, Uri.parse(item.htmlUrl)),
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      else "$runLabel passed$prevNote — tap to open Archive Watcher"
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.BUILD_COMPLETE,
+          repoLabel = item.repoSlug,
+          title = "Build Complete · ${item.repoSlug}",
+          message = contentText,
+          stagedApkPath = item.stagedApkPath,
+          stagedFolderPath = item.stagedFolderPath,
+          downloadUrl = item.downloadUrl,
+          htmlUrl = item.htmlUrl,
+          runNumber = item.runNumber,
         )
-      builder.addAction(0, "View Run", viewPi)
     }
-
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(repoNotifId(item.repoSlug), builder.build())
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showReadyToInstallNotification(context: Context, item: RepoWidgetItem) {
     if (isAppInForeground() || !hasPermission(context) || item.stagedApkPath.isBlank()) return
-    ensureChannels(context)
-    val slugHash = item.repoSlug.lowercase().hashCode()
-    val installIntent =
-      Intent(context, InstallTrampolineActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        putExtra(EXTRA_REPO_SLUG, item.repoSlug)
-        putExtra(EXTRA_INSTALL_APK_PATH, item.stagedApkPath)
-        putExtra(EXTRA_STAGED_FOLDER_PATH, item.stagedFolderPath)
-      }
-    val installPi =
-      PendingIntent.getActivity(
-        context,
-        slugHash + 31,
-        installIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val dlIntent =
-      Intent(context, WidgetSyncService::class.java).apply {
-        action = WidgetSyncService.ACTION_DOWNLOAD_REPO
-        putExtra(WidgetSyncService.EXTRA_REPO_SLUG, item.repoSlug)
-        putExtra(WidgetSyncService.EXTRA_FROM_NOTIFICATION, true)
-      }
-    val dlPi = servicePendingIntent(context, slugHash + 1, dlIntent)
+    val appCtx = context.applicationContext
     val runLabel = if (item.runNumber > 0) "Run #${item.runNumber}" else "Latest build"
     val prevNote =
       when {
@@ -716,41 +1340,21 @@ object WidgetNotificationHelper {
           " (was v${item.installedVersionCode})"
         else -> ""
       }
-    val confirmPopupIntent =
-      Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, item.stagedApkPath)
-        putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, item.repoSlug)
-        putExtra(EXTRA_CANCEL_NOTIF_ID, repoNotifId(item.repoSlug))
-      }
-    val contentPi =
-      if (WidgetSyncEngine.loadConfig(context).confirmBeforeInstall) {
-        PendingIntent.getActivity(
-          context,
-          slugHash + 32,
-          confirmPopupIntent,
-          PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.READY_TO_INSTALL,
+          repoLabel = item.repoSlug,
+          title = "Build Complete · ${item.repoSlug}",
+          message = "$runLabel ready$prevNote — tap to open Archive Watcher",
+          stagedApkPath = item.stagedApkPath,
+          stagedFolderPath = item.stagedFolderPath,
+          downloadUrl = item.downloadUrl,
+          htmlUrl = item.htmlUrl,
+          runNumber = item.runNumber,
         )
-      } else {
-        installPi
-      }
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Build Complete · ${item.repoSlug}")
-        .setContentText("$runLabel ready$prevNote — Tap to confirm or install")
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setNumber(1)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(contentPi)
-        .addAction(0, "Download", dlPi)
-        .addAction(0, "Install", installPi)
-        .build()
-
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(repoNotifId(item.repoSlug), notif)
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showInstallConfirmationNotification(
@@ -765,107 +1369,22 @@ object WidgetNotificationHelper {
     hasVersionDowngrade: Boolean = false,
   ) {
     if (!hasPermission(context) || !apkFile.exists()) return
-    ensureChannels(context)
-    val notifId = installConfirmNotifId(apkFile)
-    val reqBase = (apkFile.absolutePath.hashCode() and 0x7FFF) * 4
+    val appCtx = context.applicationContext
     val cleanLabel = displayLabel.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
-
-    val confirmInstallIntent =
-      Intent(context, InstallTrampolineActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
-        putExtra(EXTRA_REPO_SLUG, cleanLabel)
-        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
-      }
-    val confirmInstallPi =
-      PendingIntent.getActivity(
-        context,
-        reqBase + 1,
-        confirmInstallIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-
-    val popupIntent =
-      Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        if (hasSignatureMismatch) {
-          putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
-          putExtra(EXTRA_REPO_SLUG, cleanLabel)
-          putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
-        } else {
-          putExtra(EXTRA_CONFIRM_INSTALL_APK_PATH, apkFile.absolutePath)
-          putExtra(EXTRA_CONFIRM_DISPLAY_LABEL, cleanLabel)
-        }
-        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
-      }
-    val popupPi =
-      PendingIntent.getActivity(
-        context,
-        reqBase + 2,
-        popupIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-
-    val cancelIntent =
-      Intent(context, ApkInstallConfirmReceiver::class.java).apply {
-        action = ApkInstallConfirmReceiver.ACTION_DISMISS_CONFIRM
-        putExtra(ApkInstallConfirmReceiver.EXTRA_NOTIF_ID, notifId)
-      }
-    val cancelPi =
-      PendingIntent.getBroadcast(
-        context,
-        reqBase + 3,
-        cancelIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-
-    val verb = if (isUpdate) "Update" else "Install"
-    val confirmActionTitle =
-      when {
-        hasSignatureMismatch -> "Review Key"
-        isUpdate -> "Confirm Update"
-        else -> "Confirm Install"
-      }
-    val detailsParts =
-      buildList {
-        if (versionName.isNotBlank()) add("v$versionName")
-        if (fileSizeBytes > 0L) add(FormatUtils.formatBytes(fileSizeBytes))
-        if (packageName.isNotBlank()) add(packageName)
-      }
-    val titleText =
-      when {
-        hasSignatureMismatch -> "Key Mismatch · $cleanLabel"
-        hasVersionDowngrade -> "Older Version · $cleanLabel"
-        else -> "Confirm $verb · $cleanLabel"
-      }
-    val summaryLine =
-      when {
-        hasSignatureMismatch ->
-          "Different signing key detected${if (packageName.isNotBlank()) " ($packageName)" else ""} — tap to uninstall old copy once & reinstall."
-        hasVersionDowngrade ->
-          "Installed app has a newer versionCode than this APK — tap for details."
-        detailsParts.isNotEmpty() -> "${detailsParts.joinToString(" · ")} — Confirm to install"
-        else -> "Ready to ${verb.lowercase()} — Tap Confirm or open details"
-      }
-
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle(titleText)
-        .setContentText(summaryLine)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(summaryLine))
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setNumber(1)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(popupPi)
-        .addAction(0, confirmActionTitle, if (hasSignatureMismatch) popupPi else confirmInstallPi)
-        .addAction(0, "Cancel", cancelPi)
-        .build()
-
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(notifId, notif)
+    synchronized(stateLock) {
+      pendingConfirmState =
+        PendingConfirmState(
+          apkFile = apkFile,
+          displayLabel = cleanLabel,
+          isUpdate = isUpdate,
+          packageName = packageName,
+          versionName = versionName,
+          fileSizeBytes = fileSizeBytes,
+          hasSignatureMismatch = hasSignatureMismatch,
+          hasVersionDowngrade = hasVersionDowngrade,
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showSignatureMismatchNotification(
@@ -876,39 +1395,20 @@ object WidgetNotificationHelper {
     message: String,
   ) {
     if (isAppInForeground() || !hasPermission(context) || !apkFile.exists()) return
-    ensureChannels(context)
-    val notifId = installConfirmNotifId(apkFile)
+    val appCtx = context.applicationContext
     val cleanLabel = displayLabel.ifBlank { packageName.ifBlank { apkFile.name } }
-    val reqBase = (apkFile.absolutePath.hashCode() and 0x7FFF) * 4
-    val openIntent =
-      Intent(context, MainActivity::class.java).apply {
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        putExtra(EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
-        putExtra(EXTRA_REPO_SLUG, cleanLabel)
-        putExtra(EXTRA_SKIP_CONFIRM_ONCE, true)
-        putExtra(EXTRA_CANCEL_NOTIF_ID, notifId)
-      }
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        reqBase + 2,
-        openIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_notify_error)
-        .setContentTitle("Key Mismatch · $cleanLabel")
-        .setContentText(message)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openPi)
-        .addAction(0, "Fix Key", openPi)
-        .build()
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(notifId, notif)
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.SIG_MISMATCH,
+          repoLabel = cleanLabel,
+          title = "Key Mismatch · $cleanLabel",
+          message = message,
+          apkFile = apkFile,
+          stagedApkPath = apkFile.absolutePath,
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showInstallErrorNotification(
@@ -918,30 +1418,17 @@ object WidgetNotificationHelper {
     uniqueKey: String = title,
   ) {
     if (isAppInForeground() || !hasPermission(context)) return
-    ensureChannels(context)
-    val notifId = BUILD_NOTIF_BASE + 400 + (uniqueKey.lowercase().hashCode() and 0x7F)
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        notifId,
-        Intent(context, MainActivity::class.java).apply {
-          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_notify_error)
-        .setContentTitle(title)
-        .setContentText(message)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(message))
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openPi)
-        .build()
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(notifId, notif)
+    val appCtx = context.applicationContext
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.ERROR,
+          repoLabel = uniqueKey.ifBlank { title },
+          title = title,
+          message = message,
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showExportBuiltNotification(
@@ -952,44 +1439,25 @@ object WidgetNotificationHelper {
     autoInstalling: Boolean = true,
   ) {
     if (isAppInForeground() || !hasPermission(context) || !apkFile.exists()) return
-    ensureChannels(context)
+    val appCtx = context.applicationContext
     val cleanLabel = displayLabel.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
     val verPart = if (versionName.isNotBlank()) " v$versionName" else ""
     val bodyText =
       if (autoInstalling) "Built$verPart — installing automatically"
       else "Built$verPart — tap to open"
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        repoNotifId(cleanLabel),
-        Intent(context, MainActivity::class.java).apply {
-          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        },
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Build Complete · $cleanLabel")
-        .setContentText(bodyText)
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setNumber(1)
-        .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openPi)
-        .build()
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(repoNotifId(cleanLabel), notif)
-  }
-
-  fun pendingSystemInstallNotifId(repoLabel: String): Int =
-    repoNotifId("sys_install_${repoLabel.ifBlank { "App" }}")
-
-  fun cancelPendingSystemInstallNotification(context: Context, repoLabel: String) {
-    if (repoLabel.isBlank()) return
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.cancel(pendingSystemInstallNotifId(repoLabel))
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.EXPORT_BUILT,
+          repoLabel = cleanLabel,
+          title = "Build Complete · $cleanLabel",
+          message = bodyText,
+          apkFile = apkFile,
+          stagedApkPath = apkFile.absolutePath,
+          autoInstalling = autoInstalling,
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showPendingSystemInstallNotification(
@@ -999,35 +1467,17 @@ object WidgetNotificationHelper {
     confirmIntent: Intent,
   ) {
     if (!hasPermission(context)) return
-    ensureChannels(context)
+    val appCtx = context.applicationContext
     val cleanLabel = repoLabel.ifBlank { File(apkPath).nameWithoutExtension.ifBlank { "App" } }
-    val notifId = pendingSystemInstallNotifId(cleanLabel)
-    val directIntent =
-      Intent(confirmIntent).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      }
-    val directPi =
-      PendingIntent.getActivity(
-        context,
-        notifId,
-        directIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val extras = android.os.Bundle().apply { putBoolean(EXTRA_IS_PENDING_SYS_INSTALL, true) }
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Finish Install · $cleanLabel")
-        .setContentText("Android requires one-time approval for this app — tap to install.")
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .addExtras(extras)
-        .setContentIntent(directPi)
-        .addAction(0, "Install", directPi)
-        .build()
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(notifId, notif)
+    synchronized(stateLock) {
+      pendingSystemInstallState =
+        PendingSystemInstallState(
+          repoLabel = cleanLabel,
+          apkPath = apkPath,
+          confirmIntent = confirmIntent,
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showExportReadyInstallNotification(
@@ -1051,55 +1501,38 @@ object WidgetNotificationHelper {
     installedAtMs: Long = 0L,
   ) {
     if (isAppInForeground() || !hasPermission(context)) return
-    ensureChannels(context)
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        packageName.hashCode(),
-        Intent(context, MainActivity::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val ts = com.example.engine.FormatUtils.formatInstallTimestamp(installedAtMs)
+    val appCtx = context.applicationContext
+    val cleanLabel = repoSlug.ifBlank { packageName }
+    val ts = FormatUtils.formatInstallTimestamp(installedAtMs)
     val bodyText =
       if (ts.isNotBlank()) "$packageName finished installing · $ts"
       else "$packageName finished installing on this device."
-    val builder =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("Installed · $repoSlug")
-        .setContentText(bodyText)
-        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-        .setAutoCancel(true)
-        .setOnlyAlertOnce(true)
-        .setContentIntent(openPi)
-    if (installedAtMs > 0L) {
-      builder.setWhen(installedAtMs).setShowWhen(true)
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.INSTALLED,
+          repoLabel = cleanLabel,
+          title = "Installed · $cleanLabel",
+          message = bodyText,
+          timestampMs = installedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
+        )
     }
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(repoNotifId(repoSlug.ifBlank { packageName }), builder.build())
+    refreshUnifiedNotification(appCtx)
   }
 
   fun showTestNotification(context: Context) {
     if (!hasPermission(context)) return
-    ensureChannels(context)
-    val openPi =
-      PendingIntent.getActivity(
-        context,
-        99,
-        Intent(context, MainActivity::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val notif =
-      NotificationCompat.Builder(context, CHANNEL_BUILDS)
-        .setSmallIcon(android.R.drawable.stat_sys_download_done)
-        .setContentTitle("GitHub Assistant Alerts Active")
-        .setContentText("You'll receive Build Started, Build Complete, and Installed alerts here.")
-        .setPriority(NotificationCompat.PRIORITY_HIGH)
-        .setAutoCancel(true)
-        .setContentIntent(openPi)
-        .build()
-    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    mgr.notify(7999, notif)
+    val appCtx = context.applicationContext
+    synchronized(stateLock) {
+      transientAlertState =
+        TransientAlertState(
+          kind = TransientKind.TEST,
+          repoLabel = "Archive Watcher",
+          title = "GitHub Assistant Alerts Active",
+          message = "You'll receive Build Started, Build Complete, and Installed alerts here.",
+        )
+    }
+    refreshUnifiedNotification(appCtx)
   }
 
   private fun servicePendingIntent(context: Context, requestCode: Int, intent: Intent): PendingIntent {

@@ -44,7 +44,14 @@ class InstallTrampolineActivity : Activity() {
     }
 
     if (!ApkPackageInstaller.canInstallPackages(this)) {
-      Toast.makeText(this, "Enable 'Install unknown apps' permission to install", Toast.LENGTH_LONG).show()
+      WidgetNotificationHelper.showDeduplicatedToast(
+        context = this,
+        dedupeKey = "perm_install_unknown",
+        message = "Enable 'Install unknown apps' permission to install",
+        cooldownMs = 15_000L,
+        suppressInForeground = false,
+        duration = Toast.LENGTH_LONG,
+      )
       ApkPackageInstaller.openUnknownSourcesSettings(this)
       finishAndRemoveTaskCompat()
       return
@@ -63,9 +70,14 @@ class InstallTrampolineActivity : Activity() {
           existing?.stagedApkPath?.takeIf { it.isNotBlank() }?.let(::File)
             ?.takeIf { it.exists() && it.isFile }
         if (apkFile == null) {
-          mainHandler.post {
-            Toast.makeText(appCtx, "Downloading $repoSlug APK…", Toast.LENGTH_SHORT).show()
-          }
+          WidgetNotificationHelper.showDeduplicatedToast(
+            context = appCtx,
+            dedupeKey = "trampoline_dl:$repoSlug",
+            message = "Downloading $repoSlug APK…",
+            cooldownMs = 15_000L,
+            suppressInForeground = false,
+            duration = Toast.LENGTH_SHORT,
+          )
           val downloaded =
             WidgetSyncEngine.downloadAndExtractRepo(
               context = appCtx,
@@ -84,8 +96,15 @@ class InstallTrampolineActivity : Activity() {
 
       val targetApk = apkFile
       if (targetApk == null || !targetApk.exists() || !targetApk.isFile) {
+        WidgetNotificationHelper.showDeduplicatedToast(
+          context = appCtx,
+          dedupeKey = "trampoline_not_ready:$resolvedRepo",
+          message = "APK not ready yet for ${resolvedRepo.ifBlank { "repo" }}",
+          cooldownMs = 15_000L,
+          suppressInForeground = false,
+          duration = Toast.LENGTH_SHORT,
+        )
         mainHandler.post {
-          Toast.makeText(appCtx, "APK not ready yet for ${resolvedRepo.ifBlank { "repo" }}", Toast.LENGTH_SHORT).show()
           finishAndRemoveTaskCompat()
         }
         return@launch
@@ -107,14 +126,28 @@ class InstallTrampolineActivity : Activity() {
           InstallLaunchResult.PermissionRequired -> {
             mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
-            Toast.makeText(appCtx, "Enable 'Install unknown apps' permission to install", Toast.LENGTH_LONG).show()
+            WidgetNotificationHelper.showDeduplicatedToast(
+              context = appCtx,
+              dedupeKey = "perm_install_unknown",
+              message = "Enable 'Install unknown apps' permission to install",
+              cooldownMs = 15_000L,
+              suppressInForeground = false,
+              duration = Toast.LENGTH_LONG,
+            )
             ApkPackageInstaller.openUnknownSourcesSettings(appCtx)
             finishAndRemoveTaskCompat()
           }
           is InstallLaunchResult.SignatureMismatch -> {
             mainHandler.removeCallbacks(timeoutRunnable)
             WidgetSyncEngine.clearPendingInstall(appCtx)
-            Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
+            WidgetNotificationHelper.showDeduplicatedToast(
+              context = appCtx,
+              dedupeKey = "trampoline_sig:${result.packageName}",
+              message = result.message,
+              cooldownMs = 20_000L,
+              suppressInForeground = false,
+              duration = Toast.LENGTH_LONG,
+            )
             WidgetNotificationHelper.showSignatureMismatchNotification(
               context = appCtx,
               apkFile = targetApk,
@@ -143,7 +176,14 @@ class InstallTrampolineActivity : Activity() {
               message = result.message,
               uniqueKey = targetApk.absolutePath,
             )
-            Toast.makeText(appCtx, result.message, Toast.LENGTH_LONG).show()
+            WidgetNotificationHelper.showDeduplicatedToast(
+              context = appCtx,
+              dedupeKey = "trampoline_err:${resolvedRepo.ifBlank { targetApk.name }}",
+              message = result.message,
+              cooldownMs = 20_000L,
+              suppressInForeground = false,
+              duration = Toast.LENGTH_LONG,
+            )
             finishAndRemoveTaskCompat()
           }
         }

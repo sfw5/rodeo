@@ -39,6 +39,7 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -90,7 +91,10 @@ fun MainScreen(viewModel: ZipAppViewModel) {
 
   LaunchedEffect(Unit) {
     WidgetSyncEngine.registerGeneratedPreview(context)
-    viewModel.snackbarEvents.collect { msg -> snackbarHostState.showSnackbar(msg) }
+    viewModel.snackbarEvents.collect { msg ->
+      snackbarHostState.currentSnackbarData?.dismiss()
+      snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+    }
   }
 
   LaunchedEffect(Unit) {

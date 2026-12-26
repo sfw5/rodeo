@@ -239,6 +239,36 @@ process_gradle_zip() {
   if [ -n "${ANDROID_SDK_ROOT:-}" ] && [ ! -f "$src_root/local.properties" ]; then
     printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > "$src_root/local.properties"
   fi
+  local good_fw=""
+  for fw in "${ANDROID_SDK_ROOT:-}"/platforms/android-*/framework.aidl; do
+    if [ -s "$fw" ]; then good_fw="$fw"; break; fi
+  done
+  if [ -n "$good_fw" ]; then
+    for pdir in "${ANDROID_SDK_ROOT:-}"/platforms/android-*; do
+      [ -d "$pdir" ] || continue
+      [ -s "$pdir/framework.aidl" ] || cp -f "$good_fw" "$pdir/framework.aidl" 2>/dev/null || true
+    done
+  fi
+  if [ -d "${ANDROID_SDK_ROOT:-}/build-tools" ]; then
+    local working_native="" sys_aidl=""
+    sys_aidl="$(command -v aidl 2>/dev/null || true)"
+    [ -z "$sys_aidl" ] && [ -x "${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl" ] && sys_aidl="${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl"
+    for bt_dir in "${ANDROID_SDK_ROOT}"/build-tools/*; do
+      [ -d "$bt_dir" ] || continue
+      local aidl_bin="$bt_dir/aidl" orig_bin="$bt_dir/aidl.aw.orig"
+      if [ -f "$HOME/.archivewatcher/aw_aidl/AwAidl.class" ] && [ ! -e "$orig_bin" ]; then
+        if [ -x "$aidl_bin" ] && ! "$aidl_bin" --help >/dev/null 2>&1; then
+          mv -f "$aidl_bin" "$orig_bin" 2>/dev/null || true
+          if [ -n "$sys_aidl" ] && "$sys_aidl" --help >/dev/null 2>&1; then
+            printf '#!/usr/bin/env sh\nexec "%s" "$@"\n' "$sys_aidl" > "$aidl_bin"
+          elif command -v java >/dev/null 2>&1; then
+            printf '#!/usr/bin/env sh\n# AwAidl compat wrapper\nexec "%s" -cp "%s" AwAidl "$@"\n' "$(command -v java)" "$HOME/.archivewatcher/aw_aidl" > "$aidl_bin"
+          fi
+          chmod +x "$aidl_bin" 2>/dev/null || true
+        fi
+      fi
+    done
+  fi
 
   local aapt_arg=""
   [ -n "$AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN"
