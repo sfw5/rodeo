@@ -420,8 +420,8 @@ class WidgetSyncService : Service() {
             val statusText = liveStatus.detail.ifBlank { "Building $projectName in Termux…" }
             if (statusText != lastReportedStatus) {
               lastReportedStatus = statusText
-              updateForegroundNotification("$projectName · $statusText")
               TermuxApkBuilder.updateJobStatus(applicationContext, jobId, projectName, statusText)
+              updateForegroundNotification("$projectName · $statusText")
               TermuxApkBuilder.emitStatusEvent(
                 TermuxStatusEvent.Progress(
                   jobId = jobId,

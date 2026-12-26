@@ -12,6 +12,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -3511,6 +3512,372 @@ class ZipExtractionEngineTest {
     com.example.widget.BuildActivityStore.clear(context)
     assertTrue(com.example.widget.BuildActivityStore.load(context).isEmpty())
     com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+  }
+
+  @Test
+  fun `xx and custom-launcher version floors and gradle bumping increment cleanly across builds`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+
+    // 1. custom-launcher registered as CATEGORY_HOME only (no CATEGORY_LAUNCHER)
+    val launcherPkg = "com.sfw5.customlauncher"
+    val launcherInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = launcherPkg
+        versionName = "1.0.1"
+        longVersionCode = 140_000_000L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = launcherPkg
+            nonLocalizedLabel = "Custom Launcher"
+          }
+      }
+    shadowPm.installPackage(launcherInfo)
+    val homeComponent = android.content.ComponentName(launcherPkg, "$launcherPkg.HomeActivity")
+    val homeIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).addCategory(android.content.Intent.CATEGORY_HOME)
+    shadowPm.addActivityIfNotPresent(homeComponent)
+    shadowPm.addIntentFilterForActivity(
+      homeComponent,
+      android.content.IntentFilter(android.content.Intent.ACTION_MAIN).apply {
+        addCategory(android.content.Intent.CATEGORY_HOME)
+      },
+    )
+    assertTrue(
+      "Expected HOME query to resolve custom-launcher",
+      context.packageManager.queryIntentActivities(homeIntent, 0).any { it.activityInfo?.packageName == launcherPkg },
+    )
+
+    // 2. sfw5/xx recorded in KEY_INSTALLED_RUNS (even without launcher/home intent)
+    val xxPkg = "com.sfw5.xx"
+    val xxInfo =
+      android.content.pm.PackageInfo().apply {
+        packageName = xxPkg
+        versionName = "1.5.2"
+        longVersionCode = 150_000_000L
+        applicationInfo =
+          android.content.pm.ApplicationInfo().apply {
+            packageName = xxPkg
+            nonLocalizedLabel = "XX"
+          }
+      }
+    shadowPm.installPackage(xxInfo)
+    val installedRunsJson =
+      org.json.JSONObject().apply {
+        put("sfw5/xx", org.json.JSONObject().put("packageName", xxPkg).put("versionCode", 150_000_000L))
+      }
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE)
+      .edit()
+      .putString("installed_runs_json", installedRunsJson.toString())
+      .commit()
+
+    val floors = com.example.engine.TermuxApkBuilder.collectInstalledVersionFloors(context)
+    assertEquals("Expected HOME custom-launcher floor", 140_000_000L, floors[launcherPkg])
+    assertEquals("Expected recorded xx floor", 150_000_000L, floors[xxPkg])
+
+    // 3. Test Termux asset scripts syntax and version bumping markers
+    val watchScript = File("src/main/assets/termux-watch-downloads.sh")
+    val buildScript = File("src/main/assets/termux-build-apk.sh")
+    listOf(watchScript, buildScript).forEach { f ->
+      assertTrue("Missing asset script ${f.path}", f.exists())
+      val content = f.readText()
+      assertTrue("${f.name} must write aw_version.init.gradle", content.contains("aw_version.init.gradle"))
+      assertTrue("${f.name} must override productFlavors", content.contains("productFlavors"))
+      val chk = ProcessBuilder("bash", "-n", f.absolutePath).start()
+      val err = chk.errorStream.bufferedReader().readText()
+      assertEquals("bash -n failed for ${f.name}: $err", 0, chk.waitFor())
+    }
+
+    // 4. Real bash bump_project_version test for custom-launcher (underscore versionCode) and xx (function-call DSL)
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/xx.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = context.packageName,
+        projectSlug = "xx",
+        installedVersionFloors = floors,
+      )
+    val fnStart = singleCmd.indexOf("bump_project_version() {")
+    val fnEnd = singleCmd.indexOf("\n      sync_keystore", fnStart).takeIf { it > fnStart }
+      ?: singleCmd.indexOf("\n      }\n", fnStart) + 9
+    val bumpFn = singleCmd.substring(fnStart, fnEnd)
+
+    val tempDir = kotlin.io.path.createTempDirectory("aw_xx_launcher_ver_test").toFile()
+    try {
+      val fakeHome = File(tempDir, "home").apply { mkdirs() }
+      File(fakeHome, ".archivewatcher").mkdirs()
+
+      val launcherProj = File(tempDir, "custom-launcher/app").apply { mkdirs() }
+      val launcherGradle = File(launcherProj, "build.gradle.kts")
+      launcherGradle.writeText(
+        """
+        android {
+          defaultConfig {
+            applicationId = "$launcherPkg"
+            versionCode = 1_000
+            versionName = "1.0.1"
+          }
+        }
+        """.trimIndent(),
+      )
+
+      val xxProj = File(tempDir, "xx/app").apply { mkdirs() }
+      val xxGradle = File(xxProj, "build.gradle.kts")
+      xxGradle.writeText(
+        """
+        android {
+          defaultConfig {
+            applicationId("$xxPkg")
+            versionCode(10)
+            versionName("1.5.0")
+          }
+        }
+        """.trimIndent(),
+      )
+
+      val script = File(tempDir, "run_test.sh")
+      val floorsBlob = "$launcherPkg=140000000\n$xxPkg=150000000"
+      script.writeText(
+        """
+        #!/usr/bin/env bash
+        set -e
+        export HOME="${fakeHome.absolutePath}"
+        $bumpFn
+        FLOORS='$floorsBlob'
+        bump_project_version "${launcherProj.parentFile!!.absolutePath}" "custom-launcher" 0 "${'$'}FLOORS"
+        printf 'CL1|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        bump_project_version "${launcherProj.parentFile!!.absolutePath}" "custom-launcher" 0 "${'$'}FLOORS"
+        printf 'CL2|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        bump_project_version "${xxProj.parentFile!!.absolutePath}" "xx" 0 "${'$'}FLOORS"
+        printf 'XX1|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        bump_project_version "${xxProj.parentFile!!.absolutePath}" "xx" 0 "${'$'}FLOORS"
+        printf 'XX2|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        """.trimIndent(),
+      )
+      val proc = ProcessBuilder("bash", script.absolutePath).start()
+      val stdout = proc.inputStream.bufferedReader().readText()
+      val stderr = proc.errorStream.bufferedReader().readText()
+      assertEquals("bash test failed: $stderr", 0, proc.waitFor())
+
+      val cl1 = stdout.lines().first { it.startsWith("CL1|") }.split("|")
+      val cl2 = stdout.lines().first { it.startsWith("CL2|") }.split("|")
+      val xx1 = stdout.lines().first { it.startsWith("XX1|") }.split("|")
+      val xx2 = stdout.lines().first { it.startsWith("XX2|") }.split("|")
+
+      assertTrue("custom-launcher CL1 must exceed floor 140000000, got ${cl1[1]}", cl1[1].toLong() >= 140_000_001L)
+      assertTrue("custom-launcher CL2 must strictly increment (${cl1[1]} -> ${cl2[1]})", cl2[1].toLong() > cl1[1].toLong())
+      assertTrue("custom-launcher versionName must change (${cl1[2]} vs ${cl2[2]})", cl1[2] != cl2[2])
+
+      val rewrittenLauncher = launcherGradle.readText()
+      assertFalse("Underscore versionCode sed must not leave trailing _000:\n$rewrittenLauncher", rewrittenLauncher.contains("_000"))
+      assertTrue("Expected rewritten custom-launcher versionCode = ${cl2[1]}:\n$rewrittenLauncher", rewrittenLauncher.contains("versionCode = ${cl2[1]}"))
+
+      assertTrue("xx XX1 must exceed floor 150000000, got ${xx1[1]}", xx1[1].toLong() >= 150_000_001L)
+      assertTrue("xx XX2 must strictly increment (${xx1[1]} -> ${xx2[1]})", xx2[1].toLong() > xx1[1].toLong())
+      assertTrue("xx versionName must change (${xx1[2]} vs ${xx2[2]})", xx1[2] != xx2[2])
+      val rewrittenXx = xxGradle.readText()
+      assertTrue("Expected rewritten xx versionCode(${xx2[1]}):\n$rewrittenXx", rewrittenXx.contains("versionCode(${xx2[1]})"))
+      assertTrue("Expected rewritten xx versionName(\"${xx2[2]}\"):\n$rewrittenXx", rewrittenXx.contains("versionName(\"${xx2[2]}\")"))
+
+      val initGradle = File(fakeHome, ".archivewatcher/aw_version.init.gradle").readText()
+      assertTrue("Init script must include productFlavors override", initGradle.contains("productFlavors"))
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `installAllQueue includes staged and ready builds puts self last and advances through every item`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val apkA = File(context.cacheDir, "queue_a.apk").apply { writeText("apk-a") }
+    val apkB = File(context.cacheDir, "queue_b.apk").apply { writeText("apk-b") }
+    val apkSelf = File(context.cacheDir, "queue_self.apk").apply { writeText("apk-self") }
+    try {
+      val snapshot =
+        com.example.widget.WidgetSnapshot(
+          repos =
+            listOf(
+              RepoWidgetItem(
+                repoSlug = "sfw5/rodeo",
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = apkSelf.absolutePath,
+                apkPackageName = context.packageName,
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/app-a",
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = apkA.absolutePath,
+                apkPackageName = "com.example.appa",
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/app-a", // duplicate slug should be ignored
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = apkA.absolutePath,
+                apkPackageName = "com.example.appa",
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/app-b",
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = apkB.absolutePath,
+                apkPackageName = "com.example.appb",
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/app-ready",
+                stage = WidgetRepoStage.READY,
+                downloadUrl = "https://example.com/ready.zip",
+                apkPackageName = "com.example.appready",
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/installed",
+                stage = WidgetRepoStage.INSTALLED,
+                isInstalledOnDevice = true,
+                apkPackageName = "com.example.installed",
+              ),
+              RepoWidgetItem(
+                repoSlug = "sfw5/missing-apk",
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = File(context.cacheDir, "does_not_exist.apk").absolutePath,
+                apkPackageName = "com.example.missing",
+              ),
+            ),
+        )
+
+      val queue =
+        com.example.ui.buildInstallAllQueue(
+          snapshot = snapshot,
+          trackedRepos = listOf("sfw5/rodeo", "sfw5/app-a", "sfw5/app-b", "sfw5/app-ready", "sfw5/installed", "sfw5/missing-apk"),
+          selfPackageName = context.packageName,
+        )
+      assertEquals(
+        listOf("sfw5/app-a", "sfw5/app-b", "sfw5/app-ready", "sfw5/rodeo"),
+        queue.map { it.repoSlug },
+      )
+      assertTrue(queue[2].needsDownload)
+      assertTrue(queue.last().isSelfUpdate)
+
+      val coord = com.example.ui.InstallAllQueueCoordinator()
+      assertEquals(4, coord.start(queue))
+
+      val (first, s1) = coord.next()
+      assertEquals("sfw5/app-a", first?.repoSlug)
+      assertEquals(null, s1)
+      assertEquals(3, coord.remainingAfterActive())
+      coord.markAwaitingResult("com.example.appa")
+      assertTrue(coord.matchesActive("sfw5/app-a", "com.example.appa"))
+      coord.recordActiveSucceeded()
+
+      val (second, _) = coord.next()
+      assertEquals("sfw5/app-b", second?.repoSlug)
+      coord.markAwaitingResult("com.example.appb")
+      coord.recordActiveFailedOrSkipped()
+
+      val (third, _) = coord.next()
+      assertEquals("sfw5/app-ready", third?.repoSlug)
+      coord.markAwaitingResult("com.example.appready")
+      coord.recordActiveSucceeded()
+
+      val (fourth, _) = coord.next()
+      assertEquals("sfw5/rodeo", fourth?.repoSlug)
+      coord.markAwaitingResult(context.packageName)
+      coord.recordActiveSucceeded()
+
+      val (doneItem, summary) = coord.next()
+      assertEquals(null, doneItem)
+      assertNotNull(summary)
+      assertEquals(4, summary!!.total)
+      assertEquals(3, summary.succeeded)
+      assertEquals(1, summary.failedOrSkipped)
+    } finally {
+      apkA.delete()
+      apkB.delete()
+      apkSelf.delete()
+    }
+  }
+
+  @Test
+  fun `notifyInstalledFallback emits PackageInstalled event`() = runTest {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val pkg = "com.example.fallback.test"
+    val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+    shadowPm.installPackage(
+      android.content.pm.PackageInfo().apply {
+        packageName = pkg
+        versionName = "2.0.1"
+        longVersionCode = 200L
+      },
+    )
+    var received: com.example.widget.AssistantEvent.PackageInstalled? = null
+    val collector =
+      backgroundScope.launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+        WidgetSyncEngine.events.collect { ev ->
+          if (ev is com.example.widget.AssistantEvent.PackageInstalled && ev.packageName == pkg) {
+            received = ev
+          }
+        }
+      }
+    try {
+      WidgetSyncEngine.notifyInstalledFallback(context, pkg, "sfw5/fallback-app")
+      assertNotNull("Expected PackageInstalled event from notifyInstalledFallback", received)
+      assertEquals("sfw5/fallback-app", received!!.repoSlug)
+      assertEquals(200L, received!!.versionCode)
+    } finally {
+      collector.cancel()
+    }
+  }
+
+  @Test
+  fun `building and active notifications deduplicate to single current building notification`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val app = context as android.app.Application
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    WidgetSyncEngine.saveNotificationsEnabled(context, true)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    // 1. Idle sync notification should NOT say "GitHub Assistant Active"
+    WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = emptyList()))
+    val idleNotif = com.example.widget.WidgetNotificationHelper.buildSyncNotification(context, "Watching", isMonitorMode = true)
+    val idleTitle = idleNotif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty()
+    assertFalse("Idle notification must not show duplicate 'Active' title: $idleTitle", idleTitle.contains("Active"))
+
+    // 2. Active build makes sync notification render the current Building notification directly
+    WidgetSyncEngine.saveSnapshot(
+      context,
+      com.example.widget.WidgetSnapshot(
+        repos =
+          listOf(
+            RepoWidgetItem(
+              repoSlug = "sfw5/xx",
+              runNumber = 12,
+              stage = WidgetRepoStage.BUILDING,
+              progressPercent = 40,
+            ),
+          ),
+      ),
+    )
+    val buildingSync = com.example.widget.WidgetNotificationHelper.buildSyncNotification(context, "1 active", isMonitorMode = true)
+    notifMgr.notify(com.example.widget.WidgetNotificationHelper.SYNC_NOTIF_ID, buildingSync)
+    val buildingTitle = buildingSync.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty()
+    assertTrue("Expected Building notification title, got: $buildingTitle", buildingTitle.contains("Build Started") && buildingTitle.contains("sfw5/xx"))
+    assertTrue(buildingSync.extras.getBoolean(com.example.widget.WidgetNotificationHelper.EXTRA_IS_BUILDING_NOTIF, false))
+
+    // 3. New build started updates the SAME single notification slot and suppresses badge duplicate
+    com.example.widget.WidgetNotificationHelper.showBuildStartedNotification(
+      context = context,
+      titleLabel = "sfw5/custom-launcher",
+      detail = "Run #15",
+      runNumber = 15,
+    )
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+    val active = shadowNotifMgr.allNotifications
+    assertEquals("Expected only one current Building notification, found ${active.size}", 1, active.size)
+    val latestTitle = active.first().extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty()
+    assertTrue("Expected latest build custom-launcher, got: $latestTitle", latestTitle.contains("sfw5/custom-launcher"))
+    assertEquals(null, shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
   }
 }
 

@@ -986,6 +986,20 @@ object WidgetSyncEngine {
     )
   }
 
+  internal fun loadInstalledRunPackageNames(context: Context): Set<String> {
+    val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val root = runCatching { JSONObject(prefs.getString(KEY_INSTALLED_RUNS, "{}") ?: "{}") }.getOrDefault(JSONObject())
+    val out = LinkedHashSet<String>()
+    val keys = root.keys()
+    while (keys.hasNext()) {
+      val k = keys.next()
+      val pkg = root.optJSONObject(k)?.optString("packageName").orEmpty().trim()
+      if (pkg.isNotBlank()) out.add(pkg)
+    }
+    return out
+  }
+
   internal fun resolvePackageHintForRepo(
     context: Context,
     repoSlug: String,
@@ -1078,19 +1092,28 @@ object WidgetSyncEngine {
   private fun discoverInstalledLauncherPackageForRepo(context: Context, repoSlug: String): String {
     return runCatching {
       val pm = context.packageManager
-      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-      val resolveInfos =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
-        } else {
-          @Suppress("DEPRECATION")
-          pm.queryIntentActivities(intent, 0)
-        }
+      val categories =
+        listOf(
+          Intent.CATEGORY_LAUNCHER,
+          Intent.CATEGORY_HOME,
+          Intent.CATEGORY_INFO,
+          Intent.CATEGORY_DEFAULT,
+        )
       val candidates =
-        resolveInfos.mapNotNull { ri ->
-          val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-          val label = runCatching { ri.loadLabel(pm)?.toString().orEmpty() }.getOrDefault("")
-          pkg to label
+        categories.flatMap { category ->
+          val intent = Intent(Intent.ACTION_MAIN).addCategory(category)
+          val resolveInfos =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+              @Suppress("DEPRECATION")
+              pm.queryIntentActivities(intent, 0)
+            }
+          resolveInfos.mapNotNull { ri ->
+            val pkg = ri.activityInfo?.packageName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val label = runCatching { ri.loadLabel(pm)?.toString().orEmpty() }.getOrDefault("")
+            pkg to label
+          }
         }.distinctBy { it.first }
       matchPackageFromCandidates(repoSlug, candidates)
     }.getOrDefault("")
@@ -1829,6 +1852,15 @@ object WidgetSyncEngine {
     ) {
       WidgetNotificationHelper.showInstalledNotification(appCtx, cleanPkg, label, installedAt)
     }
+    _events.tryEmit(
+      AssistantEvent.PackageInstalled(
+        repoSlug = label,
+        packageName = cleanPkg,
+        versionName = installed?.versionName.orEmpty(),
+        versionCode = installed?.versionCode ?: 0L,
+        isUpdate = true,
+      ),
+    )
   }
 
   fun notifyInstallFailure(repoSlug: String, message: String) {

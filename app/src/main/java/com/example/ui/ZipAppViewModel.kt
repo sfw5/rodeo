@@ -88,6 +88,7 @@ data class ZipUiState(
   val lastExportScanStatus: String? = null,
   val isExtractingPickedZip: Boolean = false,
   val isInstallingAll: Boolean = false,
+  val installAllRemainingCount: Int = 0,
   val lastInstallConfirmation: InstallConfirmation? = null,
   val activeBuildStartedBanner: BuildActivityEntry? = null,
   val buildActivities: List<BuildActivityEntry> = emptyList(),
@@ -95,6 +96,201 @@ data class ZipUiState(
   val installedViaDialog: InstalledViaDialogState? = null,
   val pendingSignatureMismatch: PendingSignatureMismatchState? = null,
 )
+
+internal data class QueuedInstallItem(
+  val repoSlug: String,
+  val stagedApkPath: String = "",
+  val downloadUrl: String = "",
+  val packageName: String = "",
+  val isSelfUpdate: Boolean = false,
+) {
+  val needsDownload: Boolean get() = stagedApkPath.isBlank() && downloadUrl.isNotBlank()
+}
+
+internal fun buildInstallAllQueue(
+  snapshot: WidgetSnapshot,
+  trackedRepos: List<String>,
+  selfPackageName: String,
+  fileExists: (String) -> Boolean = { path ->
+    val f = File(path)
+    f.exists() && f.isFile
+  },
+): List<QueuedInstallItem> {
+  val trackedSet = trackedRepos.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+  val candidateRepos =
+    if (trackedSet.isNotEmpty()) {
+      val bySlug = snapshot.repos.associateBy { it.repoSlug.lowercase() }
+      trackedRepos.mapNotNull { slug -> bySlug[slug.trim().lowercase()] }
+    } else {
+      snapshot.repos
+    }
+
+  val seenSlugs = mutableSetOf<String>()
+  val seenApkPaths = mutableSetOf<String>()
+  val stagedNormal = mutableListOf<QueuedInstallItem>()
+  val readyNormal = mutableListOf<QueuedInstallItem>()
+  val selfItems = mutableListOf<QueuedInstallItem>()
+
+  candidateRepos.forEach { repo ->
+    if (repo.isEffectivelyInstalled) return@forEach
+    val slugKey = repo.repoSlug.trim().lowercase()
+    if (slugKey.isNotBlank() && slugKey in seenSlugs) return@forEach
+
+    val hasValidStaged =
+      repo.stage == WidgetRepoStage.STAGED &&
+        repo.stagedApkPath.isNotBlank() &&
+        fileExists(repo.stagedApkPath)
+    val hasDownloadableReady =
+      repo.stage == WidgetRepoStage.READY && repo.downloadUrl.isNotBlank()
+    if (!hasValidStaged && !hasDownloadableReady) return@forEach
+
+    val canonicalApk =
+      if (hasValidStaged) {
+        runCatching { File(repo.stagedApkPath).canonicalPath }.getOrDefault(repo.stagedApkPath)
+      } else {
+        ""
+      }
+    if (canonicalApk.isNotBlank() && !seenApkPaths.add(canonicalApk)) return@forEach
+    if (slugKey.isNotBlank()) seenSlugs.add(slugKey)
+
+    val isSelf =
+      selfPackageName.isNotBlank() &&
+        repo.apkPackageName.equals(selfPackageName, ignoreCase = true)
+    val entry =
+      QueuedInstallItem(
+        repoSlug = repo.repoSlug,
+        stagedApkPath = if (hasValidStaged) repo.stagedApkPath else "",
+        downloadUrl = if (!hasValidStaged) repo.downloadUrl else "",
+        packageName = repo.apkPackageName,
+        isSelfUpdate = isSelf,
+      )
+    when {
+      isSelf -> selfItems.add(entry)
+      hasValidStaged -> stagedNormal.add(entry)
+      else -> readyNormal.add(entry)
+    }
+  }
+
+  return stagedNormal + readyNormal + selfItems
+}
+
+internal data class InstallAllSummary(
+  val total: Int,
+  val succeeded: Int,
+  val failedOrSkipped: Int,
+)
+
+internal class InstallAllQueueCoordinator {
+  private val lock = Any()
+  private val queue = ArrayDeque<QueuedInstallItem>()
+  private var activeItem: QueuedInstallItem? = null
+  private var awaitingResult: Boolean = false
+  private var expectedPackageName: String = ""
+  private var totalCount: Int = 0
+  private var succeededCount: Int = 0
+  private var failedCount: Int = 0
+
+  fun start(items: List<QueuedInstallItem>): Int =
+    synchronized(lock) {
+      queue.clear()
+      queue.addAll(items)
+      activeItem = null
+      awaitingResult = false
+      expectedPackageName = ""
+      totalCount = items.size
+      succeededCount = 0
+      failedCount = 0
+      items.size
+    }
+
+  fun next(): Pair<QueuedInstallItem?, InstallAllSummary?> =
+    synchronized(lock) {
+      if (queue.isEmpty()) {
+        val summary =
+          if (totalCount > 0) {
+            InstallAllSummary(totalCount, succeededCount, failedCount)
+          } else {
+            null
+          }
+        resetLocked()
+        return null to summary
+      }
+      val item = queue.removeFirst()
+      activeItem = item
+      awaitingResult = false
+      expectedPackageName = item.packageName
+      item to null
+    }
+
+  fun markAwaitingResult(packageName: String = "") =
+    synchronized(lock) {
+      if (activeItem != null) {
+        awaitingResult = true
+        if (packageName.isNotBlank()) expectedPackageName = packageName
+      }
+    }
+
+  fun currentItem(): QueuedInstallItem? = synchronized(lock) { activeItem }
+
+  fun isActive(): Boolean = synchronized(lock) { activeItem != null || queue.isNotEmpty() }
+
+  fun remainingAfterActive(): Int = synchronized(lock) { queue.size }
+
+  fun remainingIncludingActive(): Int =
+    synchronized(lock) { queue.size + if (activeItem != null) 1 else 0 }
+
+  fun completedIndex(): Int = synchronized(lock) { succeededCount + failedCount + if (activeItem != null) 1 else 0 }
+
+  fun total(): Int = synchronized(lock) { totalCount }
+
+  fun matchesActive(repoSlug: String, packageName: String = "", requireAwaiting: Boolean = true): Boolean =
+    synchronized(lock) {
+      val current = activeItem ?: return false
+      if (requireAwaiting && !awaitingResult) return false
+      val slugMatch =
+        repoSlug.isNotBlank() &&
+          (current.repoSlug.equals(repoSlug, ignoreCase = true) ||
+            (current.stagedApkPath.isNotBlank() &&
+              File(current.stagedApkPath).name.equals(repoSlug, ignoreCase = true)))
+      val pkgMatch =
+        packageName.isNotBlank() &&
+          (expectedPackageName.equals(packageName, ignoreCase = true) ||
+            current.packageName.equals(packageName, ignoreCase = true))
+      slugMatch || pkgMatch || (requireAwaiting && awaitingResult)
+    }
+
+  fun recordActiveSucceeded() =
+    synchronized(lock) {
+      if (activeItem != null) {
+        succeededCount++
+        activeItem = null
+        awaitingResult = false
+        expectedPackageName = ""
+      }
+    }
+
+  fun recordActiveFailedOrSkipped() =
+    synchronized(lock) {
+      if (activeItem != null) {
+        failedCount++
+        activeItem = null
+        awaitingResult = false
+        expectedPackageName = ""
+      }
+    }
+
+  fun clear() = synchronized(lock) { resetLocked() }
+
+  private fun resetLocked() {
+    queue.clear()
+    activeItem = null
+    awaitingResult = false
+    expectedPackageName = ""
+    totalCount = 0
+    succeededCount = 0
+    failedCount = 0
+  }
+}
 
 class ZipAppViewModel(application: Application) : AndroidViewModel(application) {
   private val appCtx = application.applicationContext
@@ -121,6 +317,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private var widgetEventJob: Job? = null
   private var buildActivityJob: Job? = null
   private val activeSyncCount = AtomicInteger(0)
+  private val installAllCoordinator = InstallAllQueueCoordinator()
   @Volatile private var lastAutoSyncAtMs: Long = 0L
 
   init {
@@ -308,21 +505,157 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun installAllReadyBuilds() {
+    if (installAllCoordinator.isActive()) return
     viewModelScope.launch(Dispatchers.IO) {
-      _uiState.update { it.copy(isInstallingAll = true) }
-      val snapshot = _uiState.value.widgetSnapshot
-      val readyFiles = mutableListOf<File>()
-      snapshot.repos.forEach { r ->
-        if (!r.isEffectivelyInstalled && r.stage == WidgetRepoStage.STAGED && r.stagedApkPath.isNotBlank()) {
-          val f = File(r.stagedApkPath)
-          if (f.exists() && f.isFile) readyFiles.add(f)
+      val uiSnap = _uiState.value.widgetSnapshot
+      val persistedSnap = WidgetSyncEngine.loadSnapshot(appCtx)
+      val snapshot =
+        when {
+          uiSnap.repos.isNotEmpty() && persistedSnap.repos.isNotEmpty() ->
+            if (persistedSnap.updatedAt > uiSnap.updatedAt) persistedSnap else uiSnap
+          uiSnap.repos.isNotEmpty() -> uiSnap
+          else -> persistedSnap
         }
+      val trackedRepos = _uiState.value.widgetConfig.trackedRepos.ifEmpty {
+        WidgetSyncEngine.loadConfig(appCtx).trackedRepos
       }
-      _uiState.update { it.copy(isInstallingAll = false) }
-      if (readyFiles.isNotEmpty()) {
-        installApkFile(readyFiles.first())
-      } else {
-        emitMessage("No staged APKs ready to install")
+      val queueItems =
+        buildInstallAllQueue(
+          snapshot = snapshot,
+          trackedRepos = trackedRepos,
+          selfPackageName = appCtx.packageName,
+        )
+      if (queueItems.isEmpty()) {
+        _uiState.update { it.copy(isInstallingAll = false, installAllRemainingCount = 0) }
+        emitMessage("No builds ready to install")
+        return@launch
+      }
+      val total = installAllCoordinator.start(queueItems)
+      _uiState.update { it.copy(isInstallingAll = true, installAllRemainingCount = total) }
+      emitMessage("Installing $total build(s)…")
+      advanceInstallAllQueue()
+    }
+  }
+
+  private fun advanceInstallAllQueue() {
+    viewModelScope.launch(Dispatchers.IO) {
+      while (true) {
+        val (item, summary) = installAllCoordinator.next()
+        if (item == null) {
+          _uiState.update { it.copy(isInstallingAll = false, installAllRemainingCount = 0) }
+          reloadState()
+          if (summary != null) {
+            val msg =
+              if (summary.failedOrSkipped > 0) {
+                "Install All done: ${summary.succeeded} installed, ${summary.failedOrSkipped} skipped/failed"
+              } else {
+                "Install All finished: ${summary.succeeded} installed"
+              }
+            emitMessage(msg)
+          }
+          return@launch
+        }
+
+        val remainingIncluding = installAllCoordinator.remainingIncludingActive()
+        val remainingAfter = installAllCoordinator.remainingAfterActive()
+        val position = installAllCoordinator.completedIndex()
+        val total = installAllCoordinator.total()
+        _uiState.update {
+          it.copy(isInstallingAll = true, installAllRemainingCount = remainingIncluding)
+        }
+
+        var apkFile: File? =
+          item.stagedApkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+        var installSource = InstallSource.UNKNOWN
+
+        if (apkFile == null && item.needsDownload) {
+          emitMessage("Downloading ${item.repoSlug} ($position/$total)…")
+          val downloaded =
+            WidgetSyncEngine.downloadAndExtractRepo(
+              appCtx,
+              item.repoSlug,
+              triggerAutoInstall = false,
+            )
+          val path = downloaded?.stagedApkPath.orEmpty()
+          apkFile = path.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
+          installSource = InstallSource.GITHUB
+          reloadState()
+          if (apkFile == null) {
+            emitMessage("Skipped ${item.repoSlug}: download failed")
+            installAllCoordinator.recordActiveFailedOrSkipped()
+            continue
+          }
+        }
+
+        if (apkFile == null) {
+          emitMessage("Skipped ${item.repoSlug}: APK file missing")
+          installAllCoordinator.recordActiveFailedOrSkipped()
+          continue
+        }
+
+        val (resolvedLabel, resolvedSource) =
+          resolveRepoLabelAndSource(apkFile, item.repoSlug, installSource)
+        val compat = ApkPackageInstaller.checkInstallCompatibility(appCtx, apkFile)
+        if (compat is InstallCompatibility.SignatureMismatch) {
+          installAllCoordinator.markAwaitingResult(compat.packageName)
+          _uiState.update {
+            it.copy(
+              pendingSignatureMismatch = PendingSignatureMismatchState(
+                repoSlug = resolvedLabel,
+                packageName = compat.packageName,
+                variantSwitchTarget = null,
+                installedCertPrefix = compat.installedCertPrefix,
+                apkCertPrefix = compat.apkCertPrefix,
+                previousSeenApkCertPrefix = "",
+                previousAttemptFailed = false,
+                apkFile = apkFile,
+                displayLabel = resolvedLabel,
+              ),
+            )
+          }
+          return@launch
+        }
+        if (compat is InstallCompatibility.VersionDowngrade) {
+          emitMessage("Skipped $resolvedLabel: ${compat.message}")
+          installAllCoordinator.recordActiveFailedOrSkipped()
+          continue
+        }
+
+        val info = ApkPackageInstaller.inspectInstallConfirmation(appCtx, apkFile, resolvedLabel)
+        if (info.packageName.isNotBlank()) {
+          installAllCoordinator.markAwaitingResult(info.packageName)
+        }
+        if (_uiState.value.widgetConfig.confirmBeforeInstall) {
+          installAllCoordinator.markAwaitingResult(info.packageName)
+          _uiState.update {
+            it.copy(
+              pendingInstallConfirmation = PendingInstallConfirmationState(
+                info = info,
+                queuedRemainingCount = remainingAfter,
+                installSource = resolvedSource,
+              ),
+            )
+          }
+          return@launch
+        }
+
+        emitMessage("Installing $resolvedLabel ($position/$total)…")
+        val launchedOk =
+          executeInstallInternal(
+            file = apkFile,
+            displayLabel = info.displayLabel,
+            installSource = resolvedSource,
+            isReinstall = info.isUpdate,
+            fromInstallAllQueue = true,
+            expectedPackageName = info.packageName,
+          )
+        if (launchedOk) {
+          return@launch
+        }
+        // If PermissionRequired cancelled the queue, exit cleanly instead of continuing.
+        if (!installAllCoordinator.isActive()) {
+          return@launch
+        }
       }
     }
   }
@@ -402,49 +735,90 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     displayLabel: String,
     installSource: InstallSource = InstallSource.UNKNOWN,
     isReinstall: Boolean = false,
+    fromInstallAllQueue: Boolean = false,
+    expectedPackageName: String = "",
   ) {
     viewModelScope.launch(Dispatchers.IO) {
-      val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, displayLabel, installSource)
-      WidgetSyncEngine.recordPendingInstall(
-        context = appCtx,
-        apkFile = file,
-        isReinstall = isReinstall,
-        installSource = resolvedSource,
-      )
-      val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, resolvedLabel)
-      when (res) {
-        is InstallLaunchResult.Launched -> {
-          emitMessage("Launching installer for $resolvedLabel")
+      val launched =
+        executeInstallInternal(
+          file = file,
+          displayLabel = displayLabel,
+          installSource = installSource,
+          isReinstall = isReinstall,
+          fromInstallAllQueue = fromInstallAllQueue,
+          expectedPackageName = expectedPackageName,
+        )
+      if (!launched && fromInstallAllQueue && installAllCoordinator.isActive()) {
+        advanceInstallAllQueue()
+      }
+    }
+  }
+
+  private suspend fun executeInstallInternal(
+    file: File,
+    displayLabel: String,
+    installSource: InstallSource = InstallSource.UNKNOWN,
+    isReinstall: Boolean = false,
+    fromInstallAllQueue: Boolean = false,
+    expectedPackageName: String = "",
+  ): Boolean {
+    val (resolvedLabel, resolvedSource) = resolveRepoLabelAndSource(file, displayLabel, installSource)
+    if (fromInstallAllQueue) {
+      installAllCoordinator.markAwaitingResult(expectedPackageName)
+    }
+    WidgetSyncEngine.recordPendingInstall(
+      context = appCtx,
+      apkFile = file,
+      isReinstall = isReinstall,
+      installSource = resolvedSource,
+    )
+    val res = ApkPackageInstaller.launchPackageInstaller(appCtx, file, resolvedLabel)
+    return when (res) {
+      is InstallLaunchResult.Launched -> {
+        emitMessage("Launching installer for $resolvedLabel")
+        true
+      }
+      is InstallLaunchResult.PermissionRequired -> {
+        WidgetSyncEngine.clearPendingInstall(appCtx)
+        if (fromInstallAllQueue || installAllCoordinator.isActive()) {
+          installAllCoordinator.clear()
+          _uiState.update { it.copy(isInstallingAll = false, installAllRemainingCount = 0) }
         }
-        is InstallLaunchResult.PermissionRequired -> {
-          WidgetSyncEngine.clearPendingInstall(appCtx)
-          emitMessage("Permission required — please enable 'Install unknown apps'")
-          withContext(Dispatchers.Main) {
-            openInstallPermissionSettings()
-          }
+        emitMessage("Permission required — please enable 'Install unknown apps'")
+        withContext(Dispatchers.Main) {
+          openInstallPermissionSettings()
         }
-        is InstallLaunchResult.SignatureMismatch -> {
-          WidgetSyncEngine.clearPendingInstall(appCtx)
-          _uiState.update {
-            it.copy(
-              pendingSignatureMismatch = PendingSignatureMismatchState(
-                repoSlug = resolvedLabel,
-                packageName = res.packageName,
-                variantSwitchTarget = null,
-                installedCertPrefix = res.installedCertPrefix,
-                apkCertPrefix = res.apkCertPrefix,
-                previousSeenApkCertPrefix = "",
-                previousAttemptFailed = false,
-                apkFile = file,
-                displayLabel = resolvedLabel,
-              ),
-            )
-          }
+        false
+      }
+      is InstallLaunchResult.SignatureMismatch -> {
+        WidgetSyncEngine.clearPendingInstall(appCtx)
+        if (fromInstallAllQueue) {
+          installAllCoordinator.markAwaitingResult(res.packageName)
         }
-        is InstallLaunchResult.Error -> {
-          WidgetSyncEngine.clearPendingInstall(appCtx)
-          emitMessage("Install error: ${res.message}")
+        _uiState.update {
+          it.copy(
+            pendingSignatureMismatch = PendingSignatureMismatchState(
+              repoSlug = resolvedLabel,
+              packageName = res.packageName,
+              variantSwitchTarget = null,
+              installedCertPrefix = res.installedCertPrefix,
+              apkCertPrefix = res.apkCertPrefix,
+              previousSeenApkCertPrefix = "",
+              previousAttemptFailed = false,
+              apkFile = file,
+              displayLabel = resolvedLabel,
+            ),
+          )
         }
+        true
+      }
+      is InstallLaunchResult.Error -> {
+        WidgetSyncEngine.clearPendingInstall(appCtx)
+        if (fromInstallAllQueue) {
+          installAllCoordinator.recordActiveFailedOrSkipped()
+        }
+        emitMessage("Install error: ${res.message}")
+        false
       }
     }
   }
@@ -508,17 +882,26 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun dismissPendingInstallConfirmation() {
+    val pending = _uiState.value.pendingInstallConfirmation
     _uiState.update { it.copy(pendingInstallConfirmation = null) }
+    if (pending != null && installAllCoordinator.matchesActive(pending.info.displayLabel, pending.info.packageName, requireAwaiting = false)) {
+      installAllCoordinator.recordActiveFailedOrSkipped()
+      advanceInstallAllQueue()
+    }
   }
 
   fun confirmPendingInstall() {
     val pending = _uiState.value.pendingInstallConfirmation ?: return
     _uiState.update { it.copy(pendingInstallConfirmation = null) }
+    val fromQueue =
+      installAllCoordinator.matchesActive(pending.info.displayLabel, pending.info.packageName, requireAwaiting = false)
     executeInstall(
       file = pending.info.apkFile,
       displayLabel = pending.info.displayLabel,
       installSource = pending.installSource,
       isReinstall = pending.info.isUpdate,
+      fromInstallAllQueue = fromQueue,
+      expectedPackageName = pending.info.packageName,
     )
   }
 
@@ -610,7 +993,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   fun dismissSignatureMismatch() {
+    val mismatch = _uiState.value.pendingSignatureMismatch
     _uiState.update { it.copy(pendingSignatureMismatch = null) }
+    if (mismatch != null && installAllCoordinator.matchesActive(mismatch.repoSlug, mismatch.packageName, requireAwaiting = false)) {
+      installAllCoordinator.recordActiveFailedOrSkipped()
+      advanceInstallAllQueue()
+    }
   }
 
   fun switchVariantFromMismatch() {
@@ -631,16 +1019,28 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun confirmUninstallAndReinstall() {
     val mismatch = _uiState.value.pendingSignatureMismatch ?: return
-    dismissSignatureMismatch()
+    val fromQueue =
+      installAllCoordinator.matchesActive(mismatch.repoSlug, mismatch.packageName, requireAwaiting = false)
+    _uiState.update { it.copy(pendingSignatureMismatch = null) }
     val res = ApkPackageInstaller.launchUninstall(appCtx, mismatch.packageName)
     if (res.isSuccess) {
       emitMessage("Uninstalling ${mismatch.packageName} — reinstalling shortly")
       viewModelScope.launch(Dispatchers.IO) {
         delay(2000L)
-        executeInstall(mismatch.apkFile, mismatch.displayLabel, isReinstall = true)
+        executeInstall(
+          mismatch.apkFile,
+          mismatch.displayLabel,
+          isReinstall = true,
+          fromInstallAllQueue = fromQueue,
+          expectedPackageName = mismatch.packageName,
+        )
       }
     } else {
       emitMessage("Could not uninstall ${mismatch.packageName}")
+      if (fromQueue) {
+        installAllCoordinator.recordActiveFailedOrSkipped()
+        advanceInstallAllQueue()
+      }
     }
   }
 
@@ -1269,16 +1669,27 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               val verb = if (event.isUpdate) "Updated" else "Installed"
               val runPart = if (event.runNumber > 0) " #${event.runNumber}" else ""
               emitMessage("$verb ${event.repoSlug}$runPart")
+              if (installAllCoordinator.matchesActive(event.repoSlug, event.packageName)) {
+                installAllCoordinator.recordActiveSucceeded()
+                advanceInstallAllQueue()
+              }
             }
 
             is AssistantEvent.InstallNotCompleted -> {
               emitMessage(event.message)
               reloadState()
+              if (installAllCoordinator.matchesActive(event.repoSlug)) {
+                installAllCoordinator.recordActiveFailedOrSkipped()
+                advanceInstallAllQueue()
+              }
             }
 
             is AssistantEvent.InstallSignatureMismatch -> {
               val apkFile = File(event.apkPath)
               if (apkFile.exists() && apkFile.isFile) {
+                if (installAllCoordinator.matchesActive(event.repoSlug, event.packageName)) {
+                  installAllCoordinator.markAwaitingResult(event.packageName)
+                }
                 _uiState.update {
                   it.copy(
                     pendingSignatureMismatch = PendingSignatureMismatchState(
@@ -1296,6 +1707,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
                 }
               } else {
                 emitMessage(event.message)
+                if (installAllCoordinator.matchesActive(event.repoSlug, event.packageName)) {
+                  installAllCoordinator.recordActiveFailedOrSkipped()
+                  advanceInstallAllQueue()
+                }
               }
             }
 
@@ -1304,6 +1719,12 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             is AssistantEvent.ReadyForAutoInstall -> {
+              if (installAllCoordinator.isActive() &&
+                installAllCoordinator.matchesActive(event.repoSlug, requireAwaiting = false)
+              ) {
+                // Already handled sequentially by the active Install All queue.
+                return@collect
+              }
               if (event.forceInstall || !_uiState.value.widgetConfig.confirmBeforeInstall) {
                 installApkByPath(event.apkPath, event.repoSlug, bypassConfirmation = true)
               } else {
@@ -1318,6 +1739,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   override fun onCleared() {
     super.onCleared()
     stopMonitor()
+    installAllCoordinator.clear()
     termuxEventJob?.cancel()
     widgetSnapshotJob?.cancel()
     widgetEventJob?.cancel()

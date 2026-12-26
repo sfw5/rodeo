@@ -683,23 +683,33 @@ object TermuxApkBuilder {
     }
     record(appCtx.packageName)
     runCatching {
+      com.example.widget.WidgetSyncEngine.loadInstalledRunPackageNames(appCtx).forEach(::record)
       com.example.widget.WidgetSyncEngine.loadSnapshot(appCtx).repos.forEach { repo ->
         if (repo.apkPackageName.isNotBlank()) record(repo.apkPackageName)
       }
     }
     runCatching {
       val pm = appCtx.packageManager
-      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-      val infos =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-          pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
-        } else {
-          @Suppress("DEPRECATION")
-          pm.queryIntentActivities(intent, 0)
+      val categories =
+        listOf(
+          Intent.CATEGORY_LAUNCHER,
+          Intent.CATEGORY_HOME,
+          Intent.CATEGORY_INFO,
+          Intent.CATEGORY_DEFAULT,
+        )
+      categories.forEach { category ->
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(category)
+        val infos =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+          } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, 0)
+          }
+        infos.forEach { ri ->
+          val pkg = ri.activityInfo?.packageName.orEmpty()
+          if (pkg.isNotBlank()) record(pkg)
         }
-      infos.forEach { ri ->
-        val pkg = ri.activityInfo?.packageName.orEmpty()
-        if (pkg.isNotBlank()) record(pkg)
       }
     }
     return out
@@ -727,11 +737,12 @@ object TermuxApkBuilder {
             break
           fi
         done
-        [ -z "${'$'}gf" ] && gf="${'$'}(find "${'$'}sroot" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
+        [ -z "${'$'}gf" ] && gf="${'$'}(find "${'$'}sroot" -maxdepth 4 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
         local app_id=""
         if [ -n "${'$'}gf" ]; then
           app_id="${'$'}(grep -E '^[[:space:]]*applicationId[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
-          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E '^[[:space:]]*namespace[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E '^[[:space:]]*(defaultConfig\.)?applicationId[[:space:]]*([(=]|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E '^[[:space:]]*(android\.)?namespace[[:space:]]*([(=]|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
         fi
         if [ -n "${'$'}app_id" ] && [ -n "${'$'}floors_blob" ]; then
           local map_vc="${'$'}(printf '%s\n' "${'$'}floors_blob" | awk -F= -v pkg="${'$'}app_id" '$1 == pkg {print $2; exit}' 2>/dev/null || true)"
@@ -758,7 +769,7 @@ object TermuxApkBuilder {
         case "${'$'}prev_vc" in ''|*[!0-9]*) prev_vc=1 ;; esac
         local cur_vc=1
         if [ -n "${'$'}gf" ]; then
-          cur_vc="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9_]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9_]+).*/\2/' | tr -d '_' || true)"
+          cur_vc="${'$'}(grep -E '^[[:space:]]*(defaultConfig\.)?versionCode([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)[0-9_]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)([0-9_]+).*/\2/' | tr -d '_' || true)"
           case "${'$'}cur_vc" in ''|*[!0-9]*) cur_vc=1 ;; esac
         fi
         local now_sec="${'$'}(date -u +%s 2>/dev/null || echo 1704067202)"
@@ -774,7 +785,7 @@ object TermuxApkBuilder {
         [ "${'$'}NEXT_VC" -gt 2147000000 ] && NEXT_VC=2147000000
         local major_minor=""
         if [ -n "${'$'}gf" ]; then
-          major_minor="${'$'}(grep -A 4 -E '^[[:space:]]*versionName([[:space:]]*=|[[:space:]]+)' "${'$'}gf" | head -n5 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+          major_minor="${'$'}(grep -A 4 -E '^[[:space:]]*(defaultConfig\.)?versionName([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)' "${'$'}gf" | head -n5 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
         fi
         [ -n "${'$'}major_minor" ] || major_minor="1.0"
         NEXT_VN="${'$'}{major_minor}.${'$'}{utc_stamp}"
@@ -804,6 +815,14 @@ object TermuxApkBuilder {
           '          if (vnStr) {' \
           '            try { ext.defaultConfig.versionName = vnStr } catch (Throwable e1) { try { ext.defaultConfig.setVersionName(vnStr) } catch (Throwable e2) { proj.logger.warn("[ArchiveWatcher] finalizeDsl versionName failed: " + e2) } }' \
           '          }' \
+          '          try {' \
+          '            if (ext.productFlavors != null) {' \
+          '              ext.productFlavors.all { fl ->' \
+          '                if (vcInt != null && fl.versionCode != null) { try { fl.versionCode = vcInt } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] flavor versionCode failed: " + e) } }' \
+          '                if (vnStr && fl.versionName != null) { try { fl.versionName = vnStr } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] flavor versionName failed: " + e) } }' \
+          '              }' \
+          '            }' \
+          '          } catch (Throwable ignored) {}' \
           '        } as org.gradle.api.Action)' \
           '        applied = true' \
           '      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] finalizeDsl hook failed: " + e) }' \
@@ -813,6 +832,7 @@ object TermuxApkBuilder {
           '            if (vcInt != null) { try { out.versionCode.set(vcInt) } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] variant versionCode failed: " + e) } }' \
           '            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] variant versionName failed: " + e) } }' \
           '          }' \
+          '          proj.logger.lifecycle("[ArchiveWatcher] Applied version v" + (vnStr ?: "?") + " (code=" + (vcInt ?: "?") + ") to " + variant.name)' \
           '        } as org.gradle.api.Action)' \
           '        applied = true' \
           '      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] onVariants hook failed: " + e) }' \
@@ -840,8 +860,8 @@ object TermuxApkBuilder {
           '  }' \
           '}' > "${'$'}AW_VERSION_INIT_SCRIPT" 2>/dev/null || AW_VERSION_INIT_SCRIPT=""
         if [ -n "${'$'}gf" ]; then
-          sed -i -E "s/^([[:space:]]*versionCode[[:space:]]*=[[:space:]]*)[0-9]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*versionCode[[:space:]]+)[0-9]+/\1${'$'}{NEXT_VC}/" "${'$'}gf" 2>/dev/null || true
-          sed -i -E "s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]*=[[:space:]]*')[^']+(')/\1${'$'}{NEXT_VN}\2/; s/^([[:space:]]*versionName[[:space:]]+')[^']+(')/\1${'$'}{NEXT_VN}\2/" "${'$'}gf" 2>/dev/null || true
+          sed -i -E "s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]*=[[:space:]]*)[0-9_]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]*\([[:space:]]*)[0-9_]+/\1${'$'}{NEXT_VC}/; s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]+)[0-9_]+/\1${'$'}{NEXT_VC}/" "${'$'}gf" 2>/dev/null || true
+          sed -i -E "s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*\([[:space:]]*\")[^\"]+(\")/\1${'$'}{NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]+\")[^\"]+(\")/\1${'$'}{NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*=[[:space:]]*')[^']+(')/\1${'$'}{NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*\([[:space:]]*')[^']+(')/\1${'$'}{NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]+')[^']+(')/\1${'$'}{NEXT_VN}\3/" "${'$'}gf" 2>/dev/null || true
         fi
       }
     """.trimIndent()

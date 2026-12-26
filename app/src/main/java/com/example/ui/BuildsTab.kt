@@ -401,7 +401,7 @@ fun BuildsTab(
             )
           }
 
-          if (readyCount > 0) {
+          if (readyCount > 0 || state.isInstallingAll) {
             Button(
               onClick = onInstallAllReady,
               enabled = !state.isInstallingAll,
@@ -417,7 +417,14 @@ fun BuildsTab(
                 Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
               }
               Spacer(modifier = Modifier.width(6.dp))
-              Text("Install All ($readyCount)", maxLines = 1)
+              val buttonText =
+                if (state.isInstallingAll) {
+                  if (state.installAllRemainingCount > 0) "Installing (${state.installAllRemainingCount})…"
+                  else "Installing…"
+                } else {
+                  "Install All ($readyCount)"
+                }
+              Text(buttonText, maxLines = 1)
             }
           }
         }

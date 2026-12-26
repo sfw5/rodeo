@@ -64,7 +64,12 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
           }
         } else {
           ApkPackageInstaller.onSessionFinished(apkPath)
+          WidgetSyncEngine.clearPendingInstall(appCtx, targetPackageName = targetPkg)
           WidgetSyncEngine.clearAutoInstallAttemptForPath(apkPath)
+          WidgetSyncEngine.notifyInstallFailure(
+            repoLabel,
+            "Could not open Android installer prompt for $repoLabel.",
+          )
         }
       }
 

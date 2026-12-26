@@ -112,6 +112,107 @@ process_apk_zip() {
   return 1
 }
 
+bump_project_version() {
+  local sroot="${1:-}"
+  local slug="${2:-app}"
+  local gf=""
+  for cand in "$sroot/app/build.gradle.kts" "$sroot/app/build.gradle"; do
+    if [ -f "$cand" ]; then
+      gf="$cand"
+      break
+    fi
+  done
+  [ -z "$gf" ] && gf="$(find "$sroot" -maxdepth 4 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
+  local app_id=""
+  if [ -n "$gf" ]; then
+    app_id="$(grep -E '^[[:space:]]*applicationId[[:space:]]*(=|[[:space:]])' "$gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+    [ -z "$app_id" ] && app_id="$(grep -E '^[[:space:]]*(defaultConfig\.)?applicationId[[:space:]]*([(=]|[[:space:]])' "$gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+    [ -z "$app_id" ] && app_id="$(grep -E '^[[:space:]]*(android\.)?namespace[[:space:]]*([(=]|[[:space:]])' "$gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+  fi
+  local vkey
+  vkey="$(printf '%s' "${app_id:-$slug}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')"
+  [ -n "$vkey" ] || vkey="default"
+  local vfile="$HOME/.archivewatcher/ver_${vkey}"
+  local prev_seq=1 prev_vc=1 prev_vn=""
+  if [ -f "$vfile" ]; then
+    prev_seq="$(awk -F: '{print $1}' "$vfile" 2>/dev/null || echo 1)"
+    prev_vc="$(awk -F: '{print $2}' "$vfile" 2>/dev/null || echo 1)"
+    prev_vn="$(awk -F: '{print $3}' "$vfile" 2>/dev/null || true)"
+  fi
+  case "$prev_seq" in ''|*[!0-9]*) prev_seq=1 ;; esac
+  case "$prev_vc" in ''|*[!0-9]*) prev_vc=1 ;; esac
+  local cur_vc=1
+  if [ -n "$gf" ]; then
+    cur_vc="$(grep -E '^[[:space:]]*(defaultConfig\.)?versionCode([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)[0-9_]+' "$gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)([0-9_]+).*/\2/' | tr -d '_' || true)"
+    case "$cur_vc" in ''|*[!0-9]*) cur_vc=1 ;; esac
+  fi
+  local now_sec utc_stamp
+  now_sec="$(date -u +%s 2>/dev/null || echo 1704067202)"
+  case "$now_sec" in ''|*[!0-9]*) now_sec=1704067202 ;; esac
+  local ts_vc=$((now_sec - 1704067200))
+  [ "$ts_vc" -lt 2 ] && ts_vc=2
+  utc_stamp="$(date -u +%y%m%d.%H%M%S 2>/dev/null || echo 260101.000001)"
+  NEXT_SEQ=$((prev_seq + 1))
+  NEXT_VC="$ts_vc"
+  [ "$prev_vc" -ge "$NEXT_VC" ] && NEXT_VC=$((prev_vc + 1))
+  [ "$cur_vc" -ge "$NEXT_VC" ] && NEXT_VC=$((cur_vc + 1))
+  [ "$NEXT_VC" -gt 2147000000 ] && NEXT_VC=2147000000
+  local major_minor=""
+  if [ -n "$gf" ]; then
+    major_minor="$(grep -A 4 -E '^[[:space:]]*(defaultConfig\.)?versionName([[:space:]]*=|[[:space:]]*\(|[[:space:]]+)' "$gf" | head -n5 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+  fi
+  [ -n "$major_minor" ] || major_minor="1.0"
+  NEXT_VN="${major_minor}.${utc_stamp}"
+  [ -n "$prev_vn" ] && [ "$NEXT_VN" = "$prev_vn" ] && NEXT_VN="${NEXT_VN}.${NEXT_SEQ}"
+  printf '%s:%s:%s\n' "$NEXT_SEQ" "$NEXT_VC" "$NEXT_VN" > "$vfile"
+  export AW_VERSION_CODE="$NEXT_VC"
+  export AW_VERSION_NAME="$NEXT_VN"
+  export GITHUB_RUN_NUMBER="$NEXT_VC"
+  AW_VERSION_INIT_SCRIPT="$HOME/.archivewatcher/aw_version.init.gradle"
+  cat > "$AW_VERSION_INIT_SCRIPT" <<'EOF'
+gradle.beforeProject { proj ->
+  def vcStr = (proj.findProperty("awVersionCode") ?: System.getenv("AW_VERSION_CODE"))?.toString()?.trim()
+  def vnStr = (proj.findProperty("awVersionName") ?: System.getenv("AW_VERSION_NAME"))?.toString()?.trim()
+  if (!vcStr && !vnStr) return
+  def vcInt = null
+  if (vcStr) { try { vcInt = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }
+  proj.plugins.withId("com.android.application") {
+    def comps = null
+    try { comps = proj.extensions.findByName("androidComponents") } catch (Throwable ignored) {}
+    if (comps != null) {
+      try {
+        comps.finalizeDsl({ ext ->
+          if (vcInt != null) { try { ext.defaultConfig.versionCode = vcInt } catch (Throwable ignored) {} }
+          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }
+          try {
+            if (ext.productFlavors != null) {
+              ext.productFlavors.all { fl ->
+                if (vcInt != null && fl.versionCode != null) { try { fl.versionCode = vcInt } catch (Throwable ignored) {} }
+                if (vnStr && fl.versionName != null) { try { fl.versionName = vnStr } catch (Throwable ignored) {} }
+              }
+            }
+          } catch (Throwable ignored) {}
+        } as org.gradle.api.Action)
+      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] finalizeDsl hook failed: " + e) }
+      try {
+        comps.onVariants(comps.selector().all(), { variant ->
+          variant.outputs.each { out ->
+            if (vcInt != null) { try { out.versionCode.set(vcInt) } catch (Throwable ignored) {} }
+            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable ignored) {} }
+          }
+          proj.logger.lifecycle("[ArchiveWatcher] Applied version v" + (vnStr ?: "?") + " (code=" + (vcInt ?: "?") + ") to " + variant.name)
+        } as org.gradle.api.Action)
+      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] onVariants hook failed: " + e) }
+    }
+  }
+}
+EOF
+  if [ -n "$gf" ]; then
+    sed -i -E "s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]*=[[:space:]]*)[0-9_]+/\1${NEXT_VC}/; s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]*\([[:space:]]*)[0-9_]+/\1${NEXT_VC}/; s/^([[:space:]]*(defaultConfig\.)?versionCode[[:space:]]+)[0-9_]+/\1${NEXT_VC}/" "$gf" 2>/dev/null || true
+    sed -i -E "s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*=[[:space:]]*\")[^\"]+(\")/\1${NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*\([[:space:]]*\")[^\"]+(\")/\1${NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]+\")[^\"]+(\")/\1${NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*=[[:space:]]*')[^']+(')/\1${NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]*\([[:space:]]*')[^']+(')/\1${NEXT_VN}\3/; s/^([[:space:]]*(defaultConfig\.)?versionName[[:space:]]+')[^']+(')/\1${NEXT_VN}\3/" "$gf" 2>/dev/null || true
+  fi
+}
+
 process_gradle_zip() {
   local zip_path="$1"
   local stem="$2"
@@ -127,22 +228,30 @@ process_gradle_zip() {
   else
     src_root="$work_dir"
   fi
+  rm -rf "$src_root/.build-outputs" 2>/dev/null || true
 
   sync_persistent_keystore "$src_root"
+  NEXT_SEQ=2
+  NEXT_VC=2
+  NEXT_VN="1.0"
+  AW_VERSION_INIT_SCRIPT=""
+  bump_project_version "$src_root" "$stem" || true
   if [ -n "${ANDROID_SDK_ROOT:-}" ] && [ ! -f "$src_root/local.properties" ]; then
     printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" > "$src_root/local.properties"
   fi
 
   local aapt_arg=""
   [ -n "$AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN"
+  local init_arg=""
+  [ -n "$AW_VERSION_INIT_SCRIPT" ] && [ -f "$AW_VERSION_INIT_SCRIPT" ] && init_arg="-I $AW_VERSION_INIT_SCRIPT"
   local log_file="$BUILT_DIR/last_build.log"
   (
     cd "$src_root"
     if [ -f "./gradlew" ]; then
       chmod +x ./gradlew
-      ./gradlew assembleDebug $aapt_arg --no-daemon --stacktrace
+      ./gradlew assembleDebug $init_arg -PawVersionCode="$NEXT_VC" -PawVersionName="$NEXT_VN" $aapt_arg --no-daemon --no-configuration-cache --stacktrace
     elif command -v gradle >/dev/null 2>&1; then
-      gradle assembleDebug $aapt_arg --no-daemon --stacktrace
+      gradle assembleDebug $init_arg -PawVersionCode="$NEXT_VC" -PawVersionName="$NEXT_VN" $aapt_arg --no-daemon --no-configuration-cache --stacktrace
     else
       echo "[ERROR] No ./gradlew or gradle found in $src_root" >&2
       exit 1
@@ -155,8 +264,9 @@ process_gradle_zip() {
     built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
   fi
   if [ -n "$built_apk" ] && [ -f "$built_apk" ]; then
-    cp -f "$built_apk" "$BUILT_DIR/${stem}-debug.apk"
-    echo "[ArchiveWatcher] Built APK ready: $BUILT_DIR/${stem}-debug.apk"
+    rm -f "$BUILT_DIR/${stem}-"*"-debug.apk" "$BUILT_DIR/${stem}-debug.apk" 2>/dev/null || true
+    cp -f "$built_apk" "$BUILT_DIR/${stem}-v${NEXT_VN}-debug.apk"
+    echo "[ArchiveWatcher] Built APK ready: $BUILT_DIR/${stem}-v${NEXT_VN}-debug.apk (code=$NEXT_VC)"
     return 0
   fi
   return 1
