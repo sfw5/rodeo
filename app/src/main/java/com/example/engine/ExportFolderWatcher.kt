@@ -297,6 +297,17 @@ object ExportFolderWatcher {
   internal fun isPrimaryBuiltApkZipEntry(entryPath: String): Boolean {
     val normalized = entryPath.replace('\\', '/').trimStart('/').lowercase(Locale.US)
     if (!normalized.endsWith(".apk")) return false
+    // Ignore stale pre-baked AI Studio publish/preview outputs & Gradle intermediates inside source zips
+    if (
+      normalized.startsWith(".build-outputs/") ||
+      normalized.contains("/.build-outputs/") ||
+      normalized.startsWith(".gradle/") ||
+      normalized.contains("/.gradle/") ||
+      normalized.contains("/build/intermediates/") ||
+      normalized.startsWith("build/intermediates/")
+    ) {
+      return false
+    }
     val base = normalized.substringAfterLast('/')
     if (base.contains("androidtest") || base.contains("-unsigned") || base.contains("_unsigned")) {
       return false

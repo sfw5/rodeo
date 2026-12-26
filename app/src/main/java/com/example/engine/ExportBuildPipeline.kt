@@ -266,6 +266,7 @@ object ExportBuildPipeline {
         saveQueue(appCtx, currentQueue)
       }
       val drain = drainQueueLocked(appCtx, launcher)
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
       drain.copy(enqueuedCount = addedCount)
     }
   }
@@ -486,6 +487,7 @@ object ExportBuildPipeline {
         else -> ""
       }
     AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, widgetStatus, widgetLabel)
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
     ExportSweepSummary(
       scanResult = scanResult,
@@ -575,6 +577,7 @@ object ExportBuildPipeline {
           if (needsSetup) "Termux setup" else "Build failed",
         )
       }
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
       return@withContext null
     }
 

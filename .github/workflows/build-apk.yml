@@ -74,14 +74,14 @@ jobs:
           NOW_SEC=$(date -u +%s)
           AW_VC=$((NOW_SEC - 1704067200))
           [ "$AW_VC" -lt 2 ] && AW_VC=2
-          UTC_STAMP=$(date -u +%y%m%d.%H%M)
+          UTC_STAMP=$(date -u +%y%m%d.%H%M%S)
           AW_VN="1.1.${UTC_STAMP}"
           echo "AW_VERSION_CODE=${AW_VC}" >> "$GITHUB_ENV"
           echo "AW_VERSION_NAME=${AW_VN}" >> "$GITHUB_ENV"
           echo "Unified build version: v${AW_VN} (${AW_VC})"
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: ./gradlew assembleDebug -PawVersionCode="${AW_VERSION_CODE}" -PawVersionName="${AW_VERSION_NAME}" --stacktrace
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
@@ -109,7 +109,7 @@ jobs:
           fi
 
       - name: Build Release APK
-        run: ./gradlew assembleRelease --stacktrace
+        run: ./gradlew assembleRelease -PawVersionCode="${AW_VERSION_CODE}" -PawVersionName="${AW_VERSION_NAME}" --stacktrace
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4

@@ -33,10 +33,12 @@ import androidx.compose.material.icons.outlined.FolderZip
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.InstallMobile
 import androidx.compose.material.icons.outlined.OpenInBrowser
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -55,6 +57,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.engine.FormatUtils
@@ -62,6 +66,7 @@ import com.example.ui.theme.LocalStatusColors
 import com.example.widget.InstallConfirmation
 import com.example.widget.InstallSource
 import com.example.widget.RepoWidgetItem
+import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSyncEngine
 import java.io.File
@@ -129,6 +134,15 @@ fun BuildsTab(
       }
     }
 
+  val headerBadgeSummary =
+    remember(repoItems, state.termuxRecentJobs, state.queuedTermuxBuildCount) {
+      WidgetNotificationHelper.computeBadgeSummary(
+        repos = repoItems,
+        termuxRecentJobs = state.termuxRecentJobs,
+        queuedTermuxBuildCount = state.queuedTermuxBuildCount,
+      )
+    }
+
   LazyColumn(
     modifier = Modifier.widthIn(max = 600.dp).fillMaxSize(),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
@@ -172,25 +186,6 @@ fun BuildsTab(
             )
           }
           Spacer(modifier = Modifier.height(2.dp))
-          val latestHeaderJob = state.termuxRecentJobs.firstOrNull()
-          val headerHasReadyApk =
-            latestHeaderJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { path ->
-              File(path).let { it.exists() && it.isFile }
-            } == true
-          val headerHasActiveCompile =
-            state.widgetSnapshot.repos.any {
-              it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED
-            } ||
-              state.queuedTermuxBuildCount > 0 ||
-              (latestHeaderJob != null &&
-                !headerHasReadyApk &&
-                !latestHeaderJob.statusText.startsWith("Failed", ignoreCase = true) &&
-                !latestHeaderJob.statusText.contains("APK ready", ignoreCase = true) &&
-                !latestHeaderJob.statusText.startsWith("Finished", ignoreCase = true))
-          val headerHasNewBuild =
-            state.widgetSnapshot.readyToInstallCount > 0 ||
-              state.widgetSnapshot.readyToDownloadCount > 0 ||
-              headerHasReadyApk
           Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -200,17 +195,28 @@ fun BuildsTab(
               style = MaterialTheme.typography.displaySmall,
               color = MaterialTheme.colorScheme.onBackground,
             )
-            if (headerHasNewBuild || headerHasActiveCompile) {
-              Box(
+            if (headerBadgeSummary.totalCount > 0) {
+              val badgeLabel =
+                if (headerBadgeSummary.totalCount > 99) "99+" else "${headerBadgeSummary.totalCount}"
+              val badgeDesc =
+                buildList {
+                  if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} new builds")
+                  if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} downloads")
+                  if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} installs")
+                }.joinToString(", ")
+              Badge(
+                containerColor =
+                  if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.error
+                  else statusColors.active,
+                contentColor =
+                  if (headerBadgeSummary.readyCount > 0) MaterialTheme.colorScheme.onError
+                  else MaterialTheme.colorScheme.onPrimary,
                 modifier =
-                  Modifier.size(10.dp)
-                    .clip(CircleShape)
-                    .background(
-                      if (headerHasNewBuild) MaterialTheme.colorScheme.error
-                      else statusColors.active,
-                    )
-                    .testTag("builds_header_notification_dot"),
-              )
+                  Modifier.testTag("builds_header_notification_dot")
+                    .semantics { contentDescription = badgeDesc },
+              ) {
+                Text(badgeLabel)
+              }
             }
           }
         }
@@ -319,7 +325,20 @@ fun BuildsTab(
     }
 
     // Compact Summary + Install All Strip
-    if (repoItems.isNotEmpty()) {
+    if (repoItems.isNotEmpty() || headerBadgeSummary.totalCount > 0) {
+      val pendingSummaryParts =
+        buildList {
+          if (headerBadgeSummary.installsCount > 0) add("${headerBadgeSummary.installsCount} to install")
+          if (headerBadgeSummary.downloadsCount > 0) add("${headerBadgeSummary.downloadsCount} to download")
+          if (headerBadgeSummary.newBuildsCount > 0) add("${headerBadgeSummary.newBuildsCount} building")
+          if (state.widgetSnapshot.failedCount > 0) add("${state.widgetSnapshot.failedCount} failed")
+        }
+      val displaySummary =
+        when {
+          state.widgetSnapshot.isSyncing -> state.widgetSnapshot.summaryText
+          pendingSummaryParts.isNotEmpty() -> pendingSummaryParts.joinToString(" · ")
+          else -> state.widgetSnapshot.summaryText
+        }
       item {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -328,7 +347,7 @@ fun BuildsTab(
         ) {
           Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
             Text(
-              text = state.widgetSnapshot.summaryText,
+              text = displaySummary,
               style = MaterialTheme.typography.titleSmall,
               color = MaterialTheme.colorScheme.onSurface,
               maxLines = 1,
@@ -338,7 +357,7 @@ fun BuildsTab(
               when {
                 state.widgetSnapshot.isSyncing -> "Syncing latest build status…"
                 state.widgetSnapshot.updatedAt > 0L ->
-                  "Updated ${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)}"
+                  "Synced ${FormatUtils.formatInstallTimestamp(state.widgetSnapshot.updatedAt)} (${FormatUtils.formatRelativeTime(state.widgetSnapshot.updatedAt)})"
                 else -> "Tap Sync to fetch latest build status"
               }
             Text(
@@ -494,7 +513,7 @@ fun BuildsTab(
                   overflow = TextOverflow.Ellipsis,
                 )
                 val whenText =
-                  if (latestJob.triggeredAtMs > 0L) FormatUtils.formatRelativeTime(latestJob.triggeredAtMs)
+                  if (latestJob.triggeredAtMs > 0L) FormatUtils.formatInstallTimestamp(latestJob.triggeredAtMs)
                   else ""
                 Text(
                   text = listOf(latestJob.statusText, whenText).filter { it.isNotBlank() }.joinToString(" · "),
@@ -861,6 +880,50 @@ private fun RepoBuildCard(
               maxLines = 1,
             )
           }
+        }
+      }
+
+      val stagedApkModifiedMs =
+        remember(item.stagedApkPath, item.runUpdatedAtMs) {
+          if (item.runUpdatedAtMs <= 0L && item.stagedApkPath.isNotBlank()) {
+            runCatching { File(item.stagedApkPath).lastModified().coerceAtLeast(0L) }.getOrDefault(0L)
+          } else {
+            0L
+          }
+        }
+      val timestampSummary =
+        remember(
+          item.runUpdatedAtMs,
+          item.installedAtMs,
+          item.isInstalledOnDevice,
+          item.stage,
+          item.isEffectivelyInstalled,
+          stagedApkModifiedMs,
+        ) {
+          WidgetSyncEngine.formatUpdateAndInstallTimestamps(
+            item = item,
+            stagedApkModifiedMs = stagedApkModifiedMs,
+          )
+        }
+      if (timestampSummary.isNotBlank()) {
+        Row(
+          modifier = Modifier.fillMaxWidth().testTag("repo_timestamps_${item.repoSlug}"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Outlined.Schedule,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(14.dp),
+          )
+          Text(
+            text = timestampSummary,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
         }
       }
 

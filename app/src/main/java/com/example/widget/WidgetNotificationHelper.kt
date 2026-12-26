@@ -22,10 +22,13 @@ import java.util.concurrent.atomic.AtomicInteger
 data class PendingBuildDotSummary(
   val readyCount: Int = 0,
   val compilingCount: Int = 0,
+  val newBuildsCount: Int = compilingCount,
+  val downloadsCount: Int = 0,
+  val installsCount: Int = 0,
   val headline: String = "",
 ) {
   val totalCount: Int
-    get() = readyCount + compilingCount
+    get() = newBuildsCount + downloadsCount + installsCount
 }
 
 object WidgetNotificationHelper {
@@ -100,55 +103,114 @@ object WidgetNotificationHelper {
     )
   }
 
-  /**
-   * Computes how many new/ready builds or active compiles should display the app notification dot.
-   */
-  fun computePendingBuildDotSummary(context: Context): PendingBuildDotSummary {
-    val appCtx = context.applicationContext
-    val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
-    val readyRepos =
-      snapshot.repos.filter {
-        (it.stage == WidgetRepoStage.READY || it.stage == WidgetRepoStage.STAGED) && !it.isEffectivelyInstalled
-      }
-    val compilingRepos =
-      snapshot.repos.filter {
+  fun computeBadgeSummary(
+    repos: List<RepoWidgetItem>,
+    termuxRecentJobs: List<com.example.engine.TermuxBuildJob>,
+    queuedTermuxBuildCount: Int,
+    hasActiveTermuxBuild: Boolean = false,
+    activeTermuxProjectName: String = "",
+  ): PendingBuildDotSummary {
+    val buildingRepos =
+      repos.filter {
         it.stage == WidgetRepoStage.BUILDING || it.stage == WidgetRepoStage.QUEUED
       }
+    val downloadingRepos =
+      repos.filter {
+        it.stage == WidgetRepoStage.DOWNLOADING
+      }
+    val downloadReadyRepos =
+      repos.filter {
+        !it.isEffectivelyInstalled &&
+          it.stage == WidgetRepoStage.READY &&
+          it.downloadUrl.isNotBlank()
+      }
+    val stagedInstallRepos =
+      repos.filter {
+        !it.isEffectivelyInstalled &&
+          it.stage == WidgetRepoStage.STAGED &&
+          it.stagedApkPath.isNotBlank()
+      }
 
-    val latestTermuxJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx).firstOrNull()
+    val latestTermuxJob = termuxRecentJobs.firstOrNull()
+    val latestTermuxApk =
+      latestTermuxJob?.builtApkPath
+        ?.takeIf { it.isNotBlank() }
+        ?.let(::File)
+        ?.takeIf { it.exists() && it.isFile }
+    val hasDistinctReadyTermuxApk =
+      latestTermuxApk != null &&
+        stagedInstallRepos.none { repo ->
+          runCatching { File(repo.stagedApkPath).canonicalPath }.getOrDefault(repo.stagedApkPath) ==
+            runCatching { latestTermuxApk.canonicalPath }.getOrDefault(latestTermuxApk.absolutePath)
+        }
     val hasActiveTermuxCompile =
-      com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx) != null ||
+      hasActiveTermuxBuild ||
         (latestTermuxJob != null &&
-          latestTermuxJob.builtApkPath.isBlank() &&
+          latestTermuxApk == null &&
           !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
           !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
           !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true))
-    val hasReadyTermuxApk =
-      latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { File(it) }?.let { it.exists() && it.isFile } == true
 
-    val readyCount = readyRepos.size + if (hasReadyTermuxApk) 1 else 0
-    val compilingCount = compilingRepos.size + if (hasActiveTermuxCompile) 1 else 0
+    val newBuildsCount =
+      buildingRepos.size +
+        (if (hasActiveTermuxCompile) 1 else 0) +
+        queuedTermuxBuildCount.coerceAtLeast(0)
+    val downloadsCount = downloadReadyRepos.size + downloadingRepos.size
+    val installsCount = stagedInstallRepos.size + if (hasDistinctReadyTermuxApk) 1 else 0
+    val readyCount = downloadsCount + installsCount
     val headline =
       when {
-        readyRepos.isNotEmpty() -> readyRepos.first().repoSlug
-        hasReadyTermuxApk -> latestTermuxJob?.projectName.orEmpty().ifBlank { "Export APK" }
-        compilingRepos.isNotEmpty() -> compilingRepos.first().repoSlug
+        stagedInstallRepos.isNotEmpty() -> stagedInstallRepos.first().repoSlug
+        hasDistinctReadyTermuxApk -> latestTermuxJob?.projectName.orEmpty().ifBlank { "Export APK" }
+        downloadReadyRepos.isNotEmpty() -> downloadReadyRepos.first().repoSlug
+        downloadingRepos.isNotEmpty() -> downloadingRepos.first().repoSlug
+        buildingRepos.isNotEmpty() -> buildingRepos.first().repoSlug
         hasActiveTermuxCompile ->
-          com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx)?.projectName
-            ?: latestTermuxJob?.projectName.orEmpty().ifBlank { "Export compile" }
+          activeTermuxProjectName.ifBlank {
+            latestTermuxJob?.projectName.orEmpty().ifBlank { "Export compile" }
+          }
         else -> ""
       }
     return PendingBuildDotSummary(
       readyCount = readyCount,
-      compilingCount = compilingCount,
+      compilingCount = newBuildsCount,
+      newBuildsCount = newBuildsCount,
+      downloadsCount = downloadsCount,
+      installsCount = installsCount,
       headline = headline,
     )
   }
 
   /**
-   * Keeps the Android launcher app icon notification dot in sync whenever a new build or compile
-   * is active or ready while the app is in the background. Clears the dot automatically once
-   * builds are installed or the app is opened.
+   * Computes how many new builds, downloads, or pending installs should display on the notification badge.
+   */
+  fun computePendingBuildDotSummary(context: Context): PendingBuildDotSummary {
+    val appCtx = context.applicationContext
+    val snapshot = WidgetSyncEngine.loadSnapshot(appCtx)
+    val trackedSlugs =
+      WidgetSyncEngine.loadConfig(appCtx).trackedRepos.map { it.lowercase() }.toSet()
+    val scopedRepos =
+      if (trackedSlugs.isNotEmpty()) {
+        snapshot.repos.filter { it.repoSlug.lowercase() in trackedSlugs }
+      } else {
+        snapshot.repos
+      }
+    val termuxJobs = com.example.engine.TermuxApkBuilder.loadRecentJobs(appCtx)
+    val activeTermuxBuild = com.example.engine.ExportBuildPipeline.loadActiveBuild(appCtx)
+    val queuedTermuxCount = com.example.engine.ExportBuildPipeline.getQueuedCount(appCtx)
+    return computeBadgeSummary(
+      repos = scopedRepos,
+      termuxRecentJobs = termuxJobs,
+      queuedTermuxBuildCount = queuedTermuxCount,
+      hasActiveTermuxBuild = activeTermuxBuild != null,
+      activeTermuxProjectName = activeTermuxBuild?.projectName.orEmpty(),
+    )
+  }
+
+  /**
+   * Keeps the Android launcher app icon notification badge number in sync whenever new builds,
+   * downloads, or installs are pending while the app is in the background. Clears automatically
+   * once builds are installed or the app is opened.
    */
   fun syncAppBadgeDot(context: Context, forceClear: Boolean = false) {
     val appCtx = context.applicationContext
@@ -178,20 +240,32 @@ object WidgetNotificationHelper {
       )
     val title =
       when {
-        summary.readyCount > 0 && summary.compilingCount > 0 ->
-          "${summary.readyCount} new build ready · ${summary.compilingCount} compiling"
-        summary.readyCount == 1 ->
+        summary.readyCount > 0 && summary.newBuildsCount > 0 ->
+          "${summary.readyCount} new build${if (summary.readyCount == 1) "" else "s"} ready · ${summary.newBuildsCount} compiling"
+        summary.installsCount == 1 && summary.downloadsCount == 0 ->
+          "Ready to install · ${summary.headline.ifBlank { "Archive Watcher" }}"
+        summary.downloadsCount == 1 && summary.installsCount == 0 ->
           "New build ready · ${summary.headline.ifBlank { "Archive Watcher" }}"
         summary.readyCount > 1 ->
-          "${summary.readyCount} new builds ready to install"
-        summary.compilingCount == 1 ->
+          "${summary.readyCount} new builds ready"
+        summary.newBuildsCount == 1 ->
           "Compiling · ${summary.headline.ifBlank { "New build" }}"
         else ->
-          "${summary.compilingCount} builds compiling"
+          "${summary.newBuildsCount} builds compiling"
       }
+    val breakdown =
+      buildList {
+        if (summary.newBuildsCount > 0) add("${summary.newBuildsCount} building")
+        if (summary.downloadsCount > 0) add("${summary.downloadsCount} to download")
+        if (summary.installsCount > 0) add("${summary.installsCount} to install")
+      }.joinToString(" · ")
     val body =
-      if (summary.readyCount > 0) "Tap to open Archive Watcher and install"
-      else "Tap to view live compile progress"
+      when {
+        breakdown.isNotBlank() && summary.readyCount > 0 -> "$breakdown · Tap to open & install"
+        breakdown.isNotBlank() -> "$breakdown · Tap to view live progress"
+        summary.readyCount > 0 -> "Tap to open Archive Watcher and install"
+        else -> "Tap to view live compile progress"
+      }
     val iconRes =
       if (summary.readyCount > 0) android.R.drawable.stat_sys_download_done
       else android.R.drawable.stat_sys_download

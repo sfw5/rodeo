@@ -634,17 +634,100 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   fun extractAndBuildPickedZip(uri: Uri) {
     viewModelScope.launch(Dispatchers.IO) {
       _uiState.update { it.copy(isExtractingPickedZip = true) }
-      emitMessage("Extracting and building picked .zip…")
+      emitMessage("Inspecting picked .zip…")
       val engine = ZipExtractionEngine(appCtx)
-      val res = engine.extractArchive(uri, "picked.zip", 512, null)
+      val displayName =
+        runCatching {
+          var resolved = ""
+          appCtx.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+          )?.use { c ->
+            if (c.moveToFirst()) resolved = c.getString(0).orEmpty().trim()
+          }
+          resolved
+        }.getOrDefault("").ifBlank { "picked.zip" }
+
+      val classification =
+        runCatching {
+          appCtx.contentResolver.openInputStream(uri)?.use { stream ->
+            ExportFolderWatcher.inspectZipArchiveContents(stream)
+          } ?: ExportFolderWatcher.ZipArchiveClassification()
+        }.getOrDefault(ExportFolderWatcher.ZipArchiveClassification())
+
+      if (classification.shouldBuildSourceProject) {
+        val stem = TermuxApkBuilder.sanitizeProjectSlug(displayName)
+        val srcExtracted =
+          runCatching {
+            engine.extractSourceProject(
+              sourceUri = uri,
+              zipFileName = displayName,
+              projectStem = stem,
+              maxExtractSizeMb = 512,
+              keepZipInTempFolder = true,
+            )
+          }.getOrNull()
+        _uiState.update { it.copy(isExtractingPickedZip = false) }
+        if (srcExtracted != null && srcExtracted.hasGradleBuild) {
+          val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
+          val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
+          val cachedZip = srcExtracted.usedZipPath?.let(::File)
+          val sharedZipPath =
+            ExportFolderWatcher.copyZipToSharedSourcesForTermux(
+              context = appCtx,
+              sourceUri = uri,
+              zipName = displayName,
+              cachedLocalZip = cachedZip,
+            ).orEmpty()
+          val sharedOutDir = TermuxApkBuilder.resolveOutputBuiltApkDir(exportCfg.treeUri)
+          val installedVc =
+            srcExtracted.applicationId.takeIf { it.isNotBlank() }?.let {
+              ApkPackageInstaller.getInstalledAppInfo(appCtx, it)?.versionCode ?: 0L
+            } ?: 0L
+          if (sharedZipPath.isNotBlank()) {
+            val summary =
+              ExportBuildPipeline.enqueueSourceBuilds(
+                context = appCtx,
+                builds =
+                  listOf(
+                    com.example.engine.QueuedTermuxBuild(
+                      projectName = srcExtracted.projectName,
+                      zipName = displayName,
+                      extractedSourceDir = srcExtracted.extractedProjectDir,
+                      sharedInputPath = sharedZipPath,
+                      sharedOutputDir = sharedOutDir,
+                      variant = termuxCfg.buildVariant,
+                      minVersionCode = if (installedVc > 0L) installedVc + 1L else 0L,
+                    ),
+                  ),
+              )
+            reloadState()
+            when {
+              summary.startedJob != null ->
+                emitMessage("Termux build started for ${summary.startedJob.projectName}")
+              summary.launchError != null ->
+                emitMessage(summary.launchError)
+              summary.enqueuedCount > 0 ->
+                emitMessage("Queued Termux build for ${srcExtracted.projectName}")
+            }
+          } else {
+            reloadState()
+            emitMessage("Could not stage $displayName for Termux build")
+          }
+          return@launch
+        }
+      }
+
+      val res = engine.extractArchive(uri, displayName, 512, null)
       _uiState.update { it.copy(isExtractingPickedZip = false) }
       reloadState()
-      if (res.extractedApkPaths.isNotEmpty()) {
-        val apkFile = File(res.extractedApkPaths.first())
-        if (apkFile.exists() && apkFile.isFile) {
-          withContext(Dispatchers.Main) {
-            installApkFile(apkFile)
-          }
+      val bestApk = ApkPackageInstaller.pickBestApkFromFiles(res.extractedApkPaths.map(::File))
+      if (bestApk != null && bestApk.exists() && bestApk.isFile) {
+        withContext(Dispatchers.Main) {
+          installApkFile(bestApk, explicitSource = InstallSource.EXPORTS, explicitLabel = displayName)
         }
       } else {
         val sweep = ExportBuildPipeline.runFullExportSweep(appCtx, ignoreProcessed = true)

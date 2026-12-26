@@ -2469,7 +2469,7 @@ class ZipExtractionEngineTest {
       val initScript = File(parts[4])
       assertTrue("Expected unified epoch-offset versionCode > 83, got $vc", vc > 83L)
       assertEquals(vc, ghRun)
-      assertTrue("Expected unified versionName 1.1.yyMMdd.HHmm, got $vn", Regex("""^1\.1\.\d{6}\.\d{4}$""").matches(vn))
+      assertTrue("Expected unified versionName 1.1.yyMMdd.HHmmss, got $vn", Regex("""^1\.1\.\d{6}\.\d{6}$""").matches(vn))
       assertTrue("Expected aw_version.init.gradle to be created", initScript.exists() && initScript.readText().contains("finalizeDsl"))
 
       tempHome.deleteRecursively()
@@ -2860,14 +2860,288 @@ class ZipExtractionEngineTest {
       assertEquals("multiline/groovy bash test failed: $stderr", 0, runProc.waitFor())
 
       val multiLine = stdout.lines().first { it.startsWith("MULTI|") }.split("|")
-      assertTrue("Expected 1.1.yyMMdd.HHmm for multiline versionName, got ${multiLine[2]}", Regex("""^1\.1\.\d{6}\.\d{4}$""").matches(multiLine[2]))
+      assertTrue("Expected 1.1.yyMMdd.HHmmss for multiline versionName, got ${multiLine[2]}", Regex("""^1\.1\.\d{6}\.\d{6}$""").matches(multiLine[2]))
 
       val groovyLine = stdout.lines().first { it.startsWith("GROOVY|") }.split("|")
-      assertTrue("Expected 2.3.yyMMdd.HHmm for groovy versionName, got ${groovyLine[2]}", Regex("""^2\.3\.\d{6}\.\d{4}$""").matches(groovyLine[2]))
+      assertTrue("Expected 2.3.yyMMdd.HHmmss for groovy versionName, got ${groovyLine[2]}", Regex("""^2\.3\.\d{6}\.\d{6}$""").matches(groovyLine[2]))
       val rewrittenGroovy = groovyGradle.readText()
       assertTrue("Expected Groovy single-quoted versionName to be rewritten, got:\n$rewrittenGroovy", rewrittenGroovy.contains("versionName '${groovyLine[2]}'"))
 
       tempHome.deleteRecursively()
     }
+  }
+
+  @Test
+  fun `notification badge counts new builds downloads and pending installs accurately`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+
+    val stagedApk = File(context.cacheDir, "badge_staged_demo.apk").apply { writeText("staged-apk-bytes") }
+    val termuxApk = File(context.cacheDir, "badge_termux_demo.apk").apply { writeText("termux-apk-bytes") }
+
+    val repos =
+      listOf(
+        RepoWidgetItem(repoSlug = "owner/building", stage = WidgetRepoStage.BUILDING),
+        RepoWidgetItem(repoSlug = "owner/queued", stage = WidgetRepoStage.QUEUED),
+        RepoWidgetItem(
+          repoSlug = "owner/download-ready",
+          stage = WidgetRepoStage.READY,
+          downloadUrl = "https://example.com/a.zip",
+        ),
+        RepoWidgetItem(
+          repoSlug = "owner/downloading",
+          stage = WidgetRepoStage.DOWNLOADING,
+          downloadUrl = "https://example.com/b.zip",
+        ),
+        RepoWidgetItem(
+          repoSlug = "owner/staged-install",
+          stage = WidgetRepoStage.STAGED,
+          stagedApkPath = stagedApk.absolutePath,
+        ),
+        RepoWidgetItem(
+          repoSlug = "owner/already-installed",
+          stage = WidgetRepoStage.INSTALLED,
+          isInstalledOnDevice = true,
+        ),
+      )
+
+    val readyTermuxJob =
+      com.example.engine.TermuxBuildJob(
+        id = "termux_ready_badge",
+        projectName = "ExportReady",
+        zipName = "export.zip",
+        extractedSourceDir = "",
+        sharedInputPath = "/tmp/export.zip",
+        sharedOutputDir = "/tmp/out",
+        variant = "debug",
+        statusText = "APK ready — tap Install",
+        triggeredAtMs = System.currentTimeMillis(),
+        builtApkPath = termuxApk.absolutePath,
+      )
+
+    // 2 CI building/queued + 1 queued Termux build = 3 newBuilds
+    // 1 READY + 1 DOWNLOADING = 2 downloads
+    // 1 STAGED APK + 1 distinct ready Termux APK = 2 installs -> total 7
+    val summary =
+      com.example.widget.WidgetNotificationHelper.computeBadgeSummary(
+        repos = repos,
+        termuxRecentJobs = listOf(readyTermuxJob),
+        queuedTermuxBuildCount = 1,
+      )
+    assertEquals(3, summary.newBuildsCount)
+    assertEquals(2, summary.downloadsCount)
+    assertEquals(2, summary.installsCount)
+    assertEquals(4, summary.readyCount)
+    assertEquals(7, summary.totalCount)
+
+    // Launcher badge notification reflects totalCount when backgrounded
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+    WidgetSyncEngine.saveTrackedRepos(context, repos.map { it.repoSlug })
+    WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = repos))
+    com.example.engine.TermuxApkBuilder.recordJob(context, readyTermuxJob)
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+
+    val badgeNotif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID)
+    assertNotNull(badgeNotif)
+    // Persisted snapshot + 1 recorded Termux job (queued count = 0 in prefs) -> 2 + 2 + 2 = 6
+    assertEquals(6, badgeNotif!!.number)
+    val bodyText = badgeNotif.extras.getString(android.app.Notification.EXTRA_TEXT).orEmpty()
+    assertTrue("Expected breakdown in notification text, got: $bodyText", bodyText.contains("2 building"))
+    assertTrue("Expected downloads in notification text, got: $bodyText", bodyText.contains("2 to download"))
+    assertTrue("Expected installs in notification text, got: $bodyText", bodyText.contains("2 to install"))
+
+    stagedApk.delete()
+    termuxApk.delete()
+  }
+
+  @Test
+  fun `ai studio export zip with stale build-outputs apks builds from source and bumps above installed floor`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    // 1. Stale .build-outputs/app-release.apk & app-debug.apk inside a Gradle source zip MUST NOT
+    // bypass Termux compilation/version bumping
+    val zipBytes = java.io.ByteArrayOutputStream().use { baos ->
+      java.util.zip.ZipOutputStream(baos).use { zos ->
+        fun addEntry(name: String, content: String) {
+          zos.putNextEntry(java.util.zip.ZipEntry(name))
+          zos.write(content.toByteArray(Charsets.UTF_8))
+          zos.closeEntry()
+        }
+        addEntry("archive-watcher/settings.gradle.kts", "rootProject.name = \"Archive Watcher\"")
+        addEntry("archive-watcher/app/build.gradle.kts", "android { defaultConfig { applicationId = \"com.aistudio.archivewatcher.zpvktm\"; versionCode = 2; versionName = \"1.1.0\" } }")
+        addEntry("archive-watcher/.build-outputs/app-release.apk", "stale-publish-apk-v1.1.0")
+        addEntry("archive-watcher/.build-outputs/app-debug.apk", "stale-debug-apk")
+      }
+      baos.toByteArray()
+    }
+    val classification =
+      com.example.engine.ExportFolderWatcher.inspectZipArchiveContents(java.io.ByteArrayInputStream(zipBytes))
+    assertTrue("Expected Gradle project to be detected", classification.hasGradleProject)
+    assertFalse("Stale .build-outputs APKs must not count as primary built APK", classification.hasDirectInstallableAppApk)
+    assertTrue("AI Studio export zip must build from source in Termux", classification.shouldBuildSourceProject)
+    assertFalse("Must not directly extract stale .build-outputs APK", classification.shouldExtractApk)
+
+    // Genuine Gradle output under app/build/outputs/apk/ still counts as direct APK
+    assertTrue(com.example.engine.ExportFolderWatcher.isPrimaryBuiltApkZipEntry("app/build/outputs/apk/debug/app-debug.apk"))
+    assertFalse(com.example.engine.ExportFolderWatcher.isPrimaryBuiltApkZipEntry(".build-outputs/app-release.apk"))
+    assertFalse(com.example.engine.ExportFolderWatcher.isPrimaryBuiltApkZipEntry("my-app/.build-outputs/app-debug.apk"))
+
+    // 2. pickBestApkFromFiles breaks equal-score ties by newest lastModified
+    val staleRel = File(context.cacheDir, "app-release.apk").apply {
+      writeText("old-release")
+      setLastModified(1_700_000_000_000L)
+    }
+    val newerDbg = File(context.cacheDir, "app-debug.apk").apply {
+      writeText("new-debug")
+      setLastModified(1_800_000_000_000L)
+    }
+    val picked = ApkPackageInstaller.pickBestApkFromFiles(listOf(staleRel, newerDbg))
+    assertEquals(newerDbg.absolutePath, picked?.absolutePath)
+    staleRel.delete()
+    newerDbg.delete()
+
+    // 3. Termux scripts exclude .build-outputs/, clean stale .build-outputs/, and bump above installed floor
+    val floors = mapOf("com.aistudio.archivewatcher.zpvktm" to 120_000_000L)
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = context.packageName,
+        installedVersionFloors = floors,
+      )
+    assertTrue(dlCmd.contains(".build-outputs"))
+    assertTrue(dlCmd.contains("com.aistudio.archivewatcher.zpvktm=120000000"))
+
+    val bashBin = File("/bin/bash").takeIf { it.exists() } ?: File("/usr/bin/bash")
+    if (bashBin.exists()) {
+      val tempHome = File(context.cacheDir, "bump_floor_test_${System.nanoTime()}").apply { mkdirs() }
+      File(tempHome, ".archivewatcher").mkdirs()
+      val fakeProj = File(tempHome, "proj").apply { mkdirs() }
+      File(fakeProj, "app").mkdirs()
+      File(fakeProj, "app/build.gradle.kts").writeText(
+        """
+        android {
+          defaultConfig {
+            applicationId = "com.aistudio.archivewatcher.zpvktm"
+            versionCode = 2
+            versionName = "1.1.0"
+          }
+        }
+        """.trimIndent(),
+      )
+      val singleCmd =
+        com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+          inputPath = "/tmp/fake.zip",
+          outputDir = "/tmp/out",
+          variant = "debug",
+          returnPackageName = context.packageName,
+          projectSlug = "rodeo",
+          installedVersionFloors = floors,
+        )
+      val fnStart = singleCmd.indexOf("bump_project_version() {")
+      val fnEnd = singleCmd.indexOf("\n      sync_keystore", fnStart).takeIf { it > fnStart }
+        ?: singleCmd.indexOf("\nsync_keystore", fnStart)
+      assertTrue("Could not locate bump_project_version", fnStart >= 0 && fnEnd > fnStart)
+      val fnBody = singleCmd.substring(fnStart, fnEnd)
+      val testScript =
+        """
+        export HOME="${tempHome.absolutePath}"
+        $fnBody
+        FLOORS='com.aistudio.archivewatcher.zpvktm=120000000'
+        bump_project_version "${fakeProj.absolutePath}" "rodeo" 0 "${'$'}FLOORS"
+        printf 'RUN1|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        bump_project_version "${fakeProj.absolutePath}" "rodeo" 0 "${'$'}FLOORS"
+        printf 'RUN2|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        """.trimIndent()
+      val proc = ProcessBuilder(bashBin.absolutePath, "-c", testScript).start()
+      val stdout = proc.inputStream.bufferedReader().readText()
+      val stderr = proc.errorStream.bufferedReader().readText()
+      assertEquals("bump_project_version floor test failed: $stderr", 0, proc.waitFor())
+      val run1 = stdout.lines().first { it.startsWith("RUN1|") }.split("|")
+      val run2 = stdout.lines().first { it.startsWith("RUN2|") }.split("|")
+      val vc1 = run1[1].toLong()
+      val vn1 = run1[2]
+      val vc2 = run2[1].toLong()
+      val vn2 = run2[2]
+      assertTrue("First build must exceed installed floor 120000000, got $vc1", vc1 >= 120_000_001L)
+      assertTrue("Second build must strictly increment versionCode ($vc1 -> $vc2)", vc2 > vc1)
+      assertTrue("Back-to-back builds must never produce duplicate versionName ($vn1 == $vn2)", vn1 != vn2)
+      tempHome.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `update and last install timestamps format clearly across repo states`() {
+    val cal = java.util.Calendar.getInstance()
+    cal.set(2026, java.util.Calendar.DECEMBER, 25, 17, 45, 0)
+    cal.set(java.util.Calendar.MILLISECOND, 0)
+    val nowMs = cal.timeInMillis
+
+    cal.set(2026, java.util.Calendar.DECEMBER, 25, 17, 30, 0)
+    val updateMs = cal.timeInMillis
+
+    cal.set(2026, java.util.Calendar.DECEMBER, 25, 14, 10, 0)
+    val lastInstallMs = cal.timeInMillis
+
+    val updateItem =
+      RepoWidgetItem(
+        repoSlug = "owner/movement",
+        stage = WidgetRepoStage.STAGED,
+        isInstalledOnDevice = true,
+        runUpdatedAtMs = updateMs,
+        installedAtMs = lastInstallMs,
+      )
+    assertEquals(
+      "Update: Today, 17:30 · Last install: Today, 14:10",
+      WidgetSyncEngine.formatUpdateAndInstallTimestamps(updateItem, nowMs = nowMs),
+    )
+
+    val installedItem =
+      RepoWidgetItem(
+        repoSlug = "owner/movement",
+        stage = WidgetRepoStage.INSTALLED,
+        isInstalledOnDevice = true,
+        runUpdatedAtMs = updateMs,
+        installedAtMs = lastInstallMs,
+      )
+    assertEquals(
+      "Build: Today, 17:30 · Last install: Today, 14:10",
+      WidgetSyncEngine.formatUpdateAndInstallTimestamps(installedItem, nowMs = nowMs),
+    )
+
+    val freshItem =
+      RepoWidgetItem(
+        repoSlug = "owner/movement",
+        stage = WidgetRepoStage.READY,
+        isInstalledOnDevice = false,
+        runUpdatedAtMs = 0L,
+      )
+    assertEquals(
+      "Built: Today, 17:30",
+      WidgetSyncEngine.formatUpdateAndInstallTimestamps(
+        freshItem,
+        nowMs = nowMs,
+        stagedApkModifiedMs = updateMs,
+      ),
+    )
+
+    val buildingItem =
+      RepoWidgetItem(
+        repoSlug = "owner/movement",
+        stage = WidgetRepoStage.BUILDING,
+        isInstalledOnDevice = true,
+        runUpdatedAtMs = updateMs,
+        installedAtMs = lastInstallMs,
+      )
+    assertEquals(
+      "Started: Today, 17:30 · Last install: Today, 14:10",
+      WidgetSyncEngine.formatUpdateAndInstallTimestamps(buildingItem, nowMs = nowMs),
+    )
   }
 }

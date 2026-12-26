@@ -1154,6 +1154,41 @@ object WidgetSyncEngine {
     return if (ts.isNotBlank()) "${prefixTag}Installed $ts" else "${prefixTag}Installed on device"
   }
 
+  fun formatUpdateAndInstallTimestamps(
+    item: RepoWidgetItem,
+    nowMs: Long = System.currentTimeMillis(),
+    stagedApkModifiedMs: Long = 0L,
+  ): String {
+    val effectiveUpdateMs =
+      item.runUpdatedAtMs.takeIf { it > 0L }
+        ?: stagedApkModifiedMs.takeIf { it > 0L }
+        ?: 0L
+    val lastInstallMs =
+      if (item.isInstalledOnDevice || item.stage == WidgetRepoStage.INSTALLED) {
+        item.installedAtMs.takeIf { it > 0L } ?: 0L
+      } else {
+        0L
+      }
+    val updateTs = FormatUtils.formatInstallTimestamp(effectiveUpdateMs, nowMs)
+    val installTs = FormatUtils.formatInstallTimestamp(lastInstallMs, nowMs)
+    return buildList {
+      if (updateTs.isNotBlank()) {
+        val updateLabel =
+          when {
+            item.isEffectivelyInstalled -> "Build"
+            item.stage == WidgetRepoStage.BUILDING || item.stage == WidgetRepoStage.QUEUED -> "Started"
+            item.stage == WidgetRepoStage.FAILED -> "Failed"
+            item.isInstalledOnDevice -> "Update"
+            else -> "Built"
+          }
+        add("$updateLabel: $updateTs")
+      }
+      if (installTs.isNotBlank()) {
+        add("Last install: $installTs")
+      }
+    }.joinToString(" · ")
+  }
+
   private fun resolveInstalledTimestamp(
     context: Context,
     packageName: String,
@@ -1544,6 +1579,7 @@ object WidgetSyncEngine {
             }
           }
         saveAndBroadcast(appCtx, snap.copy(repos = sortReposForProductivity(updatedRepos)))
+        WidgetNotificationHelper.syncAppBadgeDot(appCtx)
         val notifRunKey = confirmation.runNumber.toLong().takeIf { it > 0L } ?: confirmedAt
         if (loadConfig(appCtx).notificationsEnabled &&
           markRunIfNew(appCtx, KEY_NOTIFIED_INSTALLED_RUNS, pending.repoSlug, notifRunKey)
@@ -2304,6 +2340,7 @@ object WidgetSyncEngine {
           detailText = "Downloading ${item.assetName.ifBlank { "build artifact" }}…",
         ),
       )
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
       onProgressText?.invoke("Downloading ${item.repoSlug}…")
 
       val urlPath = item.downloadUrl.substringBefore('?')
@@ -2616,6 +2653,7 @@ object WidgetSyncEngine {
       }
     } finally {
       activeDownloads.remove(dlKey)
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
     }
   }
 
@@ -3085,6 +3123,7 @@ object WidgetSyncEngine {
     if (changed) {
       val updatedSnap = snap.copy(repos = sortReposForProductivity(updatedRepos))
       saveAndBroadcast(appCtx, updatedSnap)
+      WidgetNotificationHelper.syncAppBadgeDot(appCtx)
       if (!installedPkgHint.isNullOrBlank()) {
         updatedSnap.repos.firstOrNull {
           it.stage == WidgetRepoStage.INSTALLED &&
@@ -3215,6 +3254,7 @@ object WidgetSyncEngine {
         installedVia = resolvedVia,
       )
     updateRepoItem(appCtx, updated)
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
 
     val notifKey = matched.runId.takeIf { it > 0L } ?: matched.runNumber.toLong()
     if (loadConfig(appCtx).notificationsEnabled &&

@@ -55,6 +55,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -62,6 +64,7 @@ import com.example.engine.FormatUtils
 import com.example.engine.TermuxApkBuilder
 import com.example.ui.theme.LocalStatusColors
 import com.example.widget.InstallSource
+import com.example.widget.WidgetNotificationHelper
 import com.example.widget.WidgetSyncEngine
 
 private enum class AssistantTab(val label: String) {
@@ -106,6 +109,26 @@ fun MainScreen(viewModel: ZipAppViewModel) {
     contentWindowInsets = WindowInsets.safeDrawing,
     snackbarHost = { SnackbarHost(snackbarHostState) },
     bottomBar = {
+      val trackedSet =
+        remember(state.widgetConfig.trackedRepos) {
+          state.widgetConfig.trackedRepos.map { it.lowercase() }.toSet()
+        }
+      val scopedRepos =
+        remember(state.widgetSnapshot.repos, trackedSet) {
+          if (trackedSet.isNotEmpty()) {
+            state.widgetSnapshot.repos.filter { it.repoSlug.lowercase() in trackedSet }
+          } else {
+            state.widgetSnapshot.repos
+          }
+        }
+      val badgeSummary =
+        remember(scopedRepos, state.termuxRecentJobs, state.queuedTermuxBuildCount) {
+          WidgetNotificationHelper.computeBadgeSummary(
+            repos = scopedRepos,
+            termuxRecentJobs = state.termuxRecentJobs,
+            queuedTermuxBuildCount = state.queuedTermuxBuildCount,
+          )
+        }
       NavigationBar(windowInsets = WindowInsets.navigationBars) {
         AssistantTab.entries.forEach { tab ->
           val selected = currentTab == tab
@@ -120,42 +143,29 @@ fun MainScreen(viewModel: ZipAppViewModel) {
                   AssistantTab.SETTINGS ->
                     if (selected) Icons.Filled.Settings else Icons.Outlined.Settings
                 }
-              val latestTermuxJob = state.termuxRecentJobs.firstOrNull()
-              val hasReadyTermuxApk =
-                latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let { path ->
-                  java.io.File(path).let { it.exists() && it.isFile }
-                } == true
-              val isTermuxCompiling =
-                latestTermuxJob != null &&
-                  !hasReadyTermuxApk &&
-                  !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
-                  !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
-                  !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true)
-              val readyCount =
-                state.widgetSnapshot.readyToInstallCount +
-                  state.widgetSnapshot.readyToDownloadCount +
-                  if (hasReadyTermuxApk) 1 else 0
-              val activeCompileCount =
-                state.widgetSnapshot.repos.count {
-                  it.stage == com.example.widget.WidgetRepoStage.BUILDING ||
-                    it.stage == com.example.widget.WidgetRepoStage.QUEUED
-                } + (if (isTermuxCompiling) 1 else 0) + state.queuedTermuxBuildCount
-              if (tab == AssistantTab.BUILDS && (readyCount > 0 || activeCompileCount > 0)) {
+              if (tab == AssistantTab.BUILDS && badgeSummary.totalCount > 0) {
+                val badgeLabel =
+                  if (badgeSummary.totalCount > 99) "99+" else "${badgeSummary.totalCount}"
+                val badgeDesc =
+                  buildList {
+                    if (badgeSummary.newBuildsCount > 0) add("${badgeSummary.newBuildsCount} new builds")
+                    if (badgeSummary.downloadsCount > 0) add("${badgeSummary.downloadsCount} downloads")
+                    if (badgeSummary.installsCount > 0) add("${badgeSummary.installsCount} installs")
+                  }.joinToString(", ")
                 BadgedBox(
                   badge = {
-                    if (readyCount > 0) {
-                      Badge(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                        modifier = Modifier.testTag("builds_tab_notification_dot"),
-                      ) {
-                        Text("$readyCount")
-                      }
-                    } else {
-                      Badge(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.testTag("builds_tab_notification_dot"),
-                      )
+                    Badge(
+                      containerColor =
+                        if (badgeSummary.readyCount > 0) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.primary,
+                      contentColor =
+                        if (badgeSummary.readyCount > 0) MaterialTheme.colorScheme.onError
+                        else MaterialTheme.colorScheme.onPrimary,
+                      modifier =
+                        Modifier.testTag("builds_tab_notification_dot")
+                          .semantics { contentDescription = badgeDesc },
+                    ) {
+                      Text(badgeLabel)
                     }
                   },
                 ) {
@@ -301,6 +311,24 @@ fun MainScreen(viewModel: ZipAppViewModel) {
                 text = versionLine,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
+            val confirmTimestamps =
+              buildList {
+                if (info.apkBuiltAtMs > 0L) {
+                  val builtLabel = if (info.isUpdate) "Update built" else "Built"
+                  add("$builtLabel: ${FormatUtils.formatInstallTimestamp(info.apkBuiltAtMs)}")
+                }
+                if (info.isUpdate && info.installedAtMs > 0L) {
+                  add("Last install: ${FormatUtils.formatInstallTimestamp(info.installedAtMs)}")
+                }
+              }.joinToString(" · ")
+            if (confirmTimestamps.isNotBlank()) {
+              Text(
+                text = confirmTimestamps,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.testTag("install_confirm_timestamps"),
               )
             }
             val shaLine =

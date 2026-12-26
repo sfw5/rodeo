@@ -101,6 +101,7 @@ object TermuxApkBuilder {
 
   const val BUILD_STATUS_FILENAME = ".build_status"
   const val BUILD_LOG_FILENAME = "last_build.log"
+  const val INSTALLED_VERSIONS_FILENAME = ".installed_versions"
 
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
@@ -671,12 +672,53 @@ object TermuxApkBuilder {
     """.trimIndent()
   }
 
+  fun collectInstalledVersionFloors(context: Context): Map<String, Long> {
+    val appCtx = context.applicationContext
+    val out = LinkedHashMap<String, Long>()
+    fun record(pkg: String) {
+      val clean = pkg.trim()
+      if (clean.isBlank() || out.containsKey(clean)) return
+      val vc = ApkPackageInstaller.getInstalledAppInfo(appCtx, clean)?.versionCode ?: 0L
+      if (vc > 0L) out[clean] = vc
+    }
+    record(appCtx.packageName)
+    runCatching {
+      com.example.widget.WidgetSyncEngine.loadSnapshot(appCtx).repos.forEach { repo ->
+        if (repo.apkPackageName.isNotBlank()) record(repo.apkPackageName)
+      }
+    }
+    runCatching {
+      val pm = appCtx.packageManager
+      val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+      val infos =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+        } else {
+          @Suppress("DEPRECATION")
+          pm.queryIntentActivities(intent, 0)
+        }
+      infos.forEach { ri ->
+        val pkg = ri.activityInfo?.packageName.orEmpty()
+        if (pkg.isNotBlank()) record(pkg)
+      }
+    }
+    return out
+  }
+
+  private fun formatInstalledFloorsForShell(floors: Map<String, Long>): String {
+    if (floors.isEmpty()) return ""
+    return floors.entries
+      .filter { (pkg, vc) -> pkg.isNotBlank() && vc > 0L && !pkg.contains('\n') && !pkg.contains('=') }
+      .joinToString("\n") { (pkg, vc) -> "$pkg=$vc" }
+  }
+
   private fun buildBumpVersionFunction(): String {
     return """
       bump_project_version() {
         local sroot="${'$'}{1:-}"
         local slug="${'$'}{2:-app}"
         local floor_vc="${'$'}{3:-0}"
+        local floors_blob="${'$'}{4:-}"
         case "${'$'}floor_vc" in ''|*[!0-9]*) floor_vc=0 ;; esac
         local gf=""
         for cand in "${'$'}sroot/app/build.gradle.kts" "${'$'}sroot/app/build.gradle"; do
@@ -691,14 +733,26 @@ object TermuxApkBuilder {
           app_id="${'$'}(grep -E 'applicationId[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
           [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E 'namespace[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
         fi
+        if [ -n "${'$'}app_id" ] && [ -n "${'$'}floors_blob" ]; then
+          local map_vc="${'$'}(printf '%s\n' "${'$'}floors_blob" | awk -F= -v pkg="${'$'}app_id" '$1 == pkg {print $2; exit}' 2>/dev/null || true)"
+          case "${'$'}map_vc" in
+            ''|*[!0-9]*) ;;
+            *)
+              local map_floor=${'$'}((map_vc + 1))
+              [ "${'$'}map_floor" -gt "${'$'}floor_vc" ] && floor_vc="${'$'}map_floor"
+              ;;
+          esac
+        fi
         local vkey="${'$'}(printf '%s' "${'$'}{app_id:-${'$'}slug}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_${'$'}//')"
         [ -n "${'$'}vkey" ] || vkey="default"
         local vfile="${'$'}HOME/.archivewatcher/ver_${'$'}vkey"
         local prev_seq=1
         local prev_vc=1
+        local prev_vn=""
         if [ -f "${'$'}vfile" ]; then
           prev_seq="${'$'}(awk -F: '{print $1}' "${'$'}vfile" 2>/dev/null || echo 1)"
           prev_vc="${'$'}(awk -F: '{print $2}' "${'$'}vfile" 2>/dev/null || echo 1)"
+          prev_vn="${'$'}(awk -F: '{print $3}' "${'$'}vfile" 2>/dev/null || true)"
         fi
         case "${'$'}prev_seq" in ''|*[!0-9]*) prev_seq=1 ;; esac
         case "${'$'}prev_vc" in ''|*[!0-9]*) prev_vc=1 ;; esac
@@ -711,7 +765,7 @@ object TermuxApkBuilder {
         case "${'$'}now_sec" in ''|*[!0-9]*) now_sec=1704067202 ;; esac
         local ts_vc=${'$'}((now_sec - $UNIFIED_VERSION_EPOCH_BASE_SEC))
         [ "${'$'}ts_vc" -lt 2 ] && ts_vc=2
-        local utc_stamp="${'$'}(date -u +%y%m%d.%H%M 2>/dev/null || echo 260101.0000)"
+        local utc_stamp="${'$'}(date -u +%y%m%d.%H%M%S 2>/dev/null || echo 260101.000001)"
         NEXT_SEQ=${'$'}((prev_seq + 1))
         NEXT_VC="${'$'}ts_vc"
         [ "${'$'}prev_vc" -ge "${'$'}NEXT_VC" ] && NEXT_VC=${'$'}((prev_vc + 1))
@@ -724,7 +778,8 @@ object TermuxApkBuilder {
         fi
         [ -n "${'$'}major_minor" ] || major_minor="1.0"
         NEXT_VN="${'$'}{major_minor}.${'$'}{utc_stamp}"
-        printf '%s:%s\n' "${'$'}NEXT_SEQ" "${'$'}NEXT_VC" > "${'$'}vfile"
+        [ -n "${'$'}prev_vn" ] && [ "${'$'}NEXT_VN" = "${'$'}prev_vn" ] && NEXT_VN="${'$'}{NEXT_VN}.${'$'}{NEXT_SEQ}"
+        printf '%s:%s:%s\n' "${'$'}NEXT_SEQ" "${'$'}NEXT_VC" "${'$'}NEXT_VN" > "${'$'}vfile"
         export AW_VERSION_CODE="${'$'}NEXT_VC"
         export AW_VERSION_NAME="${'$'}NEXT_VN"
         export GITHUB_RUN_NUMBER="${'$'}NEXT_VC"
@@ -740,18 +795,18 @@ object TermuxApkBuilder {
           '      def comps = proj.extensions.findByName("androidComponents")' \
           '      if (comps != null) {' \
           '        appliedViaComponents = true' \
-          '        comps.finalizeDsl { ext ->' \
+          '        comps.finalizeDsl({ ext ->' \
           '          if (vcStr) { try { ext.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
           '          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
-          '        }' \
-          '        comps.onVariants(comps.selector().all()) { variant ->' \
+          '        } as org.gradle.api.Action)' \
+          '        comps.onVariants(comps.selector().all(), { variant ->' \
           '          variant.outputs.each { out ->' \
           '            if (vcStr) { try { out.versionCode.set(Integer.parseInt(vcStr)) } catch (Throwable ignored) {} }' \
           '            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable ignored) {} }' \
           '          }' \
-          '        }' \
+          '        } as org.gradle.api.Action)' \
           '      }' \
-          '    } catch (Throwable ignored) {}' \
+          '    } catch (Throwable ignored) { appliedViaComponents = false }' \
           '    if (!appliedViaComponents) {' \
           '      proj.afterEvaluate {' \
           '        try {' \
@@ -777,9 +832,11 @@ object TermuxApkBuilder {
     targetDir: String,
     returnPackageName: String,
     continuousWatch: Boolean = false,
+    installedVersionFloors: Map<String, Long> = emptyMap(),
   ): String {
     val qTarget = shellSingleQuote(targetDir)
     val qPkg = shellSingleQuote(returnPackageName)
+    val qFloors = shellSingleQuote(formatInstalledFloorsForShell(installedVersionFloors))
     val watchBlock =
       if (continuousWatch) {
         """
@@ -796,6 +853,7 @@ object TermuxApkBuilder {
     return """
       TARGET_DIR=$qTarget
       RETURN_PKG=$qPkg
+      INSTALLED_FLOORS=$qFloors
       PROCESSED_DIR="${'$'}TARGET_DIR/ArchiveWatcher_Processed"
       BUILT_DIR="${'$'}TARGET_DIR/$BUILT_APK_SUBFOLDER"
       DL_DIR="/storage/emulated/0/Download"
@@ -850,8 +908,9 @@ object TermuxApkBuilder {
             printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)' && has_gradle=1
             local has_primary_apk=0
             if [ "${'$'}has_gradle" -eq 1 ]; then
-              printf '%s\n' "${'$'}entries" | grep -qiE '(/outputs/apk/.*\.apk$|(^|/|[_-])app[-_](debug|release|universal).*\.apk$)' && \
-                printf '%s\n' "${'$'}entries" | grep -viE '(bridge|companion|helper|plugin|stub|androidTest|-unsigned)' | grep -qiE '\.apk$' && has_primary_apk=1
+              printf '%s\n' "${'$'}entries" | grep -viE '(^|/)\.build-outputs/|(^|/)build/intermediates/|(^|/)\.gradle/' | \
+                grep -qiE '(/outputs/apk/.*\.apk$|(^|/|[_-])app[-_](debug|release|universal).*\.apk$)' && \
+                printf '%s\n' "${'$'}entries" | grep -viE '(^|/)\.build-outputs/|(^|/)build/intermediates/|(^|/)\.gradle/|(bridge|companion|helper|plugin|stub|androidTest|-unsigned)' | grep -qiE '\.apk$' && has_primary_apk=1
             elif printf '%s\n' "${'$'}entries" | grep -qiE '\.apk$'; then
               has_primary_apk=1
             fi
@@ -875,6 +934,7 @@ object TermuxApkBuilder {
                 local top_items="${'$'}(find "${'$'}work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
                 local src_root="${'$'}work_dir"
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
+                rm -rf "${'$'}src_root/.build-outputs" 2>/dev/null || true
                 local log_file="${'$'}BUILT_DIR/last_build.log"
                 : > "${'$'}log_file"
                 echo "[ArchiveWatcher] Building zip: ${'$'}dest" >>"${'$'}log_file"
@@ -883,7 +943,7 @@ object TermuxApkBuilder {
                 NEXT_VC=2
                 NEXT_VN="1.0"
                 AW_VERSION_INIT_SCRIPT=""
-                bump_project_version "${'$'}src_root" "${'$'}stem" 0 || true
+                bump_project_version "${'$'}src_root" "${'$'}stem" 0 "${'$'}INSTALLED_FLOORS" || true
                 echo "[ArchiveWatcher] Build version: v${'$'}NEXT_VN (code=${'$'}NEXT_VC)" >>"${'$'}log_file"
                 [ -n "${'$'}{ANDROID_SDK_ROOT:-}" ] && printf 'sdk.dir=%s\n' "${'$'}ANDROID_SDK_ROOT" > "${'$'}src_root/local.properties"
                 local aapt_arg=""
@@ -982,6 +1042,7 @@ object TermuxApkBuilder {
     projectSlug: String = "",
     minVersionCode: Long = 0L,
     jobId: String = "",
+    installedVersionFloors: Map<String, Long> = emptyMap(),
   ): String {
     val normVariant = if (variant.trim().lowercase(Locale.US) == "release") "release" else "debug"
     val task = if (normVariant == "release") "assembleRelease" else "assembleDebug"
@@ -995,6 +1056,7 @@ object TermuxApkBuilder {
     val floorVc = minVersionCode.coerceAtLeast(0L)
     val jobStatusName = if (jobId.isNotBlank()) jobStatusFileName(jobId) else ""
     val qJobStatusName = shellSingleQuote(jobStatusName)
+    val qFloors = shellSingleQuote(formatInstalledFloorsForShell(installedVersionFloors))
 
     return """
       set -e
@@ -1005,6 +1067,7 @@ object TermuxApkBuilder {
       TASK=$qTask
       RETURN_PKG=$qPkg
       FLOOR_VC=$floorVc
+      INSTALLED_FLOORS=$qFloors
       STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
       JOB_STATUS_NAME=$qJobStatusName
       JOB_STATUS_FILE=""
@@ -1069,6 +1132,7 @@ object TermuxApkBuilder {
       else
         SRC_ROOT="${'$'}WORK_DIR"
       fi
+      rm -rf "${'$'}SRC_ROOT/.build-outputs" 2>/dev/null || true
       ${buildSyncKeystoreFunction()}
       ${buildBumpVersionFunction()}
       sync_keystore "${'$'}SRC_ROOT" "${'$'}(dirname "${'$'}OUT_DIR")/$KEYSTORE_VISIBLE_SUBFOLDER" | tee -a "${'$'}LOG_FILE"
@@ -1076,7 +1140,7 @@ object TermuxApkBuilder {
       NEXT_VC=2
       NEXT_VN="1.0"
       AW_VERSION_INIT_SCRIPT=""
-      bump_project_version "${'$'}SRC_ROOT" "${'$'}SLUG" "${'$'}FLOOR_VC"
+      bump_project_version "${'$'}SRC_ROOT" "${'$'}SLUG" "${'$'}FLOOR_VC" "${'$'}INSTALLED_FLOORS"
       echo "[ArchiveWatcher] Build version: v${'$'}NEXT_VN (code=${'$'}NEXT_VC)" | tee -a "${'$'}LOG_FILE"
       if ! command -v java >/dev/null 2>&1; then
         echo "[ERROR] Java (openjdk-17) is not installed in Termux" | tee -a "${'$'}LOG_FILE" >&2
@@ -1152,6 +1216,7 @@ object TermuxApkBuilder {
     val appCtx = context.applicationContext
     val slug = sanitizeProjectSlug(projectName.ifBlank { zipName })
     val jobId = "${slug}_${System.currentTimeMillis()}"
+    val installedFloors = collectInstalledVersionFloors(appCtx)
     val cmd =
       buildTermuxBuildCommand(
         inputPath = sharedInputPath,
@@ -1161,6 +1226,7 @@ object TermuxApkBuilder {
         projectSlug = slug,
         minVersionCode = minVersionCode,
         jobId = jobId,
+        installedVersionFloors = installedFloors,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)
@@ -1348,11 +1414,13 @@ object TermuxApkBuilder {
   ): TermuxLaunchResult {
     val appCtx = context.applicationContext
     val targetDir = resolveExportTargetDir(exportTreeUri)
+    val installedFloors = collectInstalledVersionFloors(appCtx)
     val cmd =
       buildDownloadsAutoPipelineCommand(
         targetDir = targetDir,
         returnPackageName = appCtx.packageName,
         continuousWatch = continuousWatch,
+        installedVersionFloors = installedFloors,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)

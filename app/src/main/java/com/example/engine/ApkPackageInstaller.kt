@@ -76,6 +76,8 @@ data class InstallConfirmationInfo(
   val signaturesMatch: Boolean,
   val apkSha256Prefix: String = "",
   val installedSha256Prefix: String = "",
+  val apkBuiltAtMs: Long = 0L,
+  val installedAtMs: Long = 0L,
 )
 
 object ApkPackageInstaller {
@@ -255,7 +257,10 @@ object ApkPackageInstaller {
   ): File? {
     if (apks.isEmpty()) return null
     if (apks.size == 1) return apks.first()
-    return apks.maxByOrNull { scoreApkCandidateFile(it, supportedAbis, preferredVariant) } ?: apks.first()
+    return apks.maxWithOrNull(
+      compareBy<File> { scoreApkCandidateFile(it, supportedAbis, preferredVariant) }
+        .thenBy { it.lastModified() },
+    ) ?: apks.first()
   }
 
   fun computeFileSha256(file: File?): String? {
@@ -581,6 +586,8 @@ object ApkPackageInstaller {
       signaturesMatch = sigMatch,
       apkSha256Prefix = apkShaPrefix,
       installedSha256Prefix = installedShaPrefix,
+      apkBuiltAtMs = apkFile.lastModified().coerceAtLeast(0L),
+      installedAtMs = installed?.lastUpdateTime ?: 0L,
     )
   }
 

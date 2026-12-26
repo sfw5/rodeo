@@ -378,13 +378,15 @@ private fun BuildProgressWidgetContent(
 
               Spacer(modifier = GlanceModifier.height(4.dp))
 
+              val widgetDetailLine =
+                if (isEffectivelyInstalled) {
+                  WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
+                } else {
+                  val tsSummary = WidgetSyncEngine.formatUpdateAndInstallTimestamps(item)
+                  if (tsSummary.isNotBlank()) "${item.detailText} · $tsSummary" else item.detailText
+                }
               Text(
-                text =
-                  if (isEffectivelyInstalled) {
-                    WidgetSyncEngine.formatInstalledDetail(item.runNumber, item.installedAtMs)
-                  } else {
-                    item.detailText
-                  },
+                text = widgetDetailLine,
                 style = TextStyle(color = textMuted, fontSize = 10.sp),
                 maxLines = 1,
               )

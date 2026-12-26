@@ -35,14 +35,16 @@ android {
       ZonedDateTime.ofInstant(
         Instant.ofEpochSecond(nowEpochSec),
         ZoneOffset.UTC,
-      ).format(DateTimeFormatter.ofPattern("yyMMdd.HHmm"))
+      ).format(DateTimeFormatter.ofPattern("yyMMdd.HHmmss"))
     versionCode =
-      providers.environmentVariable("AW_VERSION_CODE").orNull
+      (providers.gradleProperty("awVersionCode").orNull
+        ?: providers.environmentVariable("AW_VERSION_CODE").orNull)
         ?.toIntOrNull()
         ?.coerceIn(2, 2_147_000_000)
         ?: computedVersionCode
     versionName =
-      providers.environmentVariable("AW_VERSION_NAME").orNull
+      (providers.gradleProperty("awVersionName").orNull
+        ?: providers.environmentVariable("AW_VERSION_NAME").orNull)
         ?.takeIf { it.isNotBlank() }
         ?: "1.1.$utcBuildStamp"
 
