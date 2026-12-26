@@ -203,6 +203,9 @@ class WidgetSyncService : Service() {
         while (isActive) {
           val cfg = WidgetSyncEngine.loadConfig(applicationContext)
           val exportCfg = ExportFolderWatcher.loadConfig(applicationContext)
+          if (exportCfg.hasDownloadsAccess && exportFileObservers.isEmpty()) {
+            startExportFileObservers()
+          }
           var statusSummary = ""
           if (cfg.trackedRepos.isNotEmpty()) {
             val snap = WidgetSyncEngine.syncAllRepos(applicationContext, allowAutoDownload = true)
@@ -549,14 +552,17 @@ class WidgetSyncService : Service() {
       action: String,
       repoSlug: String? = null,
       forceInstall: Boolean = false,
-    ) {
+    ): Boolean {
       val intent =
         Intent(context, WidgetSyncService::class.java).apply {
           this.action = action
           if (!repoSlug.isNullOrBlank()) putExtra(EXTRA_REPO_SLUG, repoSlug)
           if (forceInstall) putExtra(EXTRA_FORCE_INSTALL, true)
         }
-      ContextCompat.startForegroundService(context, intent)
+      return runCatching {
+        ContextCompat.startForegroundService(context, intent)
+        true
+      }.getOrDefault(false)
     }
 
     fun startWatchTermuxBuild(

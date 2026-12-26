@@ -151,13 +151,12 @@ object ApkPackageInstaller {
     installer: PackageInstaller,
     packageName: String?,
   ) {
+    val cleanTarget = packageName?.trim().orEmpty()
+    if (cleanTarget.isBlank()) return
     runCatching {
       installer.mySessions.forEach { info ->
-        val matches =
-          packageName.isNullOrBlank() ||
-            info.appPackageName.isNullOrBlank() ||
-            info.appPackageName == packageName
-        if (matches) {
+        val sessionPkg = info.appPackageName?.trim().orEmpty()
+        if (sessionPkg.isNotBlank() && sessionPkg == cleanTarget) {
           runCatching { installer.abandonSession(info.sessionId) }
         }
       }
@@ -758,6 +757,10 @@ object ApkPackageInstaller {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+          setInstallScenario(PackageManager.INSTALL_SCENARIO_FAST)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+          setPackageSource(PackageInstaller.PACKAGE_SOURCE_STORE)
         }
       }
 
@@ -783,6 +786,10 @@ object ApkPackageInstaller {
           action = ApkInstallResultReceiver.ACTION_INSTALL_RESULT
           data = Uri.parse("archivewatcher://install/$sessionId")
           putExtra(ApkInstallResultReceiver.EXTRA_APK_PATH, apkFile.absolutePath)
+          putExtra(ApkInstallResultReceiver.EXTRA_SESSION_ID, sessionId)
+          if (parsed != null && parsed.packageName.isNotBlank()) {
+            putExtra(ApkInstallResultReceiver.EXTRA_TARGET_PACKAGE, parsed.packageName)
+          }
           putExtra(
             ApkInstallResultReceiver.EXTRA_REPO_LABEL,
             repoLabel.ifBlank { parsed?.packageName ?: apkFile.name },
@@ -821,6 +828,7 @@ object ApkPackageInstaller {
     apkFile: File,
     repoLabel: String = "",
     forceViewIntent: Boolean = false,
+    allowViewFallback: Boolean = true,
   ): InstallLaunchResult {
     if (!apkFile.exists() || !apkFile.isFile) {
       return InstallLaunchResult.Error("APK file not found: ${apkFile.name}")
@@ -847,7 +855,9 @@ object ApkPackageInstaller {
       InstallCompatibility.Compatible -> Unit
     }
 
-    val useViewFallback = forceViewIntent || shouldFallbackToViewIntent(apkFile.absolutePath)
+    val canUseViewFallback = allowViewFallback && hasActiveHost()
+    val useViewFallback =
+      forceViewIntent || (canUseViewFallback && shouldFallbackToViewIntent(apkFile.absolutePath))
     if (useViewFallback) {
       val parsed = inspectApkPackage(context.applicationContext, apkFile)
       abandonStaleSessionsForPackage(context.applicationContext.packageManager.packageInstaller, parsed?.packageName)
@@ -872,10 +882,14 @@ object ApkPackageInstaller {
       return sessionResult
     }
 
-    // Fallback to ACTION_VIEW only if PackageInstaller session could not be created
-    val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: context
+    if (!allowViewFallback || !hasActiveHost()) {
+      return sessionResult
+    }
+
+    // Fallback to ACTION_VIEW only when an active Activity host can present it
+    val host = activeHostRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: return sessionResult
     return runCatching {
-      host.startActivity(buildInstallerViewIntent(host, apkFile, addNewTaskFlag = host !is android.app.Activity))
+      host.startActivity(buildInstallerViewIntent(host, apkFile, addNewTaskFlag = false))
       val cb = activeHostOnDispatched
       activeHostOnDispatched = null
       if (cb != null) {

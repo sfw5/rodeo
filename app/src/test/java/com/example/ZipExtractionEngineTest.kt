@@ -3194,4 +3194,150 @@ class ZipExtractionEngineTest {
 
     tempApk.delete()
   }
+
+  @Test
+  fun `pending install map isolates concurrent packages and preserves pending approval notifications`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val prefs = context.getSharedPreferences("build_progress_widget_prefs", Context.MODE_PRIVATE)
+    prefs.edit().clear().commit()
+
+    val pkgA = "com.example.alpha"
+    val pkgB = "com.example.beta"
+    val now = System.currentTimeMillis()
+    val entryA =
+      org.json.JSONObject().apply {
+        put("repoSlug", "owner/alpha")
+        put("packageName", pkgA)
+        put("versionName", "1.1.261226.100001")
+        put("expectedVersionCode", 101L)
+        put("startedAtMs", now - 2_000L)
+        put("installSource", "github")
+      }
+    val entryB =
+      org.json.JSONObject().apply {
+        put("repoSlug", "owner/beta")
+        put("packageName", pkgB)
+        put("versionName", "1.1.261226.100002")
+        put("expectedVersionCode", 202L)
+        put("startedAtMs", now)
+        put("installSource", "termux")
+      }
+    prefs.edit()
+      .putString("pending_install_json", entryB.toString())
+      .putString(
+        "pending_installs_map_json",
+        org.json.JSONObject().apply {
+          put(pkgA, entryA)
+          put(pkgB, entryB)
+        }.toString(),
+      )
+      .commit()
+
+    assertEquals("owner/alpha", WidgetSyncEngine.loadPendingInstall(context, pkgA)?.repoSlug)
+    assertEquals("owner/beta", WidgetSyncEngine.loadPendingInstall(context, pkgB)?.repoSlug)
+
+    // Clearing B must leave A intact and promote A back as the fallback single entry
+    WidgetSyncEngine.clearPendingInstall(context, pkgB)
+    assertNull(WidgetSyncEngine.loadPendingInstall(context, pkgB))
+    assertEquals("owner/alpha", WidgetSyncEngine.loadPendingInstall(context, pkgA)?.repoSlug)
+    assertEquals("owner/alpha", WidgetSyncEngine.loadPendingInstall(context)?.repoSlug)
+
+    // Pending system-install approval notification survives cancelBuildAlertNotifications and clears explicitly
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+    notifMgr.cancelAll()
+    org.robolectric.Shadows.shadowOf(context as android.app.Application)
+      .grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    com.example.widget.WidgetNotificationHelper.showPendingSystemInstallNotification(
+      context = context,
+      repoLabel = "movement",
+      apkPath = "/tmp/movement.apk",
+      confirmIntent = android.content.Intent("com.example.CONFIRM_TEST"),
+    )
+    val sysId = com.example.widget.WidgetNotificationHelper.pendingSystemInstallNotifId("movement")
+    assertNotNull(shadowNotifMgr.getNotification(sysId))
+    com.example.widget.WidgetNotificationHelper.cancelBuildAlertNotifications(context)
+    assertNotNull(
+      "Pending system-install notification must survive foreground alert cleanup",
+      shadowNotifMgr.getNotification(sysId),
+    )
+    com.example.widget.WidgetNotificationHelper.cancelPendingSystemInstallNotification(context, "movement")
+    assertNull(shadowNotifMgr.getNotification(sysId))
+  }
+
+  @Test
+  fun `Termux version bump ignores commented applicationId and handles underscores and stale build-outputs`() {
+    val singleCmd =
+      com.example.engine.TermuxApkBuilder.buildTermuxBuildCommand(
+        inputPath = "/storage/emulated/0/Download/movement.zip",
+        outputDir = "/storage/emulated/0/Download/ai-studio/ArchiveWatcher_Built",
+        variant = "debug",
+        returnPackageName = "com.aistudio.archivewatcher.zpvktm",
+        projectSlug = "movement",
+      )
+    assertTrue(
+      "applicationId grep must anchor start of line to ignore comments",
+      singleCmd.contains("grep -E '^[[:space:]]*applicationId[[:space:]]*(=|[[:space:]])'"),
+    )
+    assertTrue(
+      "init script must hook finalizeDsl and onVariants independently with logging",
+      singleCmd.contains("finalizeDsl hook failed") && singleCmd.contains("onVariants hook failed"),
+    )
+
+    val dlCmd =
+      com.example.engine.TermuxApkBuilder.buildDownloadsAutoPipelineCommand(
+        targetDir = "/storage/emulated/0/Download/ai-studio",
+        returnPackageName = "com.aistudio.archivewatcher.zpvktm",
+      )
+    assertTrue(
+      "Downloads pipeline must remove/exclude .build-outputs before picking APKs",
+      dlCmd.contains("-name \".build-outputs\"") && dlCmd.contains("! -path \"*/.build-outputs/*\""),
+    )
+
+    val tempDir = kotlin.io.path.createTempDirectory("aw_ver_comment_test").toFile()
+    try {
+      val fakeProj = File(tempDir, "proj").apply { mkdirs() }
+      val appDir = File(fakeProj, "app").apply { mkdirs() }
+      File(appDir, "build.gradle.kts").writeText(
+        """
+        android {
+          defaultConfig {
+            // applicationId = "com.old.commented"
+            applicationId = "com.real.movement"
+            versionCode = 1_000
+            versionName = "1.2.0"
+          }
+        }
+        """.trimIndent(),
+      )
+      val fnStart = singleCmd.indexOf("bump_project_version() {")
+      val fnEnd = singleCmd.indexOf("\n      sync_keystore", fnStart).takeIf { it > fnStart }
+        ?: singleCmd.indexOf("\n      }\n", fnStart) + 9
+      val bumpFn = singleCmd.substring(fnStart, fnEnd)
+      val fakeHome = File(tempDir, "home").apply { mkdirs() }
+      File(fakeHome, ".archivewatcher").mkdirs()
+      val script = File(tempDir, "test_bump.sh")
+      script.writeText(
+        """
+        #!/usr/bin/env bash
+        set -e
+        export HOME="${fakeHome.absolutePath}"
+        $bumpFn
+        bump_project_version "${fakeProj.absolutePath}" "movement" 0 "com.real.movement=5000"
+        printf 'RESULT|%s|%s\n' "${'$'}AW_VERSION_CODE" "${'$'}AW_VERSION_NAME"
+        """.trimIndent(),
+      )
+      val proc = ProcessBuilder("bash", script.absolutePath).start()
+      val stdout = proc.inputStream.bufferedReader().readText()
+      val stderr = proc.errorStream.bufferedReader().readText()
+      assertEquals("bash test failed: $stderr", 0, proc.waitFor())
+      val resultLine = stdout.lineSequence().firstOrNull { it.startsWith("RESULT|") }.orEmpty().split("|")
+      assertTrue("Expected versionCode > 5000 from real package floor, got $stdout", resultLine.getOrNull(1)?.toLongOrNull() ?: 0L > 5000L)
+      assertTrue("Expected v1.2.yyMMdd.HHmmss, got $stdout", Regex("""^1\.2\.\d{6}\.\d{6}$""").matches(resultLine.getOrNull(2).orEmpty()))
+      val verFile = File(fakeHome, ".archivewatcher/ver_com.real.movement")
+      assertTrue("Expected version tracker keyed by real applicationId, not commented id", verFile.exists())
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
 }

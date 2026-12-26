@@ -289,6 +289,7 @@ object WidgetSyncEngine {
   private const val KEY_POLL_INTERVAL = "poll_interval_seconds"
   private const val KEY_SNAPSHOT = "snapshot_json"
   private const val KEY_PENDING_INSTALL = "pending_install_json"
+  private const val KEY_PENDING_INSTALLS_MAP = "pending_installs_map_json"
   private const val KEY_NOTIFIED_RUNS = "notified_runs"
   private const val KEY_NOTIFIED_STAGED_RUNS = "notified_staged_runs"
   private const val KEY_NOTIFIED_INSTALLED_RUNS = "notified_installed_runs"
@@ -1422,53 +1423,135 @@ object WidgetSyncEngine {
         put("installSource", resolvedSource.wire)
         put("apkFileName", apkFile.name)
       }
-    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val mapObj =
+      runCatching {
+        JSONObject(prefs.getString(KEY_PENDING_INSTALLS_MAP, "{}") ?: "{}")
+      }.getOrDefault(JSONObject())
+    mapObj.put(pkgInfo.packageName, json)
+    prefs.edit()
       .putString(KEY_PENDING_INSTALL, json.toString())
+      .putString(KEY_PENDING_INSTALLS_MAP, mapObj.toString())
       .commit()
   }
 
-  fun loadPendingInstall(context: Context): PendingInstall? {
-    val raw =
-      context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .getString(KEY_PENDING_INSTALL, null)
-    if (raw.isNullOrBlank()) return null
-    return runCatching {
-      val o = JSONObject(raw)
-      val pkg = o.optString("packageName").takeIf { it.isNotBlank() } ?: return null
-      PendingInstall(
-        repoSlug = o.optString("repoSlug").ifBlank { pkg },
-        packageName = pkg,
-        runNumber = o.optInt("runNumber", 0),
-        versionName = o.optString("versionName"),
-        expectedSha256 = o.optString("expectedSha256"),
-        prevLastUpdateTime = o.optLong("prevLastUpdateTime", 0L),
-        startedAtMs = o.optLong("startedAtMs", 0L),
-        expectedVersionCode = o.optLong("expectedVersionCode", 0L),
-        isReinstall = o.optBoolean("isReinstall", false),
-        installSource = InstallSource.fromWire(o.optString("installSource")),
-        apkFileName = o.optString("apkFileName"),
-      )
-    }.getOrNull()
+  private fun parsePendingInstallJson(o: JSONObject): PendingInstall? {
+    val pkg = o.optString("packageName").takeIf { it.isNotBlank() } ?: return null
+    return PendingInstall(
+      repoSlug = o.optString("repoSlug").ifBlank { pkg },
+      packageName = pkg,
+      runNumber = o.optInt("runNumber", 0),
+      versionName = o.optString("versionName"),
+      expectedSha256 = o.optString("expectedSha256"),
+      prevLastUpdateTime = o.optLong("prevLastUpdateTime", 0L),
+      startedAtMs = o.optLong("startedAtMs", 0L),
+      expectedVersionCode = o.optLong("expectedVersionCode", 0L),
+      isReinstall = o.optBoolean("isReinstall", false),
+      installSource = InstallSource.fromWire(o.optString("installSource")),
+      apkFileName = o.optString("apkFileName"),
+    )
   }
 
-  fun clearPendingInstall(context: Context) {
-    context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-      .edit()
-      .remove(KEY_PENDING_INSTALL)
-      .commit()
+  fun loadPendingInstall(context: Context, targetPackageName: String = ""): PendingInstall? {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val cleanPkg = targetPackageName.trim()
+    if (cleanPkg.isNotBlank()) {
+      val mapRaw = prefs.getString(KEY_PENDING_INSTALLS_MAP, null)
+      if (!mapRaw.isNullOrBlank()) {
+        val fromMap =
+          runCatching {
+            val mapObj = JSONObject(mapRaw)
+            mapObj.optJSONObject(cleanPkg)?.let(::parsePendingInstallJson)
+          }.getOrNull()
+        if (fromMap != null) return fromMap
+      }
+    }
+    val raw = prefs.getString(KEY_PENDING_INSTALL, null)
+    if (!raw.isNullOrBlank()) {
+      val single = runCatching { parsePendingInstallJson(JSONObject(raw)) }.getOrNull()
+      if (single != null && (cleanPkg.isBlank() || single.packageName.equals(cleanPkg, ignoreCase = true))) {
+        return single
+      }
+    }
+    if (cleanPkg.isBlank()) {
+      val mapRaw = prefs.getString(KEY_PENDING_INSTALLS_MAP, null)
+      if (!mapRaw.isNullOrBlank()) {
+        return runCatching {
+          val mapObj = JSONObject(mapRaw)
+          val keys = mapObj.keys()
+          var latest: PendingInstall? = null
+          while (keys.hasNext()) {
+            val candidate = mapObj.optJSONObject(keys.next())?.let(::parsePendingInstallJson) ?: continue
+            if (latest == null || candidate.startedAtMs >= latest.startedAtMs) {
+              latest = candidate
+            }
+          }
+          latest
+        }.getOrNull()
+      }
+    }
+    return null
+  }
+
+  fun clearPendingInstall(context: Context, targetPackageName: String = "") {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val cleanPkg = targetPackageName.trim()
+    if (cleanPkg.isBlank()) {
+      prefs.edit()
+        .remove(KEY_PENDING_INSTALL)
+        .remove(KEY_PENDING_INSTALLS_MAP)
+        .commit()
+      return
+    }
+    val editor = prefs.edit()
+    val mapObj =
+      runCatching {
+        JSONObject(prefs.getString(KEY_PENDING_INSTALLS_MAP, "{}") ?: "{}")
+      }.getOrDefault(JSONObject())
+    val matchingKey = mapObj.keys().asSequence().firstOrNull { it.equals(cleanPkg, ignoreCase = true) }
+    if (matchingKey != null) {
+      mapObj.remove(matchingKey)
+    }
+    if (mapObj.length() == 0) {
+      editor.remove(KEY_PENDING_INSTALLS_MAP)
+    } else {
+      editor.putString(KEY_PENDING_INSTALLS_MAP, mapObj.toString())
+    }
+    val singleRaw = prefs.getString(KEY_PENDING_INSTALL, null)
+    val singlePkg = singleRaw?.let { runCatching { JSONObject(it).optString("packageName") }.getOrNull() }.orEmpty()
+    if (singlePkg.isBlank() || singlePkg.equals(cleanPkg, ignoreCase = true)) {
+      val replacement =
+        runCatching {
+          var latest: JSONObject? = null
+          var latestTs = -1L
+          val it = mapObj.keys()
+          while (it.hasNext()) {
+            val obj = mapObj.optJSONObject(it.next()) ?: continue
+            val ts = obj.optLong("startedAtMs", 0L)
+            if (ts >= latestTs) {
+              latest = obj
+              latestTs = ts
+            }
+          }
+          latest
+        }.getOrNull()
+      if (replacement != null) editor.putString(KEY_PENDING_INSTALL, replacement.toString())
+      else editor.remove(KEY_PENDING_INSTALL)
+    }
+    editor.commit()
   }
 
   suspend fun verifyPendingInstall(
     context: Context,
     clearOnUnverified: Boolean = true,
+    targetPackageName: String = "",
   ): InstallConfirmation? = withContext(Dispatchers.IO) {
     pendingInstallMutex.withLock {
       val appCtx = context.applicationContext
-      val pending = loadPendingInstall(appCtx) ?: return@withLock null
+      val pending = loadPendingInstall(appCtx, targetPackageName) ?: return@withLock null
       val isRecent = (System.currentTimeMillis() - pending.startedAtMs) in -5_000L..120_000L
       if (clearOnUnverified || !isRecent) {
-        clearPendingInstall(appCtx)
+        clearPendingInstall(appCtx, pending.packageName)
       }
 
       var installed = ApkPackageInstaller.getInstalledAppInfo(appCtx, pending.packageName)
@@ -1502,7 +1585,7 @@ object WidgetSyncEngine {
       }
 
       if (installed != null && (shaMatches || freshUpdate || versionMatchAfterStart)) {
-        clearPendingInstall(appCtx)
+        clearPendingInstall(appCtx, pending.packageName)
         val wasUpdate = pending.prevLastUpdateTime > 0L || pending.isReinstall
         val confirmedAt = installed.lastUpdateTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         val liveSha = installed.apkSha256.orEmpty().ifBlank { pending.expectedSha256 }
@@ -2260,6 +2343,14 @@ object WidgetSyncEngine {
     attemptedAutoInstallKeys.clear()
   }
 
+  fun clearAutoInstallAttemptForPath(apkPath: String) {
+    if (apkPath.isBlank()) return
+    val canonical = runCatching { File(apkPath).canonicalPath }.getOrDefault(apkPath)
+    attemptedAutoInstallKeys.removeIf { key ->
+      key.startsWith("$canonical:") || key.startsWith("$apkPath:")
+    }
+  }
+
   /**
    * Automatically commits a PackageInstaller session with zero confirmation prompts when
    * hands-free auto-install is active. Deduplicates per unique APK file so a single build
@@ -2321,15 +2412,23 @@ object WidgetSyncEngine {
       isReinstall = installed != null,
       installSource = resolvedSource,
     )
-    return when (val result = ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile, repoLabel = cleanLabel)) {
+    return when (
+      val result =
+        ApkPackageInstaller.launchPackageInstaller(
+          context = appCtx,
+          apkFile = apkFile,
+          repoLabel = cleanLabel,
+          allowViewFallback = false,
+        )
+    ) {
       com.example.engine.InstallLaunchResult.Launched -> true
       com.example.engine.InstallLaunchResult.PermissionRequired -> {
-        clearPendingInstall(appCtx)
+        clearPendingInstall(appCtx, parsed?.packageName.orEmpty())
         attemptedAutoInstallKeys.remove(dedupeKey)
         false
       }
       is com.example.engine.InstallLaunchResult.SignatureMismatch -> {
-        clearPendingInstall(appCtx)
+        clearPendingInstall(appCtx, result.packageName)
         notifySignatureMismatch(
           repoSlug = cleanLabel,
           packageName = result.packageName,
@@ -2348,7 +2447,7 @@ object WidgetSyncEngine {
         false
       }
       is com.example.engine.InstallLaunchResult.Error -> {
-        clearPendingInstall(appCtx)
+        clearPendingInstall(appCtx, parsed?.packageName.orEmpty())
         attemptedAutoInstallKeys.remove(dedupeKey)
         notifyInstallFailure(cleanLabel, result.message)
         false
@@ -3312,9 +3411,9 @@ object WidgetSyncEngine {
 
   suspend fun markPackageInstalled(context: Context, packageName: String) {
     val appCtx = context.applicationContext
-    val pendingBefore = loadPendingInstall(appCtx)
+    val pendingBefore = loadPendingInstall(appCtx, targetPackageName = packageName)
     if (pendingBefore != null && pendingBefore.packageName.equals(packageName, ignoreCase = true)) {
-      if (verifyPendingInstall(appCtx) != null) return
+      if (verifyPendingInstall(appCtx, targetPackageName = packageName) != null) return
     }
     val before = loadSnapshot(appCtx)
     val snap = reconcileWithDevicePackages(appCtx, installedPkgHint = packageName)

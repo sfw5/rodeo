@@ -290,11 +290,16 @@ object WidgetNotificationHelper {
     mgr.cancelAll()
   }
 
+  private const val EXTRA_IS_PENDING_SYS_INSTALL = "aw_pending_sys_install"
+
   fun cancelBuildAlertNotifications(context: Context) {
     val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     runCatching {
       mgr.activeNotifications
-        .filter { it.id != SYNC_NOTIF_ID }
+        .filter { sbn ->
+          sbn.id != SYNC_NOTIF_ID &&
+            !sbn.notification.extras.getBoolean(EXTRA_IS_PENDING_SYS_INSTALL, false)
+        }
         .forEach { mgr.cancel(it.id) }
     }
   }
@@ -753,6 +758,15 @@ object WidgetNotificationHelper {
     mgr.notify(repoNotifId(cleanLabel), notif)
   }
 
+  fun pendingSystemInstallNotifId(repoLabel: String): Int =
+    repoNotifId("sys_install_${repoLabel.ifBlank { "App" }}")
+
+  fun cancelPendingSystemInstallNotification(context: Context, repoLabel: String) {
+    if (repoLabel.isBlank()) return
+    val mgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+    mgr.cancel(pendingSystemInstallNotifId(repoLabel))
+  }
+
   fun showPendingSystemInstallNotification(
     context: Context,
     repoLabel: String,
@@ -762,7 +776,7 @@ object WidgetNotificationHelper {
     if (!hasPermission(context)) return
     ensureChannels(context)
     val cleanLabel = repoLabel.ifBlank { File(apkPath).nameWithoutExtension.ifBlank { "App" } }
-    val notifId = repoNotifId("sys_install_$cleanLabel")
+    val notifId = pendingSystemInstallNotifId(cleanLabel)
     val directIntent =
       Intent(confirmIntent).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -774,6 +788,7 @@ object WidgetNotificationHelper {
         directIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
+    val extras = android.os.Bundle().apply { putBoolean(EXTRA_IS_PENDING_SYS_INSTALL, true) }
     val notif =
       NotificationCompat.Builder(context, CHANNEL_BUILDS)
         .setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -782,6 +797,7 @@ object WidgetNotificationHelper {
         .setPriority(NotificationCompat.PRIORITY_HIGH)
         .setAutoCancel(true)
         .setOnlyAlertOnce(true)
+        .addExtras(extras)
         .setContentIntent(directPi)
         .addAction(0, "Install", directPi)
         .build()

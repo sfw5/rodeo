@@ -19,6 +19,7 @@ import com.example.widget.WidgetPeriodicSyncJobService
 import com.example.widget.WidgetRepoStage
 import com.example.widget.WidgetSnapshot
 import com.example.widget.WidgetSyncEngine
+import com.example.widget.WidgetSyncService
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
@@ -840,6 +841,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   }
 
   private fun startMonitor() {
+    WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_START_MONITOR)
     monitorJob?.cancel()
     _uiState.update { it.copy(isMonitorRunning = true) }
     monitorJob =
@@ -849,11 +851,13 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           delay(intervalSec * 1000L)
           val config = WidgetSyncEngine.loadConfig(appCtx)
           if (!config.autoWatchEnabled) {
-            _uiState.update { it.copy(isMonitorRunning = false) }
+            _uiState.update { it.copy(isMonitorRunning = WidgetSyncService.isMonitorRunning.value) }
             break
           }
-          startSyncJob(emitReadyToast = false)
-          activeSyncJob?.join()
+          if (!WidgetSyncService.isMonitorRunning.value) {
+            startSyncJob(emitReadyToast = false)
+            activeSyncJob?.join()
+          }
         }
       }
   }
@@ -861,6 +865,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
   private fun stopMonitor() {
     monitorJob?.cancel()
     monitorJob = null
+    if (WidgetSyncService.isMonitorRunning.value) {
+      WidgetSyncService.start(appCtx, WidgetSyncService.ACTION_STOP_MONITOR)
+    }
     _uiState.update { it.copy(isMonitorRunning = false) }
   }
 
@@ -1065,7 +1072,7 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     reloadState()
     viewModelScope.launch(Dispatchers.IO) {
       val config = WidgetSyncEngine.loadConfig(appCtx)
-      if (config.autoWatchEnabled && monitorJob?.isActive != true) {
+      if (config.autoWatchEnabled && (monitorJob?.isActive != true || !WidgetSyncService.isMonitorRunning.value)) {
         startMonitor()
       }
     }

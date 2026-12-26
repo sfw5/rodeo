@@ -24,9 +24,11 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
     val appCtx = context.applicationContext
     val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
     val statusMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE).orEmpty()
-    val pkgName = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME).orEmpty()
+    val targetPkg =
+      intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME).orEmpty()
+        .ifBlank { intent.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty() }
     val apkPath = intent.getStringExtra(EXTRA_APK_PATH).orEmpty()
-    val repoLabel = intent.getStringExtra(EXTRA_REPO_LABEL).orEmpty().ifBlank { pkgName.ifBlank { "App" } }
+    val repoLabel = intent.getStringExtra(EXTRA_REPO_LABEL).orEmpty().ifBlank { targetPkg.ifBlank { "App" } }
 
     when (status) {
       PackageInstaller.STATUS_PENDING_USER_ACTION -> {
@@ -44,7 +46,9 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
           if (canLaunchUi) {
             ApkPackageInstaller.dispatchUserActionIntent(appCtx, confirmIntent).onFailure { err ->
               ApkPackageInstaller.onSessionFinished(apkPath)
-              WidgetSyncEngine.clearPendingInstall(appCtx)
+              WidgetSyncEngine.clearPendingInstall(appCtx, targetPackageName = targetPkg)
+              WidgetSyncEngine.clearAutoInstallAttemptForPath(apkPath)
+              com.example.widget.WidgetNotificationHelper.cancelPendingSystemInstallNotification(appCtx, repoLabel)
               WidgetSyncEngine.notifyInstallFailure(
                 repoLabel,
                 err.message ?: "Could not open Android update prompt",
@@ -60,15 +64,21 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
           }
         } else {
           ApkPackageInstaller.onSessionFinished(apkPath)
+          WidgetSyncEngine.clearAutoInstallAttemptForPath(apkPath)
         }
       }
 
       PackageInstaller.STATUS_SUCCESS -> {
         ApkPackageInstaller.onSessionFinished(apkPath)
+        com.example.widget.WidgetNotificationHelper.cancelPendingSystemInstallNotification(appCtx, repoLabel)
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
           try {
-            val confirmed = WidgetSyncEngine.verifyPendingInstall(appCtx)
+            val confirmed =
+              WidgetSyncEngine.verifyPendingInstall(
+                context = appCtx,
+                targetPackageName = targetPkg,
+              )
             WidgetSyncEngine.reconcileWithDevicePackages(appCtx)
             val toastText =
               if (confirmed != null) {
@@ -89,13 +99,16 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
 
       PackageInstaller.STATUS_FAILURE_ABORTED -> {
         ApkPackageInstaller.onSessionFinished(apkPath)
-        WidgetSyncEngine.clearPendingInstall(appCtx)
+        com.example.widget.WidgetNotificationHelper.cancelPendingSystemInstallNotification(appCtx, repoLabel)
+        WidgetSyncEngine.clearPendingInstall(appCtx, targetPackageName = targetPkg)
+        WidgetSyncEngine.clearAutoInstallAttemptForPath(apkPath)
         WidgetSyncEngine.notifyInstallFailure(repoLabel, "Install cancelled for $repoLabel.")
       }
 
       else -> {
         ApkPackageInstaller.onSessionFinished(apkPath)
-        WidgetSyncEngine.clearPendingInstall(appCtx)
+        com.example.widget.WidgetNotificationHelper.cancelPendingSystemInstallNotification(appCtx, repoLabel)
+        WidgetSyncEngine.clearPendingInstall(appCtx, targetPackageName = targetPkg)
         val apkFile = apkPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() }
         val compat = apkFile?.let { ApkPackageInstaller.checkInstallCompatibility(appCtx, it) }
         val isSigConflict =
@@ -103,6 +116,9 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
             status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
             statusMsg.contains("UPDATE_INCOMPATIBLE", ignoreCase = true) ||
             statusMsg.contains("SIGNATURES", ignoreCase = true)
+        if (!isSigConflict) {
+          WidgetSyncEngine.clearAutoInstallAttemptForPath(apkPath)
+        }
         val friendly =
           when {
             compat is InstallCompatibility.SignatureMismatch -> compat.message
@@ -120,7 +136,7 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
           }
         val resolvedPkg =
           (compat as? InstallCompatibility.SignatureMismatch)?.packageName
-            ?: pkgName.ifBlank { apkFile?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }.orEmpty() }
+            ?: targetPkg.ifBlank { apkFile?.let { ApkPackageInstaller.inspectApkPackage(appCtx, it)?.packageName }.orEmpty() }
         val stillInstalled =
           resolvedPkg.isNotBlank() && ApkPackageInstaller.getInstalledAppInfo(appCtx, resolvedPkg) != null
         if (isSigConflict && apkFile != null && stillInstalled) {
@@ -159,5 +175,7 @@ class ApkInstallResultReceiver : BroadcastReceiver() {
     const val ACTION_INSTALL_RESULT = "com.example.action.APK_INSTALL_RESULT"
     const val EXTRA_APK_PATH = "extra_apk_path"
     const val EXTRA_REPO_LABEL = "extra_repo_label"
+    const val EXTRA_TARGET_PACKAGE = "extra_target_package"
+    const val EXTRA_SESSION_ID = "extra_session_id"
   }
 }

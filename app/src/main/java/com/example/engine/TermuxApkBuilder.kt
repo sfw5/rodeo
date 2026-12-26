@@ -730,8 +730,8 @@ object TermuxApkBuilder {
         [ -z "${'$'}gf" ] && gf="${'$'}(find "${'$'}sroot" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -exec grep -l "applicationId" {} + 2>/dev/null | head -n1 || true)"
         local app_id=""
         if [ -n "${'$'}gf" ]; then
-          app_id="${'$'}(grep -E 'applicationId[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
-          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E 'namespace[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+          app_id="${'$'}(grep -E '^[[:space:]]*applicationId[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
+          [ -z "${'$'}app_id" ] && app_id="${'$'}(grep -E '^[[:space:]]*namespace[[:space:]]*(=|[[:space:]])' "${'$'}gf" | head -n1 | tr "'" '"' | awk -F'"' '{print $2}' || true)"
         fi
         if [ -n "${'$'}app_id" ] && [ -n "${'$'}floors_blob" ]; then
           local map_vc="${'$'}(printf '%s\n' "${'$'}floors_blob" | awk -F= -v pkg="${'$'}app_id" '$1 == pkg {print $2; exit}' 2>/dev/null || true)"
@@ -758,7 +758,7 @@ object TermuxApkBuilder {
         case "${'$'}prev_vc" in ''|*[!0-9]*) prev_vc=1 ;; esac
         local cur_vc=1
         if [ -n "${'$'}gf" ]; then
-          cur_vc="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9]+).*/\2/' || true)"
+          cur_vc="${'$'}(grep -E '^[[:space:]]*versionCode([[:space:]]*=|[[:space:]]+)[0-9_]+' "${'$'}gf" | head -n1 | sed -E 's/.*versionCode([[:space:]]*=|[[:space:]]+)([0-9_]+).*/\2/' | tr -d '_' || true)"
           case "${'$'}cur_vc" in ''|*[!0-9]*) cur_vc=1 ;; esac
         fi
         local now_sec="${'$'}(date -u +%s 2>/dev/null || echo 1704067202)"
@@ -789,35 +789,54 @@ object TermuxApkBuilder {
           '  def vcStr = (proj.findProperty("awVersionCode") ?: System.getenv("AW_VERSION_CODE"))?.toString()?.trim()' \
           '  def vnStr = (proj.findProperty("awVersionName") ?: System.getenv("AW_VERSION_NAME"))?.toString()?.trim()' \
           '  if (!vcStr && !vnStr) return' \
+          '  def vcInt = null' \
+          '  if (vcStr) { try { vcInt = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
           '  proj.plugins.withId("com.android.application") {' \
-          '    def appliedViaComponents = false' \
-          '    try {' \
-          '      def comps = proj.extensions.findByName("androidComponents")' \
-          '      if (comps != null) {' \
-          '        appliedViaComponents = true' \
+          '    def comps = null' \
+          '    try { comps = proj.extensions.findByName("androidComponents") } catch (Throwable ignored) {}' \
+          '    def applied = false' \
+          '    if (comps != null) {' \
+          '      try {' \
           '        comps.finalizeDsl({ ext ->' \
-          '          if (vcStr) { try { ext.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
-          '          if (vnStr) { try { ext.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
-          '        } as org.gradle.api.Action)' \
-          '        comps.onVariants(comps.selector().all(), { variant ->' \
-          '          variant.outputs.each { out ->' \
-          '            if (vcStr) { try { out.versionCode.set(Integer.parseInt(vcStr)) } catch (Throwable ignored) {} }' \
-          '            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable ignored) {} }' \
+          '          if (vcInt != null) {' \
+          '            try { ext.defaultConfig.versionCode = vcInt } catch (Throwable e1) { try { ext.defaultConfig.setVersionCode(vcInt) } catch (Throwable e2) { proj.logger.warn("[ArchiveWatcher] finalizeDsl versionCode failed: " + e2) } }' \
+          '          }' \
+          '          if (vnStr) {' \
+          '            try { ext.defaultConfig.versionName = vnStr } catch (Throwable e1) { try { ext.defaultConfig.setVersionName(vnStr) } catch (Throwable e2) { proj.logger.warn("[ArchiveWatcher] finalizeDsl versionName failed: " + e2) } }' \
           '          }' \
           '        } as org.gradle.api.Action)' \
-          '      }' \
-          '    } catch (Throwable ignored) { appliedViaComponents = false }' \
-          '    if (!appliedViaComponents) {' \
+          '        applied = true' \
+          '      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] finalizeDsl hook failed: " + e) }' \
+          '      try {' \
+          '        comps.onVariants(comps.selector().all(), { variant ->' \
+          '          variant.outputs.each { out ->' \
+          '            if (vcInt != null) { try { out.versionCode.set(vcInt) } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] variant versionCode failed: " + e) } }' \
+          '            if (vnStr) { try { out.versionName.set(vnStr) } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] variant versionName failed: " + e) } }' \
+          '          }' \
+          '        } as org.gradle.api.Action)' \
+          '        applied = true' \
+          '      } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] onVariants hook failed: " + e) }' \
+          '    }' \
+          '    if (!applied) {' \
           '      proj.afterEvaluate {' \
           '        try {' \
           '          def androidExt = proj.extensions.findByName("android")' \
           '          if (androidExt != null && androidExt.defaultConfig != null) {' \
-          '            if (vcStr) { try { androidExt.defaultConfig.versionCode = Integer.parseInt(vcStr) } catch (Throwable ignored) {} }' \
-          '            if (vnStr) { try { androidExt.defaultConfig.versionName = vnStr } catch (Throwable ignored) {} }' \
+          '            if (vcInt != null) { androidExt.defaultConfig.versionCode = vcInt }' \
+          '            if (vnStr) { androidExt.defaultConfig.versionName = vnStr }' \
           '          }' \
-          '        } catch (Throwable ignored) {}' \
+          '          if (androidExt != null && androidExt.hasProperty("applicationVariants")) {' \
+          '            androidExt.applicationVariants.all { v ->' \
+          '              v.outputs.all { o ->' \
+          '                if (vcInt != null && o.respondsTo("setVersionCodeOverride")) { o.setVersionCodeOverride(vcInt) }' \
+          '                if (vnStr && o.respondsTo("setVersionNameOverride")) { o.setVersionNameOverride(vnStr) }' \
+          '              }' \
+          '            }' \
+          '          }' \
+          '        } catch (Throwable e) { proj.logger.warn("[ArchiveWatcher] afterEvaluate version override failed: " + e) }' \
           '      }' \
           '    }' \
+          '    proj.logger.lifecycle("[ArchiveWatcher] Version override queued: v" + (vnStr ?: "?") + " (code=" + (vcInt ?: "?") + ")")' \
           '  }' \
           '}' > "${'$'}AW_VERSION_INIT_SCRIPT" 2>/dev/null || AW_VERSION_INIT_SCRIPT=""
         if [ -n "${'$'}gf" ]; then
@@ -918,9 +937,10 @@ object TermuxApkBuilder {
               local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}tmp_apk" && mkdir -p "${'$'}tmp_apk"
               unzip -q -o "${'$'}dest" "*.apk" "*.APK" -d "${'$'}tmp_apk" >/dev/null 2>&1 || unzip -q -o "${'$'}dest" -d "${'$'}tmp_apk" >/dev/null 2>&1 || true
-              local best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*app*debug*.apk" -o -type f -iname "*app*release*.apk" | grep -viE '(androidTest|-unsigned|bridge|companion|helper|plugin|stub)' | sort | head -n1 || true)"
-              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" ! -iname "*companion*" ! -iname "*helper*" | sort | head -n1 || true)"
-              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
+              find "${'$'}tmp_apk" -type d \( -name ".build-outputs" -o -name ".gradle" \) -exec rm -rf {} + 2>/dev/null || true
+              local best_apk="${'$'}(find "${'$'}tmp_apk" -type f \( -iname "*app*debug*.apk" -o -iname "*app*release*.apk" \) ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" | grep -viE '(androidTest|-unsigned|bridge|companion|helper|plugin|stub)' | sort | head -n1 || true)"
+              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" ! -iname "*companion*" ! -iname "*helper*" | sort | head -n1 || true)"
+              [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" | sort | head -n1 || true)"
               if [ -n "${'$'}best_apk" ] && [ -f "${'$'}best_apk" ]; then
                 cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem.apk"
                 printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
