@@ -231,6 +231,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetRepoVariant = viewModel::setRepoVariantPreference,
             onSelectExportFolder = viewModel::selectExportFolder,
             onClearExportFolder = viewModel::clearExportFolder,
+            onSetAutoPipelineEnabled = viewModel::setAutoPipelineEnabled,
             onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
             onToggleNotifications = viewModel::setNotificationsEnabled,

@@ -20,10 +20,10 @@ class BackgroundResumeReceiver : BroadcastReceiver() {
     val appCtx = context.applicationContext
     WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
     val cfg = WidgetSyncEngine.loadConfig(appCtx)
-    val exportReady = ExportFolderWatcher.loadConfig(appCtx).isPipelineReady
+    val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
     val termuxReady =
       TermuxApkBuilder.loadConfig(appCtx).let { it.isTermuxInstalled && it.hasRunCommandPermission }
-    if (cfg.autoWatchEnabled || exportReady || termuxReady) {
+    if (cfg.autoWatchEnabled || (exportCfg.autoPipelineEnabled && (exportCfg.isPipelineReady || termuxReady))) {
       WidgetPeriodicSyncJobService.scheduleFollowUpCheck(appCtx, delayMs = 15_000L)
     }
   }

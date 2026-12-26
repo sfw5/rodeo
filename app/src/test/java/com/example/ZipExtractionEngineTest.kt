@@ -4209,6 +4209,40 @@ class ZipExtractionEngineTest {
       sandbox.deleteRecursively()
     }
   }
+
+  @Test
+  fun `autoPipelineEnabled persists across loadConfig and gates runFullExportSweep`() = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+
+    val defaultCfg = com.example.engine.ExportFolderWatcher.loadConfig(context)
+    assertTrue("Expected Auto Pipeline enabled by default", defaultCfg.autoPipelineEnabled)
+
+    val readyCfg =
+      com.example.engine.ExportFolderConfig(
+        treeUri = "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+        autoPipelineEnabled = false,
+      )
+    assertTrue("isPipelineReady must stay true for configured folder", readyCfg.isPipelineReady)
+    assertFalse("isPipelineActive must be false when Auto Pipeline is disabled", readyCfg.isPipelineActive)
+
+    val savedOff = com.example.engine.ExportFolderWatcher.saveAutoPipelineEnabled(context, false)
+    assertFalse(savedOff.autoPipelineEnabled)
+    assertFalse(com.example.engine.ExportFolderWatcher.loadConfig(context).autoPipelineEnabled)
+
+    val sweepWhileOff =
+      com.example.engine.ExportBuildPipeline.runFullExportSweep(
+        context = context,
+        ignoreProcessed = false,
+        dispatchReadyToUiOrNotify = false,
+      )
+    assertTrue("Expected no ready APKs when Auto Pipeline is disabled", sweepWhileOff.readyApks.isEmpty())
+    assertEquals("Expected no newly queued builds when Auto Pipeline is disabled", 0, sweepWhileOff.enqueuedCount)
+    assertNull("Expected no started Termux job when Auto Pipeline is disabled", sweepWhileOff.startedJob)
+
+    val savedOn = com.example.engine.ExportFolderWatcher.saveAutoPipelineEnabled(context, true)
+    assertTrue(savedOn.autoPipelineEnabled)
+    assertTrue(com.example.engine.ExportFolderWatcher.loadConfig(context).autoPipelineEnabled)
+  }
 }
 
 

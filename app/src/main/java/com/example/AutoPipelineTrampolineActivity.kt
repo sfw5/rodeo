@@ -49,6 +49,28 @@ class AutoPipelineTrampolineActivity : Activity() {
       return
     }
 
+    if (!exportCfg.autoPipelineEnabled) {
+      CoroutineScope(Dispatchers.IO).launch {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Paused")
+      }
+      WidgetNotificationHelper.showDeduplicatedToast(
+        context = appCtx,
+        dedupeKey = "auto_pipe_disabled",
+        message = "Auto Pipeline is turned off in Settings",
+        cooldownMs = 15_000L,
+        suppressInForeground = false,
+        duration = Toast.LENGTH_SHORT,
+      )
+      startActivity(
+        Intent(appCtx, MainActivity::class.java).apply {
+          flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+          putExtra(MainActivity.EXTRA_OPEN_EXPORT_SETTINGS, true)
+        },
+      )
+      finishSilently()
+      return
+    }
+
     if (!termuxCfg.isTermuxInstalled && !exportCfg.isPipelineReady) {
       CoroutineScope(Dispatchers.IO).launch {
         AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Allow Download")

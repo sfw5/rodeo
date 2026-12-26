@@ -193,6 +193,7 @@ class WidgetSyncService : Service() {
                     context = applicationContext,
                     ignoreProcessed = false,
                     dispatchReadyToUiOrNotify = true,
+                    ignoreDisabled = true,
                   )
                 if (!summary.scanResult.errorMessage.isNullOrBlank()) {
                   WidgetNotificationHelper.showInstallErrorNotification(
@@ -230,7 +231,9 @@ class WidgetSyncService : Service() {
             val snap = WidgetSyncEngine.syncAllRepos(applicationContext, allowAutoDownload = true)
             statusSummary = snap.summaryText
           }
-          if (exportCfg.isPipelineReady || TermuxApkBuilder.loadConfig(applicationContext).let { it.isTermuxInstalled && it.hasRunCommandPermission }) {
+          if (exportCfg.autoPipelineEnabled &&
+            (exportCfg.isPipelineReady || TermuxApkBuilder.loadConfig(applicationContext).let { it.isTermuxInstalled && it.hasRunCommandPermission })
+          ) {
             val sweep =
               ExportBuildPipeline.runFullExportSweep(
                 context = applicationContext,
@@ -323,6 +326,7 @@ class WidgetSyncService : Service() {
     fileObserverDebounceJob =
       scope.launch {
         delay(2_000L)
+        if (!ExportFolderWatcher.loadConfig(applicationContext).autoPipelineEnabled) return@launch
         ExportBuildPipeline.runFullExportSweep(
           context = applicationContext,
           ignoreProcessed = false,

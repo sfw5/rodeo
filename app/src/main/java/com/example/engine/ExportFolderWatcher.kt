@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 data class ExportFolderConfig(
   val treeUri: String = "",
   val folderLabel: String = "",
+  val autoPipelineEnabled: Boolean = true,
   val autoInstallEnabled: Boolean = true,
   val moveZipsBeforeInstall: Boolean = true,
   val moveDestTreeUri: String = "",
@@ -31,6 +32,9 @@ data class ExportFolderConfig(
 ) {
   val isPipelineReady: Boolean
     get() = treeUri.isNotBlank() || hasDownloadsAccess
+
+  val isPipelineActive: Boolean
+    get() = autoPipelineEnabled && isPipelineReady
 }
 
 data class ExportedApkCandidate(
@@ -75,6 +79,7 @@ object ExportFolderWatcher {
   private const val PREFS_NAME = "export_folder_watcher_prefs"
   private const val KEY_TREE_URI = "export_tree_uri"
   private const val KEY_FOLDER_LABEL = "export_folder_label"
+  private const val KEY_AUTO_PIPELINE_ENABLED = "export_auto_pipeline_enabled"
   private const val KEY_PROCESSED_ZIPS = "export_processed_zips"
   const val DEFAULT_PROCESSED_SUBFOLDER = "ArchiveWatcher_Processed"
   private const val MAX_EXTRACT_MB = 512
@@ -154,12 +159,22 @@ object ExportFolderWatcher {
     return ExportFolderConfig(
       treeUri = rawUri,
       folderLabel = label,
+      autoPipelineEnabled = prefs.getBoolean(KEY_AUTO_PIPELINE_ENABLED, true),
       autoInstallEnabled = true,
       moveZipsBeforeInstall = true,
       moveDestTreeUri = "",
       moveDestFolderLabel = destLabel,
       hasDownloadsAccess = downloadsAccess,
     )
+  }
+
+  fun saveAutoPipelineEnabled(context: Context, enabled: Boolean): ExportFolderConfig {
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_AUTO_PIPELINE_ENABLED, enabled)
+      .commit()
+    return loadConfig(appCtx)
   }
 
   fun saveExportFolder(context: Context, treeUri: Uri): ExportFolderConfig {

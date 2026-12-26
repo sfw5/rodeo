@@ -95,6 +95,7 @@ fun SettingsTab(
   onSetRepoVariant: (String, String) -> Unit,
   onSelectExportFolder: (Uri) -> Unit,
   onClearExportFolder: () -> Unit,
+  onSetAutoPipelineEnabled: (Boolean) -> Unit,
   onOpenDownloadsAccess: () -> Unit,
   onTermuxPermissionResult: (Boolean) -> Unit,
   onToggleNotifications: (Boolean) -> Unit,
@@ -442,6 +443,7 @@ fun SettingsTab(
 
     // Downloads & Auto Pipeline (Root /Download All-Files access + optional SAF subfolder)
     item {
+      val autoPipelineEnabled = state.exportFolderConfig.autoPipelineEnabled
       val hasExportFolder = state.exportFolderConfig.treeUri.isNotBlank()
       val hasDownloadsAccess = state.exportFolderConfig.hasDownloadsAccess
       val termuxCfg = state.termuxConfig
@@ -453,16 +455,19 @@ fun SettingsTab(
       ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             Icon(
               imageVector = Icons.Outlined.FolderZip,
               contentDescription = null,
-              tint = MaterialTheme.colorScheme.primary,
+              tint =
+                if (autoPipelineEnabled) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
               modifier = Modifier.size(20.dp),
             )
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
               Text(
                 text = "Downloads & Auto Pipeline",
                 style = MaterialTheme.typography.titleMedium,
@@ -471,6 +476,8 @@ fun SettingsTab(
               Text(
                 text =
                   when {
+                    !autoPipelineEnabled ->
+                      "Paused — automatic .zip scanning & Termux builds are turned off"
                     hasDownloadsAccess && hasExportFolder ->
                       "Root /Download access granted + ${state.exportFolderConfig.folderLabel} · Catching Download/*.zip & subfolder .zips automatically"
                     hasDownloadsAccess ->
@@ -484,6 +491,11 @@ fun SettingsTab(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
+            Switch(
+              checked = autoPipelineEnabled,
+              onCheckedChange = onSetAutoPipelineEnabled,
+              modifier = Modifier.testTag("auto_pipeline_toggle"),
+            )
           }
 
           if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

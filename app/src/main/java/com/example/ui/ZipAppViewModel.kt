@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.*
 import com.example.widget.AssistantEvent
+import com.example.widget.AutoPipelineStatus
+import com.example.widget.AutoPipelineWidgetEngine
 import com.example.widget.BuildActivityEntry
 import com.example.widget.BuildActivityStore
 import com.example.widget.BuildActivityType
@@ -1383,6 +1385,50 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
       val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
       _uiState.update { it.copy(exportFolderConfig = exportCfg) }
       emitMessage("Cleared export folder")
+    }
+  }
+
+  fun setAutoPipelineEnabled(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val exportCfg = ExportFolderWatcher.saveAutoPipelineEnabled(appCtx, enabled)
+      WidgetPeriodicSyncJobService.ensureScheduled(appCtx)
+      _uiState.update {
+        it.copy(
+          exportFolderConfig = exportCfg,
+          lastExportScanStatus =
+            if (enabled) {
+              it.lastExportScanStatus?.takeUnless { s -> s == "Auto Pipeline paused" }
+            } else {
+              "Auto Pipeline paused"
+            },
+        )
+      }
+      if (!enabled) {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.SETUP, "Paused")
+        emitMessage("Auto Pipeline paused")
+      } else {
+        AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.READY)
+        emitMessage("Auto Pipeline enabled")
+        if (exportCfg.isPipelineReady) {
+          val sweep = runCatching { ExportBuildPipeline.runFullExportSweep(appCtx) }.getOrNull()
+          val recentJobs = TermuxApkBuilder.loadRecentJobs(appCtx)
+          val queuedCount = ExportBuildPipeline.getQueuedCount(appCtx)
+          val zips = ZipExtractionEngine(appCtx).listUsedZips()
+          _uiState.update {
+            it.copy(
+              termuxRecentJobs = recentJobs,
+              queuedTermuxBuildCount = queuedCount,
+              usedZips = zips,
+              lastExportScanStatus =
+                when {
+                  sweep?.startedJob != null -> "Started Termux build: ${sweep.startedJob.projectName}"
+                  sweep != null && sweep.readyApks.isNotEmpty() -> "Ready: ${sweep.readyApks.size} APK(s)"
+                  else -> it.lastExportScanStatus
+                },
+            )
+          }
+        }
+      }
     }
   }
 

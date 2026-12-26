@@ -30,10 +30,10 @@ class WidgetPeriodicSyncJobService : JobService() {
 
   override fun onStartJob(params: JobParameters?): Boolean {
     val cfg = WidgetSyncEngine.loadConfig(applicationContext)
-    val exportReady = ExportFolderWatcher.loadConfig(applicationContext).isPipelineReady
+    val exportCfg = ExportFolderWatcher.loadConfig(applicationContext)
     val termuxReady =
       TermuxApkBuilder.loadConfig(applicationContext).let { it.isTermuxInstalled && it.hasRunCommandPermission }
-    val canRunExportSweep = exportReady || termuxReady
+    val canRunExportSweep = exportCfg.autoPipelineEnabled && (exportCfg.isPipelineReady || termuxReady)
     if (!cfg.autoWatchEnabled && !canRunExportSweep) {
       jobFinished(params, false)
       return false
@@ -103,12 +103,12 @@ class WidgetPeriodicSyncJobService : JobService() {
     fun ensureScheduled(context: Context) {
       val appCtx = context.applicationContext
       val cfg = WidgetSyncEngine.loadConfig(appCtx)
-      val exportReady = ExportFolderWatcher.loadConfig(appCtx).isPipelineReady
+      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
       val termuxReady =
         TermuxApkBuilder.loadConfig(appCtx).let { it.isTermuxInstalled && it.hasRunCommandPermission }
       val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
       val shouldWatchGitHub = cfg.autoWatchEnabled && cfg.trackedRepos.isNotEmpty()
-      val shouldWatchExports = exportReady || termuxReady
+      val shouldWatchExports = exportCfg.autoPipelineEnabled && (exportCfg.isPipelineReady || termuxReady)
       if (!shouldWatchGitHub && !shouldWatchExports) {
         scheduler.cancel(JOB_ID)
         scheduler.cancel(JOB_ID_FOLLOWUP)
@@ -136,11 +136,11 @@ class WidgetPeriodicSyncJobService : JobService() {
     fun scheduleFollowUpCheck(context: Context, delayMs: Long = 30_000L) {
       val appCtx = context.applicationContext
       val cfg = WidgetSyncEngine.loadConfig(appCtx)
-      val exportReady = ExportFolderWatcher.loadConfig(appCtx).isPipelineReady
+      val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
       val termuxReady =
         TermuxApkBuilder.loadConfig(appCtx).let { it.isTermuxInstalled && it.hasRunCommandPermission }
       val shouldWatchGitHub = cfg.autoWatchEnabled && cfg.trackedRepos.isNotEmpty()
-      val shouldWatchExports = exportReady || termuxReady
+      val shouldWatchExports = exportCfg.autoPipelineEnabled && (exportCfg.isPipelineReady || termuxReady)
       if (!shouldWatchGitHub && !shouldWatchExports) return
       val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
       val safeDelay = delayMs.coerceIn(10_000L, 10L * 60L * 1000L)

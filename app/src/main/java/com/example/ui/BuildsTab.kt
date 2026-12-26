@@ -617,6 +617,7 @@ fun BuildsTab(
 
             // Automated Export & /Download Pipeline Strip
             if (showDownloadsBanner) {
+              val autoPipelineEnabled = state.exportFolderConfig.autoPipelineEnabled
               val termuxNeedsPerm =
                 state.termuxConfig.isTermuxInstalled && !state.termuxConfig.hasRunCommandPermission
               val needsDownloadsAccess =
@@ -635,7 +636,9 @@ fun BuildsTab(
                   Icon(
                     imageVector = Icons.Outlined.FolderZip,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint =
+                      if (autoPipelineEnabled) MaterialTheme.colorScheme.primary
+                      else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp),
                   )
                   Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -644,7 +647,7 @@ fun BuildsTab(
                         if (state.exportFolderConfig.hasDownloadsAccess) "Download/" else "Download/*.zip"
                       }
                     Text(
-                      text = "Auto Pipeline · $label",
+                      text = if (autoPipelineEnabled) "Auto Pipeline · $label" else "Auto Pipeline · Paused",
                       style = MaterialTheme.typography.titleSmall,
                       color = MaterialTheme.colorScheme.onSurface,
                       maxLines = 1,
@@ -653,6 +656,8 @@ fun BuildsTab(
                     Text(
                       text =
                         when {
+                          !autoPipelineEnabled ->
+                            "Turned off in Settings"
                           needsDownloadsAccess ->
                             "Grant All-Files access to catch .zips saved directly in Download/"
                           else ->
@@ -664,14 +669,14 @@ fun BuildsTab(
                       overflow = TextOverflow.Ellipsis,
                     )
                   }
-                  if (needsDownloadsAccess) {
+                  if (autoPipelineEnabled && needsDownloadsAccess) {
                     FilledTonalButton(
                       onClick = onOpenDownloadsAccess,
                       modifier = Modifier.height(48.dp).testTag("builds_allow_downloads_button"),
                     ) {
                       Text("Allow", maxLines = 1)
                     }
-                  } else if (termuxNeedsPerm) {
+                  } else if (autoPipelineEnabled && termuxNeedsPerm) {
                     FilledTonalButton(
                       onClick = { termuxPermissionLauncher.launch(com.example.engine.TermuxApkBuilder.PERMISSION_RUN_COMMAND) },
                       modifier = Modifier.height(48.dp).testTag("builds_allow_termux_button"),

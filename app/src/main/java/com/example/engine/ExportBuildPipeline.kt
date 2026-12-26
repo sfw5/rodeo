@@ -376,11 +376,16 @@ object ExportBuildPipeline {
     context: Context,
     ignoreProcessed: Boolean = false,
     dispatchReadyToUiOrNotify: Boolean = true,
+    ignoreDisabled: Boolean = false,
     launcher: (Context, QueuedTermuxBuild) -> TermuxLaunchResult = ::defaultTermuxLauncher,
   ): ExportSweepSummary = withContext(Dispatchers.IO) {
     val appCtx = context.applicationContext
     val exportCfg = ExportFolderWatcher.loadConfig(appCtx)
     val termuxCfg = TermuxApkBuilder.loadConfig(appCtx)
+
+    if (!exportCfg.autoPipelineEnabled && !ignoreDisabled) {
+      return@withContext ExportSweepSummary(queuedRemaining = getQueuedCount(appCtx))
+    }
 
     // When direct /Download access isn't granted yet, let Termux's background sweep move & build
     // Download/*.zip into the SAF export folder (only if no active build is already running).
