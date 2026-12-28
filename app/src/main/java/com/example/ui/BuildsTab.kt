@@ -177,7 +177,8 @@ fun BuildsTab(
   val isTermuxReady =
     latestTermuxJob?.let {
       it.statusText.contains("APK ready", ignoreCase = true) ||
-        it.statusText.startsWith("Built", ignoreCase = true)
+        it.statusText.startsWith("Built", ignoreCase = true) ||
+        it.statusText.startsWith("Installed", ignoreCase = true)
     } == true
   val isTermuxRunning =
     latestTermuxJob != null &&

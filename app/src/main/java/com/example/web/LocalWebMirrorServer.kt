@@ -189,6 +189,26 @@ object LocalWebMirrorServer {
           )
         }
 
+        req.method == "GET" && cleanPath == "/api/shortcut" -> {
+          val query = req.path.substringAfter('?', "")
+          val os =
+            query.split('&')
+              .firstOrNull { it.startsWith("os=", ignoreCase = true) }
+              ?.substringAfter('=')
+              .orEmpty()
+              .ifBlank { "win" }
+          val port = _activePort.value.takeIf { it > 0 } ?: DEFAULT_PORT
+          val spec = WebShortcutScripts.forOs(os = os, port = port)
+          writeResponse(
+            out = out,
+            statusCode = 200,
+            statusText = "OK",
+            contentType = spec.contentType,
+            body = spec.content.toByteArray(Charsets.UTF_8),
+            extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"${spec.fileName}\""),
+          )
+        }
+
         req.method == "POST" && cleanPath.startsWith("/api/actions/") -> {
           val bodyJson =
             runCatching {
@@ -396,19 +416,32 @@ object LocalWebMirrorServer {
           if (ApkPackageInstaller.hasActiveHost()) {
             ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile, repoLabel = label)
           } else {
-            val trampoline =
+            val installIntent =
               Intent(appCtx, InstallTrampolineActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 putExtra(WidgetNotificationHelper.EXTRA_INSTALL_APK_PATH, apkFile.absolutePath)
                 putExtra(WidgetNotificationHelper.EXTRA_REPO_SLUG, label)
+                putExtra(WidgetNotificationHelper.EXTRA_CANCEL_NOTIF_ID, WidgetNotificationHelper.UNIFIED_NOTIF_ID)
               }
-            val started = runCatching { appCtx.startActivity(trampoline); true }.getOrDefault(false)
-            if (started) InstallLaunchResult.Launched
-            else ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile, repoLabel = label)
+            WidgetNotificationHelper.showWebInstallNotification(
+              context = appCtx,
+              repoLabel = label,
+              apkPath = apkFile.absolutePath,
+              confirmIntent = installIntent,
+            )
+            val installResult = ApkPackageInstaller.launchPackageInstaller(appCtx, apkFile, repoLabel = label)
+            if (installResult !is InstallLaunchResult.Launched) {
+              WidgetNotificationHelper.cancelPendingSystemInstallNotification(
+                context = appCtx,
+                repoLabel = label,
+                apkPath = apkFile.absolutePath,
+              )
+            }
+            installResult
           }
         _stateChangedEvents.tryEmit(Unit)
         when (result) {
-          InstallLaunchResult.Launched -> 200 to jsonOk("Install prompt opened on phone")
+          InstallLaunchResult.Launched -> 200 to jsonOk("Install notification sent to phone")
           InstallLaunchResult.PermissionRequired ->
             200 to JSONObject().apply {
               put("ok", false)
@@ -644,12 +677,16 @@ object LocalWebMirrorServer {
     statusText: String,
     contentType: String,
     body: ByteArray,
+    extraHeaders: Map<String, String> = emptyMap(),
   ) {
     val header =
       buildString {
         append("HTTP/1.1 ").append(statusCode).append(' ').append(statusText).append("\r\n")
         append("Content-Type: ").append(contentType).append("\r\n")
         append("Content-Length: ").append(body.size).append("\r\n")
+        extraHeaders.forEach { (k, v) ->
+          append(k).append(": ").append(v).append("\r\n")
+        }
         append("Cache-Control: no-store\r\n")
         append("X-Content-Type-Options: nosniff\r\n")
         append("Connection: close\r\n\r\n")

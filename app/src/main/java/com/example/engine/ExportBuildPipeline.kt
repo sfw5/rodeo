@@ -586,15 +586,30 @@ object ExportBuildPipeline {
       return@withContext null
     }
 
-    // Success path: locate newly produced APK (explicit doneApkPath -> newest in outputDir -> full scan)
+    // Success path: detect whether Termux already installed the APK via ADB, then locate the APK
+    val rawLiveDone =
+      TermuxApkBuilder.readLiveBuildStatus(outputDir, jobId)
+        ?.takeIf { it.state == "DONE" && it.detail.isNotBlank() }
+        ?.detail
+        .orEmpty()
+    val rawDoneSignal = doneApkPath.ifBlank { rawLiveDone }
+    val installedViaAdb = rawDoneSignal.startsWith(TermuxApkBuilder.ADB_INSTALLED_PREFIX)
+    val resolvedDonePath =
+      if (installedViaAdb) {
+        rawDoneSignal.removePrefix(TermuxApkBuilder.ADB_INSTALLED_PREFIX).trim()
+      } else {
+        rawDoneSignal.trim()
+      }
+
     val explicitApk =
-      doneApkPath
+      resolvedDonePath
         .takeIf { it.isNotBlank() }
         ?.let(::File)
         ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
-        ?: TermuxApkBuilder.readLiveBuildStatus(outputDir, jobId)
-          ?.takeIf { it.state == "DONE" && it.detail.isNotBlank() }
-          ?.detail
+        ?: rawLiveDone
+          .removePrefix(TermuxApkBuilder.ADB_INSTALLED_PREFIX)
+          .trim()
+          .takeIf { it.isNotBlank() }
           ?.let(::File)
           ?.takeIf { it.exists() && it.isFile && it.length() > 0L }
         ?: outputDir.takeIf { it.isNotBlank() }?.let { dir ->
@@ -621,7 +636,16 @@ object ExportBuildPipeline {
       stagedPrimary = stageBuiltApkForInstall(appCtx, explicitApk, explicitApk.name)
     }
 
-    if (stagedPrimary != null) {
+    if (installedViaAdb) {
+      handleAdbInstalledCompletion(
+        appCtx = appCtx,
+        staged = stagedPrimary,
+        fallbackLabel = projectName.ifBlank { explicitApk?.name ?: "Export" },
+        fallbackApkPath = explicitApk?.absolutePath ?: resolvedDonePath,
+        jobId = jobId,
+        projectName = projectName,
+      )
+    } else if (stagedPrimary != null) {
       dispatchReadyApkForInstall(
         context = appCtx,
         staged = stagedPrimary,
@@ -654,6 +678,74 @@ object ExportBuildPipeline {
     // Automatically advance to the next queued export .zip if any
     drainQueue(appCtx, launcher)
     stagedPrimary
+  }
+
+  private suspend fun handleAdbInstalledCompletion(
+    appCtx: Context,
+    staged: StagedExportApk?,
+    fallbackLabel: String,
+    fallbackApkPath: String,
+    jobId: String,
+    projectName: String,
+  ) {
+    val label = staged?.displayLabel?.ifBlank { fallbackLabel } ?: fallbackLabel
+    val apkPath = staged?.apkFile?.absolutePath ?: fallbackApkPath
+    val pkgName = staged?.packageName.orEmpty()
+    val versionName = staged?.versionName.orEmpty()
+    val isUpdate = staged?.isUpdate ?: true
+    val nowMs = System.currentTimeMillis()
+
+    if (jobId.isNotBlank() || projectName.isNotBlank()) {
+      TermuxApkBuilder.updateJobStatus(
+        context = appCtx,
+        jobId = jobId,
+        projectName = projectName.ifBlank { label },
+        statusText = "Installed via ADB ($label)",
+        builtApkPath = apkPath,
+      )
+    }
+    AutoPipelineWidgetEngine.saveAndUpdateWidget(appCtx, AutoPipelineStatus.DONE, "ADB OK")
+
+    com.example.widget.BuildActivityStore.record(
+      appCtx,
+      com.example.widget.BuildActivityEntry(
+        id = "installed:termux_adb:${jobId.ifBlank { label.lowercase(Locale.US) }}",
+        type = com.example.widget.BuildActivityType.INSTALLED,
+        title = projectName.ifBlank { label },
+        detail = listOfNotNull(
+          versionName.takeIf { it.isNotBlank() }?.let { "v$it" },
+          "Installed via ADB",
+        ).joinToString(" · "),
+        source = com.example.widget.InstallSource.EXPORTS,
+        timestampMs = nowMs,
+      ),
+    )
+
+    if (pkgName.isNotBlank()) {
+      runCatching { WidgetSyncEngine.markPackageInstalled(appCtx, pkgName) }
+      val widgetCfg = WidgetSyncEngine.loadConfig(appCtx)
+      if (widgetCfg.notificationsEnabled && WidgetNotificationHelper.hasPermission(appCtx)) {
+        WidgetNotificationHelper.showInstalledNotification(
+          context = appCtx,
+          packageName = pkgName,
+          repoSlug = projectName.ifBlank { label },
+          installedAtMs = nowMs,
+          isUpdate = isUpdate,
+          versionName = versionName,
+        )
+      }
+    }
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
+
+    TermuxApkBuilder.emitStatusEvent(
+      TermuxStatusEvent.AdbInstalled(
+        jobId = jobId,
+        projectName = projectName.ifBlank { label },
+        apkPath = apkPath,
+        displayLabel = label,
+        packageName = pkgName,
+      ),
+    )
   }
 
   /**

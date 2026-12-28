@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.engine.*
 import com.example.web.LocalWebMirrorServer
+import com.example.web.WebShortcutScripts
 import com.example.widget.AssistantEvent
 import com.example.widget.AutoPipelineStatus
 import com.example.widget.AutoPipelineWidgetEngine
@@ -1442,6 +1443,17 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
+  fun setTermuxInstallViaAdbEnabled(enabled: Boolean) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val updatedCfg = TermuxApkBuilder.setInstallViaAdbEnabled(appCtx, enabled)
+      _uiState.update { it.copy(termuxConfig = updatedCfg) }
+      emitMessage(
+        if (enabled) "Termux ADB auto-install enabled"
+        else "Using Archive Watcher installer after Termux build",
+      )
+    }
+  }
+
   fun setNotificationsEnabled(enabled: Boolean) {
     viewModelScope.launch(Dispatchers.IO) {
       WidgetSyncEngine.saveNotificationsEnabled(appCtx, enabled)
@@ -1558,6 +1570,30 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { appCtx.startActivity(chooser) }
+      }
+    }
+  }
+
+  fun shareWebShortcut(os: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      val port = _uiState.value.webDashboardPort.takeIf { it > 0 } ?: LocalWebMirrorServer.DEFAULT_PORT
+      val spec = WebShortcutScripts.forOs(os = os, port = port)
+      val file = File(appCtx.cacheDir, spec.fileName)
+      runCatching { file.writeText(spec.content) }
+      if (file.exists()) {
+        val uri = FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+          type = "text/plain"
+          putExtra(Intent.EXTRA_STREAM, uri)
+          putExtra(Intent.EXTRA_SUBJECT, spec.fileName)
+          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share ${spec.fileName}").apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { appCtx.startActivity(chooser) }
+      } else {
+        emitMessage("Could not create ${spec.fileName}")
       }
     }
   }
@@ -1708,6 +1744,10 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
               } else {
                 emitMessage("Built ${event.displayLabel} — installing automatically")
               }
+            }
+            is TermuxStatusEvent.AdbInstalled -> {
+              reloadState()
+              emitMessage("Installed via ADB: ${event.displayLabel}")
             }
             is TermuxStatusEvent.Failed -> {
               reloadState()

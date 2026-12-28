@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentHashMap
 data class TermuxConfig(
   val autoBuildSourceZipsEnabled: Boolean = true,
   val buildVariant: String = "debug",
+  val installViaAdbEnabled: Boolean = true,
   val isTermuxInstalled: Boolean = false,
   val hasRunCommandPermission: Boolean = false,
 )
@@ -59,6 +60,14 @@ sealed interface TermuxStatusEvent {
     val projectName: String,
     val apkPath: String,
     val displayLabel: String,
+  ) : TermuxStatusEvent
+
+  data class AdbInstalled(
+    val jobId: String,
+    val projectName: String,
+    val apkPath: String,
+    val displayLabel: String,
+    val packageName: String,
   ) : TermuxStatusEvent
 
   data class Failed(
@@ -102,6 +111,7 @@ object TermuxApkBuilder {
   const val BUILD_STATUS_FILENAME = ".build_status"
   const val BUILD_LOG_FILENAME = "last_build.log"
   const val INSTALLED_VERSIONS_FILENAME = ".installed_versions"
+  const val ADB_INSTALLED_PREFIX = "ADB_INSTALLED:"
 
   const val BUILT_APK_SUBFOLDER = "ArchiveWatcher_Built"
   const val SHARED_SOURCES_SUBFOLDER = "ArchiveWatcher_Sources"
@@ -110,16 +120,28 @@ object TermuxApkBuilder {
 
   private const val PREFS_NAME = "termux_apk_builder_prefs"
   private const val KEY_RECENT_JOBS = "termux_recent_jobs_json"
+  private const val KEY_INSTALL_VIA_ADB = "termux_install_via_adb_enabled"
   private const val MAX_RECENT_JOBS = 8
 
   fun loadConfig(context: Context): TermuxConfig {
     val appCtx = context.applicationContext
+    val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     return TermuxConfig(
       autoBuildSourceZipsEnabled = true,
       buildVariant = "debug",
+      installViaAdbEnabled = prefs.getBoolean(KEY_INSTALL_VIA_ADB, true),
       isTermuxInstalled = isTermuxInstalled(appCtx),
       hasRunCommandPermission = hasRunCommandPermission(appCtx),
     )
+  }
+
+  fun setInstallViaAdbEnabled(context: Context, enabled: Boolean): TermuxConfig {
+    val appCtx = context.applicationContext
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putBoolean(KEY_INSTALL_VIA_ADB, enabled)
+      .commit()
+    return loadConfig(appCtx)
   }
 
   fun isTermuxInstalled(context: Context): Boolean {
@@ -384,7 +406,7 @@ object TermuxApkBuilder {
         local st="${'$'}{1:-BUILDING}"
         local sl="${'$'}{2:-app}"
         local dt="${'$'}{3:-}"
-        dt="${'$'}(printf '%s' "${'$'}dt" | tr '\r\n|' '   ' | cut -c1-180)"
+        dt="${'$'}(printf '%s' "${'$'}dt" | tr '\r\n|' '   ' | cut -c1-240)"
         local ts="${'$'}(date +%s 2>/dev/null || echo 0)"
         local payload="${'$'}st|${'$'}sl|${'$'}dt|${'$'}ts"
         if [ -n "${'$'}{JOB_STATUS_FILE:-}" ]; then
@@ -1224,7 +1246,7 @@ AW_AIDL_JAVA_EOF
     return "termux-setup-storage && mkdir -p ~/.termux ~/.archivewatcher ~/.android ~/$KEYSTORE_VISIBLE_SUBFOLDER && " +
       "(grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || " +
       "echo 'allow-external-apps = true' >> ~/.termux/termux.properties) && " +
-      "pkg update -y && pkg install -y openjdk-17 unzip aapt2 && " +
+      "pkg update -y && pkg install -y openjdk-17 unzip aapt2 android-tools && " +
       "if [ ! -f ~/.archivewatcher/shared-debug.keystore ]; then " +
       "keytool -genkeypair -noprompt -keystore ~/.archivewatcher/shared-debug.keystore " +
       "-storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 " +
@@ -1232,6 +1254,82 @@ AW_AIDL_JAVA_EOF
       "cp -f ~/.archivewatcher/shared-debug.keystore ~/.android/debug.keystore && " +
       "cp -f ~/.archivewatcher/shared-debug.keystore ~/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore && " +
       "ls -la ~/$KEYSTORE_VISIBLE_SUBFOLDER/debug.keystore ~/.archivewatcher/shared-debug.keystore"
+  }
+
+  /**
+   * One-time Termux command to install `android-tools` (`adb`) and pair/connect local Wireless
+   * Debugging so Termux builds can run `adb install -r -d -t` automatically.
+   */
+  fun buildTermuxAdbSetupCommand(): String {
+    return """
+      pkg install -y android-tools && mkdir -p ~/.archivewatcher && \
+      if adb devices | awk 'NR>1 && ${'$'}2=="device" {found=1} END {exit !found}'; then
+        adb devices -l
+        echo "[ArchiveWatcher] Termux ADB is connected and ready."
+      else
+        echo "Enable Developer options -> Wireless debugging -> Pair device with pairing code:"
+        read -r -p "Pairing port (127.0.0.1:PORT): " PAIR_PORT
+        read -r -p "6-digit pairing code: " PAIR_CODE
+        adb pair "127.0.0.1:${'$'}PAIR_PORT" "${'$'}PAIR_CODE"
+        read -r -p "Wireless debugging connect port (shown on main screen): " CONN_PORT
+        adb connect "127.0.0.1:${'$'}CONN_PORT" && \
+        printf '127.0.0.1:%s\n' "${'$'}CONN_PORT" > ~/.archivewatcher/adb_target && \
+        adb devices -l
+      fi
+    """.trimIndent()
+  }
+
+  private fun buildAdbInstallHelperFunction(): String {
+    return """
+      resolve_adb_serial() {
+        if ! command -v adb >/dev/null 2>&1; then
+          command -v pkg >/dev/null 2>&1 && pkg install -y android-tools >/dev/null 2>&1 || true
+        fi
+        command -v adb >/dev/null 2>&1 || return 1
+        local serial=""
+        serial="${'$'}(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+        if [ -z "${'$'}serial" ] && [ -f "${'$'}HOME/.archivewatcher/adb_target" ]; then
+          local saved_target
+          saved_target="${'$'}(tr -d '[:space:]' < "${'$'}HOME/.archivewatcher/adb_target" 2>/dev/null || true)"
+          if [ -n "${'$'}saved_target" ]; then
+            if command -v timeout >/dev/null 2>&1; then
+              timeout 5 adb connect "${'$'}saved_target" >/dev/null 2>&1 || true
+            else
+              adb connect "${'$'}saved_target" >/dev/null 2>&1 || true
+            fi
+            serial="${'$'}(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+          fi
+        fi
+        [ -n "${'$'}serial" ] || return 1
+        printf '%s' "${'$'}serial"
+      }
+
+      install_apk_via_adb() {
+        local apk_path="${'$'}{1:-}"
+        local slug="${'$'}{2:-app}"
+        local log_file="${'$'}{3:-}"
+        [ "${'$'}{AW_INSTALL_VIA_ADB:-1}" = "1" ] || return 1
+        [ -n "${'$'}apk_path" ] && [ -f "${'$'}apk_path" ] || return 1
+        local serial=""
+        serial="${'$'}(resolve_adb_serial || true)"
+        if [ -z "${'$'}serial" ]; then
+          [ -n "${'$'}log_file" ] && echo "[ArchiveWatcher] No online ADB device; falling back to Archive Watcher installer." >>"${'$'}log_file"
+          return 1
+        fi
+        write_status INSTALLING "${'$'}slug" "Installing via ADB (${'$'}serial)…"
+        local adb_out="" adb_rc=0
+        adb_out="${'$'}(adb -s "${'$'}serial" install -r -d -t "${'$'}apk_path" 2>&1)" || adb_rc=${'$'}?
+        [ -n "${'$'}log_file" ] && printf '[ArchiveWatcher] adb -s %s install -r -d -t %s\n%s\n' "${'$'}serial" "${'$'}apk_path" "${'$'}adb_out" >>"${'$'}log_file"
+        if [ "${'$'}adb_rc" -eq 0 ] && ! printf '%s\n' "${'$'}adb_out" | grep -qE '^Failure \['; then
+          ADB_SERIAL_USED="${'$'}serial"
+          case "${'$'}serial" in
+            *:*) printf '%s\n' "${'$'}serial" > "${'$'}HOME/.archivewatcher/adb_target" 2>/dev/null || true ;;
+          esac
+          return 0
+        fi
+        return 1
+      }
+    """.trimIndent()
   }
 
   /**
@@ -1526,14 +1624,16 @@ AW_AIDL_JAVA_EOF
     returnPackageName: String,
     continuousWatch: Boolean = false,
     installedVersionFloors: Map<String, Long> = emptyMap(),
+    installViaAdb: Boolean = true,
   ): String {
     val qTarget = shellSingleQuote(targetDir)
     val qPkg = shellSingleQuote(returnPackageName)
     val qFloors = shellSingleQuote(formatInstalledFloorsForShell(installedVersionFloors))
+    val adbFlag = if (installViaAdb) "1" else "0"
     val watchBlock =
       if (continuousWatch) {
         """
-          echo "[ArchiveWatcher] Auto pipeline watching /storage/emulated/0/Download every 3s (Ctrl+C to stop)..."
+          echo "[ArchiveWatcher] Auto pipeline watching /storage/emulated/0/Download (and ${'$'}TARGET_DIR) every 3s (Ctrl+C to stop)..."
           while true; do
             sweep_once || true
             sleep 3
@@ -1547,6 +1647,7 @@ AW_AIDL_JAVA_EOF
       TARGET_DIR=$qTarget
       RETURN_PKG=$qPkg
       INSTALLED_FLOORS=$qFloors
+      export AW_INSTALL_VIA_ADB="${'$'}{AW_INSTALL_VIA_ADB:-$adbFlag}"
       PROCESSED_DIR="${'$'}TARGET_DIR/ArchiveWatcher_Processed"
       BUILT_DIR="${'$'}TARGET_DIR/$BUILT_APK_SUBFOLDER"
       DL_DIR="/storage/emulated/0/Download"
@@ -1554,6 +1655,7 @@ AW_AIDL_JAVA_EOF
       mkdir -p "${'$'}TARGET_DIR" "${'$'}PROCESSED_DIR" "${'$'}BUILT_DIR" "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android"
       ${buildStatusHelperFunction()}
       setup_termux_toolchain_env
+      ${buildAdbInstallHelperFunction()}
       LOCK_DIR="${'$'}HOME/.archivewatcher/pipeline.lock"
       if [ -d "${'$'}LOCK_DIR" ]; then
         OLD_PID="${'$'}(cat "${'$'}LOCK_DIR/pid" 2>/dev/null || true)"
@@ -1564,7 +1666,7 @@ AW_AIDL_JAVA_EOF
       mkdir "${'$'}LOCK_DIR" 2>/dev/null || exit 0
       printf '%s' "${'$'}${'$'}" > "${'$'}LOCK_DIR/pid" 2>/dev/null || true
       trap 'rm -rf "${'$'}LOCK_DIR" 2>/dev/null || true' EXIT
-      write_status STARTED "pipeline" "Scanning Download/*.zip…"
+      write_status STARTED "pipeline" "Scanning AI Studio exports…"
       SEEN_FILE="${'$'}HOME/.archivewatcher/seen_downloads.txt"
       touch "${'$'}SEEN_FILE"
       command -v unzip >/dev/null 2>&1 || pkg install -y unzip >/dev/null 2>&1 || true
@@ -1573,11 +1675,16 @@ AW_AIDL_JAVA_EOF
       ${buildSyncKeystoreFunction()}
       ${buildBumpVersionFunction()}
       sweep_once() {
-        local produced=0
-        local zip_list="${'$'}(ls -1t "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP 2>/dev/null || true)"
+        local fallback_wake=0
+        local zip_list=""
+        if [ -d "${'$'}TARGET_DIR" ] && [ "${'$'}{TARGET_DIR%/}" != "${'$'}{DL_DIR%/}" ]; then
+          zip_list="${'$'}(ls -1t "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP "${'$'}TARGET_DIR"/*.zip "${'$'}TARGET_DIR"/*.ZIP 2>/dev/null || true)"
+        else
+          zip_list="${'$'}(ls -1t "${'$'}DL_DIR"/*.zip "${'$'}DL_DIR"/*.ZIP 2>/dev/null || true)"
+        fi
         while IFS= read -r z; do
           [ -n "${'$'}z" ] && [ -f "${'$'}z" ] || continue
-          [ -f "${'$'}{z}.crdownload" ] || [ -f "${'$'}{z}.part" ] || [ -f "${'$'}{z}.tmp" ] && continue
+          [ -f "${'$'}{z}.crdownload" ] || [ -f "${'$'}{z}.part" ] || [ -f "${'$'}{z}.tmp" ] || [ -f "${'$'}{z}.download" ] && continue
           local base="${'$'}(basename "${'$'}z")"
           local meta="${'$'}(stat -c '%s:%Y' "${'$'}z" 2>/dev/null || wc -c < "${'$'}z")"
           local fp="${'$'}{base}|${'$'}{meta}"
@@ -1596,7 +1703,7 @@ AW_AIDL_JAVA_EOF
           local dest="${'$'}PROCESSED_DIR/${'$'}base"
           [ -e "${'$'}dest" ] && dest="${'$'}PROCESSED_DIR/${'$'}(date +%s)_${'$'}base"
           if mv -f "${'$'}z" "${'$'}dest"; then
-            echo "[ArchiveWatcher] Moved ${'$'}base -> ${'$'}dest"
+            echo "[ArchiveWatcher] AI Studio export: ${'$'}base -> ${'$'}dest"
             local has_gradle=0
             printf '%s\n' "${'$'}entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)' && has_gradle=1
             local has_primary_apk=0
@@ -1607,31 +1714,44 @@ AW_AIDL_JAVA_EOF
             elif printf '%s\n' "${'$'}entries" | grep -qiE '\.apk$'; then
               has_primary_apk=1
             fi
+            local log_file="${'$'}BUILT_DIR/$BUILD_LOG_FILENAME"
             if [ "${'$'}has_primary_apk" -eq 1 ]; then
               local tmp_apk="${'$'}HOME/aw_builds/apk_${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}tmp_apk" && mkdir -p "${'$'}tmp_apk"
+              write_status UNZIPPING "${'$'}stem" "Unzipping AI Studio export…"
               unzip -q -o "${'$'}dest" "*.apk" "*.APK" -d "${'$'}tmp_apk" >/dev/null 2>&1 || unzip -q -o "${'$'}dest" -d "${'$'}tmp_apk" >/dev/null 2>&1 || true
               find "${'$'}tmp_apk" -type d \( -name ".build-outputs" -o -name ".gradle" \) -exec rm -rf {} + 2>/dev/null || true
               local best_apk="${'$'}(find "${'$'}tmp_apk" -type f \( -iname "*app*debug*.apk" -o -iname "*app*release*.apk" \) ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" | grep -viE '(androidTest|-unsigned|bridge|companion|helper|plugin|stub)' | sort | head -n1 || true)"
               [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" ! -iname "*companion*" ! -iname "*helper*" | sort | head -n1 || true)"
               [ -z "${'$'}best_apk" ] && best_apk="${'$'}(find "${'$'}tmp_apk" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" | sort | head -n1 || true)"
               if [ -n "${'$'}best_apk" ] && [ -f "${'$'}best_apk" ]; then
-                cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem.apk"
+                local ready_apk="${'$'}BUILT_DIR/${'$'}stem.apk"
+                cp -f "${'$'}best_apk" "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem.apk.tmp" "${'$'}ready_apk"
+                ADB_SERIAL_USED=""
+                if install_apk_via_adb "${'$'}ready_apk" "${'$'}stem" "${'$'}log_file"; then
+                  write_status DONE "${'$'}stem" "${ADB_INSTALLED_PREFIX}${'$'}ready_apk"
+                else
+                  write_status DONE "${'$'}stem" "${'$'}ready_apk"
+                  fallback_wake=${'$'}((fallback_wake + 1))
+                fi
                 printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
-                produced=${'$'}((produced + 1))
               fi
               rm -rf "${'$'}tmp_apk"
             elif [ "${'$'}has_gradle" -eq 1 ]; then
               local work_dir="${'$'}HOME/aw_builds/${'$'}{stem}_${'$'}${'$'}"
               rm -rf "${'$'}work_dir" && mkdir -p "${'$'}work_dir"
+              write_status UNZIPPING "${'$'}stem" "Unzipping AI Studio export…"
               if unzip -q -o "${'$'}dest" -d "${'$'}work_dir"; then
                 local top_items="${'$'}(find "${'$'}work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
                 local src_root="${'$'}work_dir"
                 [ "${'$'}(printf '%s\n' "${'$'}top_items" | wc -l)" -eq 1 ] && [ -d "${'$'}top_items" ] && src_root="${'$'}top_items"
                 rm -rf "${'$'}src_root/.build-outputs" 2>/dev/null || true
-                local log_file="${'$'}BUILT_DIR/last_build.log"
                 : > "${'$'}log_file"
-                echo "[ArchiveWatcher] Building zip: ${'$'}dest" >>"${'$'}log_file"
+                echo "[ArchiveWatcher] AI Studio zip: ${'$'}dest" >>"${'$'}log_file"
+                if [ -f "${'$'}src_root/metadata.json" ]; then
+                  local meta_name="${'$'}(grep -m1 '"name"' "${'$'}src_root/metadata.json" 2>/dev/null | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+                  [ -n "${'$'}meta_name" ] && echo "[ArchiveWatcher] Project: ${'$'}meta_name" >>"${'$'}log_file"
+                fi
                 sync_keystore "${'$'}src_root" "${'$'}TARGET_DIR/$KEYSTORE_VISIBLE_SUBFOLDER" >>"${'$'}log_file" 2>&1 || true
                 NEXT_SEQ=2
                 NEXT_VC=2
@@ -1662,11 +1782,17 @@ AW_AIDL_JAVA_EOF
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" | sort | head -n1 || true)"
                   [ -z "${'$'}built_apk" ] && built_apk="${'$'}(find "${'$'}src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
                   if [ -n "${'$'}built_apk" ] && [ -f "${'$'}built_apk" ]; then
+                    local ready_apk="${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk"
                     rm -f "${'$'}BUILT_DIR/${'$'}stem-"*"-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-debug.apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" 2>/dev/null || true
-                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk"
-                    write_status DONE "${'$'}stem" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk"
+                    cp -f "${'$'}built_apk" "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" && mv -f "${'$'}BUILT_DIR/${'$'}stem-v${'$'}NEXT_VN-debug.apk.tmp" "${'$'}ready_apk"
+                    ADB_SERIAL_USED=""
+                    if install_apk_via_adb "${'$'}ready_apk" "${'$'}stem" "${'$'}log_file"; then
+                      write_status DONE "${'$'}stem" "${ADB_INSTALLED_PREFIX}${'$'}ready_apk"
+                    else
+                      write_status DONE "${'$'}stem" "${'$'}ready_apk"
+                      fallback_wake=${'$'}((fallback_wake + 1))
+                    fi
                     printf '%s\n' "${'$'}fp" >> "${'$'}SEEN_FILE"
-                    produced=${'$'}((produced + 1))
                   fi
                 } || {
                   local short_err="${'$'}(extract_short_err "${'$'}log_file")"
@@ -1681,7 +1807,7 @@ AW_AIDL_JAVA_EOF
             fi
           fi
         done <<< "${'$'}zip_list"
-        if [ "${'$'}produced" -gt 0 ] && command -v am >/dev/null 2>&1; then
+        if [ "${'$'}fallback_wake" -gt 0 ] && command -v am >/dev/null 2>&1; then
           am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
         fi
       }
@@ -1738,6 +1864,7 @@ AW_AIDL_JAVA_EOF
     minVersionCode: Long = 0L,
     jobId: String = "",
     installedVersionFloors: Map<String, Long> = emptyMap(),
+    installViaAdb: Boolean = true,
   ): String {
     val normVariant = if (variant.trim().lowercase(Locale.US) == "release") "release" else "debug"
     val task = if (normVariant == "release") "assembleRelease" else "assembleDebug"
@@ -1752,6 +1879,7 @@ AW_AIDL_JAVA_EOF
     val jobStatusName = if (jobId.isNotBlank()) jobStatusFileName(jobId) else ""
     val qJobStatusName = shellSingleQuote(jobStatusName)
     val qFloors = shellSingleQuote(formatInstalledFloorsForShell(installedVersionFloors))
+    val adbFlag = if (installViaAdb) "1" else "0"
 
     return """
       set -e
@@ -1763,6 +1891,7 @@ AW_AIDL_JAVA_EOF
       RETURN_PKG=$qPkg
       FLOOR_VC=$floorVc
       INSTALLED_FLOORS=$qFloors
+      export AW_INSTALL_VIA_ADB="${'$'}{AW_INSTALL_VIA_ADB:-$adbFlag}"
       STATUS_FILE="${'$'}OUT_DIR/$BUILD_STATUS_FILENAME"
       JOB_STATUS_NAME=$qJobStatusName
       JOB_STATUS_FILE=""
@@ -1772,6 +1901,7 @@ AW_AIDL_JAVA_EOF
       BUILD_FINISHED=0
       ${buildStatusHelperFunction()}
       setup_termux_toolchain_env
+      ${buildAdbInstallHelperFunction()}
       mkdir -p "${'$'}HOME/aw_builds" "${'$'}HOME/.archivewatcher" "${'$'}HOME/.android" "${'$'}OUT_DIR"
       on_exit() {
         local rc=${'$'}?
@@ -1810,7 +1940,7 @@ AW_AIDL_JAVA_EOF
       echo "[ArchiveWatcher] Building ${'$'}SLUG (${'$'}VARIANT) from ${'$'}IN_PATH..."
       : > "${'$'}LOG_FILE"
       echo "[ArchiveWatcher] Input: ${'$'}IN_PATH" >>"${'$'}LOG_FILE"
-      write_status UNZIPPING "${'$'}SLUG" "Extracting source project…"
+      write_status UNZIPPING "${'$'}SLUG" "Unzipping AI Studio export…"
       rm -rf "${'$'}WORK_DIR" && mkdir -p "${'$'}WORK_DIR"
       if [ -d "${'$'}IN_PATH" ]; then
         cp -a "${'$'}IN_PATH/." "${'$'}WORK_DIR/"
@@ -1819,6 +1949,11 @@ AW_AIDL_JAVA_EOF
           pkg install -y unzip >>"${'$'}LOG_FILE" 2>&1 || true
         fi
         command -v unzip >/dev/null 2>&1 || { write_status ERROR "${'$'}SLUG" "unzip missing — run Copy Setup in Termux"; exit 1; }
+        ZIP_ENTRIES="${'$'}(unzip -Z1 "${'$'}IN_PATH" 2>/dev/null || true)"
+        if [ -z "${'$'}ZIP_ENTRIES" ] || printf '%s\n' "${'$'}ZIP_ENTRIES" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+          write_status ERROR "${'$'}SLUG" "Unsafe or unreadable AI Studio zip archive"
+          exit 1
+        fi
         unzip -q -o "${'$'}IN_PATH" -d "${'$'}WORK_DIR"
       fi
       TOP_ITEMS="${'$'}(find "${'$'}WORK_DIR" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
@@ -1828,6 +1963,29 @@ AW_AIDL_JAVA_EOF
         SRC_ROOT="${'$'}WORK_DIR"
       fi
       rm -rf "${'$'}SRC_ROOT/.build-outputs" 2>/dev/null || true
+      if [ -f "${'$'}SRC_ROOT/metadata.json" ]; then
+        META_NAME="${'$'}(grep -m1 '"name"' "${'$'}SRC_ROOT/metadata.json" 2>/dev/null | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+        [ -n "${'$'}META_NAME" ] && echo "[ArchiveWatcher] AI Studio export: ${'$'}META_NAME" | tee -a "${'$'}LOG_FILE"
+      fi
+      if [ ! -f "${'$'}SRC_ROOT/build.gradle.kts" ] && [ ! -f "${'$'}SRC_ROOT/build.gradle" ] && [ ! -f "${'$'}SRC_ROOT/settings.gradle.kts" ] && [ ! -f "${'$'}SRC_ROOT/settings.gradle" ] && [ ! -f "${'$'}SRC_ROOT/gradlew" ]; then
+        PREBUILT_APK="${'$'}(find "${'$'}WORK_DIR" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+        [ -z "${'$'}PREBUILT_APK" ] && PREBUILT_APK="${'$'}(find "${'$'}WORK_DIR" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
+        if [ -n "${'$'}PREBUILT_APK" ] && [ -f "${'$'}PREBUILT_APK" ]; then
+          DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk"
+          cp -f "${'$'}PREBUILT_APK" "${'$'}DEST_APK.tmp" && mv -f "${'$'}DEST_APK.tmp" "${'$'}DEST_APK"
+          ADB_SERIAL_USED=""
+          if install_apk_via_adb "${'$'}DEST_APK" "${'$'}SLUG" "${'$'}LOG_FILE"; then
+            BUILD_FINISHED=1
+            write_status DONE "${'$'}SLUG" "${ADB_INSTALLED_PREFIX}${'$'}DEST_APK"
+            echo "[ArchiveWatcher] Installed via ADB (${'$'}ADB_SERIAL_USED): ${'$'}DEST_APK"
+          else
+            BUILD_FINISHED=1
+            write_status DONE "${'$'}SLUG" "${'$'}DEST_APK"
+            am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
+          fi
+          exit 0
+        fi
+      fi
       ${buildSyncKeystoreFunction()}
       ${buildBumpVersionFunction()}
       sync_keystore "${'$'}SRC_ROOT" "${'$'}(dirname "${'$'}OUT_DIR")/$KEYSTORE_VISIBLE_SUBFOLDER" | tee -a "${'$'}LOG_FILE"
@@ -1891,10 +2049,17 @@ AW_AIDL_JAVA_EOF
       DEST_APK="${'$'}OUT_DIR/${'$'}SLUG-v${'$'}NEXT_VN-${'$'}VARIANT.apk"
       rm -f "${'$'}OUT_DIR/${'$'}SLUG-"*"-${'$'}VARIANT.apk" "${'$'}OUT_DIR/${'$'}SLUG-${'$'}VARIANT.apk" "${'$'}DEST_APK.tmp" 2>/dev/null || true
       cp -f "${'$'}BUILT_APK" "${'$'}DEST_APK.tmp" && mv -f "${'$'}DEST_APK.tmp" "${'$'}DEST_APK"
-      BUILD_FINISHED=1
-      write_status DONE "${'$'}SLUG" "${'$'}DEST_APK"
-      echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
-      am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
+      ADB_SERIAL_USED=""
+      if install_apk_via_adb "${'$'}DEST_APK" "${'$'}SLUG" "${'$'}LOG_FILE"; then
+        BUILD_FINISHED=1
+        write_status DONE "${'$'}SLUG" "${ADB_INSTALLED_PREFIX}${'$'}DEST_APK"
+        echo "[ArchiveWatcher] Installed via ADB (${'$'}ADB_SERIAL_USED): ${'$'}DEST_APK"
+      else
+        BUILD_FINISHED=1
+        write_status DONE "${'$'}SLUG" "${'$'}DEST_APK"
+        echo "[ArchiveWatcher] APK ready: ${'$'}DEST_APK"
+        am start -a android.intent.action.MAIN -n "${'$'}RETURN_PKG/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
+      fi
     """.trimIndent()
   }
 
@@ -1913,6 +2078,7 @@ AW_AIDL_JAVA_EOF
     val slug = sanitizeProjectSlug(projectName.ifBlank { zipName })
     val jobId = "${slug}_${System.currentTimeMillis()}"
     val installedFloors = collectInstalledVersionFloors(appCtx)
+    val installViaAdb = loadConfig(appCtx).installViaAdbEnabled
     val cmd =
       buildTermuxBuildCommand(
         inputPath = sharedInputPath,
@@ -1923,6 +2089,7 @@ AW_AIDL_JAVA_EOF
         minVersionCode = minVersionCode,
         jobId = jobId,
         installedVersionFloors = installedFloors,
+        installViaAdb = installViaAdb,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)
@@ -2120,12 +2287,14 @@ AW_AIDL_JAVA_EOF
     val appCtx = context.applicationContext
     val targetDir = resolveExportTargetDir(exportTreeUri)
     val installedFloors = collectInstalledVersionFloors(appCtx)
+    val installViaAdb = loadConfig(appCtx).installViaAdbEnabled
     val cmd =
       buildDownloadsAutoPipelineCommand(
         targetDir = targetDir,
         returnPackageName = appCtx.packageName,
         continuousWatch = continuousWatch,
         installedVersionFloors = installedFloors,
+        installViaAdb = installViaAdb,
       )
     if (!isTermuxInstalled(appCtx)) {
       return TermuxLaunchResult.TermuxNotInstalled(cmd)

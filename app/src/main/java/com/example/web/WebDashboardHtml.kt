@@ -144,6 +144,9 @@ internal object WebDashboardHtml {
       <div id="summaryLine" class="sub">Connecting to phone…</div>
     </div>
     <div class="actions">
+      <a href="/api/shortcut?os=win" download="ArchiveWatcher.bat" style="text-decoration:none;"><button type="button" class="tonal" title="Download Windows one-click launcher">Win Shortcut</button></a>
+      <a href="/api/shortcut?os=mac" download="ArchiveWatcher.command" style="text-decoration:none;"><button type="button" class="tonal" title="Download macOS one-click launcher">Mac Shortcut</button></a>
+      <a href="/api/shortcut?os=linux" download="ArchiveWatcher.sh" style="text-decoration:none;"><button type="button" class="tonal" title="Download Linux one-click launcher">Linux Shortcut</button></a>
       <button id="syncBtn" class="primary">Sync Now</button>
       <button id="sweepBtn" class="tonal">Sweep Downloads</button>
     </div>

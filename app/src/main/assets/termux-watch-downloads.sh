@@ -1,12 +1,12 @@
 #!/data/data/com.termux/files/usr/bin/env bash
-# Automatically watches or sweeps /storage/emulated/0/Download for new AI Studio / Android .zip
-# exports (because Android 11+ blocks SAF folder pickers from selecting root Download/), moves them
-# safely into ArchiveWatcher_Processed, extracts & builds Gradle projects using a persistent
-# signing keystore (preventing signature mismatch loops), places resulting APKs into
-# ArchiveWatcher_Built, and wakes Archive Watcher to install them automatically.
+# Termux AI Studio Export Pipeline:
+#   1) Reads new AI Studio / Android .zip exports from Download/ & TARGET_DIR
+#   2) Safely unzips them into $HOME/aw_builds/<stem> (unwrapping wrapper folders, repairing AIDL, keeping persistent keystore)
+#   3) Builds or extracts the APK and installs it directly via adb (`adb install -r -d -t`)
+#      (falling back to Archive Watcher's built-in installer when ADB is not connected)
 #
 # Usage:
-#   bash termux-watch-downloads.sh [TARGET_DIR] [--watch]
+#   bash termux-watch-downloads.sh [TARGET_DIR] [--watch] [--no-adb] [--pkg=PACKAGE]
 # Example:
 #   bash termux-watch-downloads.sh /storage/emulated/0/Download/ai-studio --watch
 
@@ -16,10 +16,12 @@ DOWNLOADS_DIR="${DOWNLOADS_DIR:-/storage/emulated/0/Download}"
 TARGET_DIR="/storage/emulated/0/Download/ai-studio"
 WATCH_MODE=0
 RETURN_PKG="com.aistudio.archivewatcher.zpvktm"
+AW_INSTALL_VIA_ADB="${AW_INSTALL_VIA_ADB:-1}"
 
 for arg in "$@"; do
   case "$arg" in
     --watch) WATCH_MODE=1 ;;
+    --no-adb) AW_INSTALL_VIA_ADB=0 ;;
     --pkg=*) RETURN_PKG="${arg#--pkg=}" ;;
     *)
       if [ -n "$arg" ]; then
@@ -31,6 +33,7 @@ done
 
 PROCESSED_DIR="$TARGET_DIR/ArchiveWatcher_Processed"
 BUILT_DIR="$TARGET_DIR/ArchiveWatcher_Built"
+STATUS_FILE="$BUILT_DIR/.build_status"
 mkdir -p "$TARGET_DIR" "$PROCESSED_DIR" "$BUILT_DIR" "$HOME/aw_builds" "$HOME/.archivewatcher" "$HOME/.android"
 
 LOCK_DIR="$HOME/.archivewatcher/pipeline.lock"
@@ -69,6 +72,62 @@ for cand in \
   fi
 done
 
+write_status() {
+  local st="${1:-BUILDING}" sl="${2:-app}" dt="${3:-}"
+  dt="$(printf '%s' "$dt" | tr '\r\n|' '   ' | cut -c1-240)"
+  local ts
+  ts="$(date +%s 2>/dev/null || echo 0)"
+  printf '%s|%s|%s|%s\n' "$st" "$sl" "$dt" "$ts" > "$STATUS_FILE.tmp" 2>/dev/null && \
+    mv -f "$STATUS_FILE.tmp" "$STATUS_FILE" 2>/dev/null || true
+}
+
+resolve_adb_serial() {
+  if ! command -v adb >/dev/null 2>&1; then
+    command -v pkg >/dev/null 2>&1 && pkg install -y android-tools >/dev/null 2>&1 || true
+  fi
+  command -v adb >/dev/null 2>&1 || return 1
+  local serial=""
+  serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+  if [ -z "$serial" ] && [ -f "$HOME/.archivewatcher/adb_target" ]; then
+    local saved_target
+    saved_target="$(tr -d '[:space:]' < "$HOME/.archivewatcher/adb_target" 2>/dev/null || true)"
+    if [ -n "$saved_target" ]; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 5 adb connect "$saved_target" >/dev/null 2>&1 || true
+      else
+        adb connect "$saved_target" >/dev/null 2>&1 || true
+      fi
+      serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
+    fi
+  fi
+  [ -n "$serial" ] || return 1
+  printf '%s' "$serial"
+}
+
+install_apk_via_adb() {
+  local apk_path="${1:-}" slug="${2:-app}" log_file="${3:-}"
+  [ "${AW_INSTALL_VIA_ADB:-1}" = "1" ] || return 1
+  [ -n "$apk_path" ] && [ -f "$apk_path" ] || return 1
+  local serial=""
+  serial="$(resolve_adb_serial || true)"
+  if [ -z "$serial" ]; then
+    [ -n "$log_file" ] && echo "[ArchiveWatcher] No online ADB device; falling back to Archive Watcher installer." >>"$log_file"
+    return 1
+  fi
+  write_status INSTALLING "$slug" "Installing via ADB ($serial)…"
+  local adb_out="" adb_rc=0
+  adb_out="$(adb -s "$serial" install -r -d -t "$apk_path" 2>&1)" || adb_rc=$?
+  [ -n "$log_file" ] && printf '[ArchiveWatcher] adb -s %s install -r -d -t %s\n%s\n' "$serial" "$apk_path" "$adb_out" >>"$log_file"
+  if [ "$adb_rc" -eq 0 ] && ! printf '%s\n' "$adb_out" | grep -qE '^Failure \['; then
+    ADB_SERIAL_USED="$serial"
+    case "$serial" in
+      *:*) printf '%s\n' "$serial" > "$HOME/.archivewatcher/adb_target" 2>/dev/null || true ;;
+    esac
+    return 0
+  fi
+  return 1
+}
+
 sync_persistent_keystore() {
   local src_root="${1:-}"
   local shared_ks="$HOME/.archivewatcher/shared-debug.keystore"
@@ -93,19 +152,30 @@ sync_persistent_keystore() {
 process_apk_zip() {
   local zip_path="$1"
   local stem="$2"
-  local tmp_dir="$HOME/aw_builds/apk_$stem"
+  local tmp_dir="$HOME/aw_builds/apk_${stem}_$$"
+  local log_file="$BUILT_DIR/last_build.log"
   rm -rf "$tmp_dir"
   mkdir -p "$tmp_dir"
   unzip -q -o "$zip_path" "*.apk" "*.APK" -d "$tmp_dir" >/dev/null 2>&1 || unzip -q -o "$zip_path" -d "$tmp_dir" >/dev/null 2>&1 || true
+  find "$tmp_dir" -type d \( -name ".build-outputs" -o -name ".gradle" \) -exec rm -rf {} + 2>/dev/null || true
   local best_apk
-  best_apk="$(find "$tmp_dir" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
-  if [ -z "$best_apk" ]; then
-    best_apk="$(find "$tmp_dir" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
-  fi
+  best_apk="$(find "$tmp_dir" -type f \( -iname "*app*debug*.apk" -o -iname "*app*release*.apk" \) ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" | grep -viE '(androidTest|-unsigned|bridge|companion|helper|plugin|stub)' | sort | head -n1 || true)"
+  [ -z "$best_apk" ] && best_apk="$(find "$tmp_dir" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" ! -iname "*bridge*" ! -iname "*companion*" ! -iname "*helper*" | sort | head -n1 || true)"
+  [ -z "$best_apk" ] && best_apk="$(find "$tmp_dir" -type f -iname "*.apk" ! -path "*/.build-outputs/*" ! -path "*/.gradle/*" ! -path "*/build/intermediates/*" ! -iname "*androidTest*" | sort | head -n1 || true)"
   if [ -n "$best_apk" ] && [ -f "$best_apk" ]; then
-    cp -f "$best_apk" "$BUILT_DIR/${stem}.apk"
+    local dest_apk="$BUILT_DIR/${stem}.apk"
+    cp -f "$best_apk" "$dest_apk.tmp" && mv -f "$dest_apk.tmp" "$dest_apk"
     rm -rf "$tmp_dir"
-    echo "[ArchiveWatcher] Ready APK: $BUILT_DIR/${stem}.apk"
+    ADB_SERIAL_USED=""
+    if install_apk_via_adb "$dest_apk" "$stem" "$log_file"; then
+      write_status DONE "$stem" "ADB_INSTALLED:$dest_apk"
+      echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $dest_apk"
+      LAST_PRODUCED_ADB=1
+    else
+      write_status DONE "$stem" "$dest_apk"
+      echo "[ArchiveWatcher] Ready APK: $dest_apk"
+      LAST_PRODUCED_ADB=0
+    fi
     return 0
   fi
   rm -rf "$tmp_dir"
@@ -216,10 +286,11 @@ EOF
 process_gradle_zip() {
   local zip_path="$1"
   local stem="$2"
-  local work_dir="$HOME/aw_builds/$stem"
+  local work_dir="$HOME/aw_builds/${stem}_$$"
   rm -rf "$work_dir"
   mkdir -p "$work_dir"
-  unzip -q -o "$zip_path" -d "$work_dir" || return 1
+  write_status UNZIPPING "$stem" "Unzipping AI Studio export…"
+  unzip -q -o "$zip_path" -d "$work_dir" || { rm -rf "$work_dir"; return 1; }
 
   local top_items src_root
   top_items="$(find "$work_dir" -mindepth 1 -maxdepth 1 ! -name '__MACOSX')"
@@ -230,7 +301,16 @@ process_gradle_zip() {
   fi
   rm -rf "$src_root/.build-outputs" 2>/dev/null || true
 
-  sync_persistent_keystore "$src_root"
+  local log_file="$BUILT_DIR/last_build.log"
+  : > "$log_file"
+  echo "[ArchiveWatcher] AI Studio export zip: $zip_path" >>"$log_file"
+  if [ -f "$src_root/metadata.json" ]; then
+    local meta_name
+    meta_name="$(grep -m1 '"name"' "$src_root/metadata.json" 2>/dev/null | sed -E 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+    [ -n "$meta_name" ] && echo "[ArchiveWatcher] Project: $meta_name" >>"$log_file"
+  fi
+
+  sync_persistent_keystore "$src_root" >>"$log_file" 2>&1 || true
   NEXT_SEQ=2
   NEXT_VC=2
   NEXT_VN="1.0"
@@ -250,7 +330,7 @@ process_gradle_zip() {
     done
   fi
   if [ -d "${ANDROID_SDK_ROOT:-}/build-tools" ]; then
-    local working_native="" sys_aidl=""
+    local sys_aidl=""
     sys_aidl="$(command -v aidl 2>/dev/null || true)"
     [ -z "$sys_aidl" ] && [ -x "${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl" ] && sys_aidl="${PREFIX:-/data/data/com.termux/files/usr}/bin/aidl"
     for bt_dir in "${ANDROID_SDK_ROOT}"/build-tools/*; do
@@ -274,10 +354,11 @@ process_gradle_zip() {
   [ -n "$AAPT2_BIN" ] && aapt_arg="-Pandroid.aapt2FromMavenOverride=$AAPT2_BIN"
   local init_arg=""
   [ -n "$AW_VERSION_INIT_SCRIPT" ] && [ -f "$AW_VERSION_INIT_SCRIPT" ] && init_arg="-I $AW_VERSION_INIT_SCRIPT"
-  local log_file="$BUILT_DIR/last_build.log"
+  write_status BUILDING "$stem" "Compiling v${NEXT_VN} (debug APK)…"
   (
     cd "$src_root"
     if [ -f "./gradlew" ]; then
+      sed -i 's/\r$//' ./gradlew 2>/dev/null || true
       chmod +x ./gradlew
       ./gradlew assembleDebug $init_arg -PawVersionCode="$NEXT_VC" -PawVersionName="$NEXT_VN" $aapt_arg --no-daemon --no-configuration-cache --stacktrace
     elif command -v gradle >/dev/null 2>&1; then
@@ -286,71 +367,102 @@ process_gradle_zip() {
       echo "[ERROR] No ./gradlew or gradle found in $src_root" >&2
       exit 1
     fi
-  ) >"$log_file" 2>&1 || return 1
+  ) >>"$log_file" 2>&1 || { rm -rf "$work_dir"; return 1; }
 
   local built_apk
-  built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
-  if [ -z "$built_apk" ]; then
-    built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
-  fi
+  built_apk="$(find "$src_root" -path "*/app/build/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+  [ -z "$built_apk" ] && built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" ! -iname "*-unsigned.apk" | sort | head -n1 || true)"
+  [ -z "$built_apk" ] && built_apk="$(find "$src_root" -path "*/outputs/apk/*" -type f -iname "*.apk" ! -iname "*androidTest*" | sort | head -n1 || true)"
   if [ -n "$built_apk" ] && [ -f "$built_apk" ]; then
-    rm -f "$BUILT_DIR/${stem}-"*"-debug.apk" "$BUILT_DIR/${stem}-debug.apk" 2>/dev/null || true
-    cp -f "$built_apk" "$BUILT_DIR/${stem}-v${NEXT_VN}-debug.apk"
-    echo "[ArchiveWatcher] Built APK ready: $BUILT_DIR/${stem}-v${NEXT_VN}-debug.apk (code=$NEXT_VC)"
+    local dest_apk="$BUILT_DIR/${stem}-v${NEXT_VN}-debug.apk"
+    rm -f "$BUILT_DIR/${stem}-"*"-debug.apk" "$BUILT_DIR/${stem}-debug.apk" "$dest_apk.tmp" 2>/dev/null || true
+    cp -f "$built_apk" "$dest_apk.tmp" && mv -f "$dest_apk.tmp" "$dest_apk"
+    rm -rf "$work_dir"
+    ADB_SERIAL_USED=""
+    if install_apk_via_adb "$dest_apk" "$stem" "$log_file"; then
+      write_status DONE "$stem" "ADB_INSTALLED:$dest_apk"
+      echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $dest_apk (code=$NEXT_VC)"
+      LAST_PRODUCED_ADB=1
+    else
+      write_status DONE "$stem" "$dest_apk"
+      echo "[ArchiveWatcher] Built APK ready: $dest_apk (code=$NEXT_VC)"
+      LAST_PRODUCED_ADB=0
+    fi
     return 0
   fi
+  rm -rf "$work_dir"
   return 1
 }
 
 sweep_once() {
-  local produced_count=0
+  local fallback_wake_count=0
+  local search_dirs=("$DOWNLOADS_DIR")
+  if [ -d "$TARGET_DIR" ] && [ "${TARGET_DIR%/}" != "${DOWNLOADS_DIR%/}" ]; then
+    search_dirs+=("$TARGET_DIR")
+  fi
   shopt -s nullglob
-  for zip_file in "$DOWNLOADS_DIR"/*.zip "$DOWNLOADS_DIR"/*.ZIP; do
-    [ -f "$zip_file" ] || continue
-    [ -f "${zip_file}.crdownload" ] || [ -f "${zip_file}.part" ] || [ -f "${zip_file}.tmp" ] && continue
+  for dir in "${search_dirs[@]}"; do
+    [ -d "$dir" ] || continue
+    for zip_file in "$dir"/*.zip "$dir"/*.ZIP; do
+      [ -f "$zip_file" ] || continue
+      [ -f "${zip_file}.crdownload" ] || [ -f "${zip_file}.part" ] || [ -f "${zip_file}.tmp" ] && continue
 
-    local base size_mtime fp entries
-    base="$(basename "$zip_file")"
-    size_mtime="$(stat -c '%s:%Y' "$zip_file" 2>/dev/null || wc -c < "$zip_file")"
-    fp="${base}|${size_mtime}"
-    grep -Fxq "$fp" "$SEEN_FILE" 2>/dev/null && continue
+      local base size_mtime fp entries
+      base="$(basename "$zip_file")"
+      size_mtime="$(stat -c '%s:%Y' "$zip_file" 2>/dev/null || wc -c < "$zip_file")"
+      fp="${base}|${size_mtime}"
+      grep -Fxq "$fp" "$SEEN_FILE" 2>/dev/null && continue
 
-    entries="$(unzip -Z1 "$zip_file" 2>/dev/null || true)"
-    if [ -z "$entries" ] || printf '%s\n' "$entries" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
-      printf '%s\n' "$fp" >> "$SEEN_FILE"
-      continue
-    fi
+      entries="$(unzip -Z1 "$zip_file" 2>/dev/null || true)"
+      if [ -z "$entries" ] || printf '%s\n' "$entries" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+        printf '%s\n' "$fp" >> "$SEEN_FILE"
+        continue
+      fi
 
-    if ! printf '%s\n' "$entries" | grep -qiE '(\.apk$|build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$|(^|/)metadata\.json$)'; then
-      printf '%s\n' "$fp" >> "$SEEN_FILE"
-      continue
-    fi
+      if ! printf '%s\n' "$entries" | grep -qiE '(\.apk$|build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$|(^|/)metadata\.json$)'; then
+        printf '%s\n' "$fp" >> "$SEEN_FILE"
+        continue
+      fi
 
-    local stem dest_zip
-    stem="$(basename "$base" .zip | sed 's/\.ZIP$//' | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')"
-    [ -n "$stem" ] || stem="export_$(date +%s)"
-    dest_zip="$PROCESSED_DIR/$base"
-    if [ -e "$dest_zip" ]; then
-      dest_zip="$PROCESSED_DIR/$(date +%s)_$base"
-    fi
+      local stem dest_zip
+      stem="$(basename "$base" .zip | sed 's/\.ZIP$//' | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//;s/_$//')"
+      [ -n "$stem" ] || stem="export_$(date +%s)"
+      dest_zip="$PROCESSED_DIR/$base"
+      if [ -e "$dest_zip" ]; then
+        dest_zip="$PROCESSED_DIR/$(date +%s)_$base"
+      fi
 
-    if mv -f "$zip_file" "$dest_zip"; then
-      printf '%s\n' "$fp" >> "$SEEN_FILE"
-      echo "[ArchiveWatcher] Moved $base -> $dest_zip"
-      if printf '%s\n' "$entries" | grep -qiE '\.apk$'; then
-        if process_apk_zip "$dest_zip" "$stem"; then
-          produced_count=$((produced_count + 1))
+      if mv -f "$zip_file" "$dest_zip"; then
+        printf '%s\n' "$fp" >> "$SEEN_FILE"
+        echo "[ArchiveWatcher] Export $base -> $dest_zip"
+        local has_gradle=0 has_primary_apk=0
+        printf '%s\n' "$entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)' && has_gradle=1
+        if [ "$has_gradle" -eq 1 ]; then
+          printf '%s\n' "$entries" | grep -viE '(^|/)\.build-outputs/|(^|/)build/intermediates/|(^|/)\.gradle/' | \
+            grep -qiE '(/outputs/apk/.*\.apk$|(^|/|[_-])app[-_](debug|release|universal).*\.apk$)' && \
+            printf '%s\n' "$entries" | grep -viE '(^|/)\.build-outputs/|(^|/)build/intermediates/|(^|/)\.gradle/|(bridge|companion|helper|plugin|stub|androidTest|-unsigned)' | grep -qiE '\.apk$' && has_primary_apk=1
+        elif printf '%s\n' "$entries" | grep -qiE '\.apk$'; then
+          has_primary_apk=1
         fi
-      elif printf '%s\n' "$entries" | grep -qiE '(build\.gradle(\.kts)?$|settings\.gradle(\.kts)?$|(^|/)gradlew$)'; then
-        if process_gradle_zip "$dest_zip" "$stem"; then
-          produced_count=$((produced_count + 1))
+
+        LAST_PRODUCED_ADB=0
+        if [ "$has_primary_apk" -eq 1 ]; then
+          if process_apk_zip "$dest_zip" "$stem" && [ "$LAST_PRODUCED_ADB" -eq 0 ]; then
+            fallback_wake_count=$((fallback_wake_count + 1))
+          fi
+        elif [ "$has_gradle" -eq 1 ]; then
+          if process_gradle_zip "$dest_zip" "$stem"; then
+            [ "$LAST_PRODUCED_ADB" -eq 0 ] && fallback_wake_count=$((fallback_wake_count + 1))
+          else
+            write_status ERROR "$stem" "Termux build failed for $base — check ArchiveWatcher_Built/last_build.log"
+          fi
         fi
       fi
-    fi
+    done
   done
   shopt -u nullglob
 
-  if [ "$produced_count" -gt 0 ] && command -v am >/dev/null 2>&1; then
+  if [ "$fallback_wake_count" -gt 0 ] && command -v am >/dev/null 2>&1; then
     am start -a android.intent.action.MAIN \
       -n "${RETURN_PKG}/com.example.MainActivity" \
       --ez trigger_export_scan true >/dev/null 2>&1 || true
@@ -361,7 +473,7 @@ sweep_once() {
 sync_persistent_keystore ""
 
 if [ "$WATCH_MODE" -eq 1 ]; then
-  echo "[ArchiveWatcher] Auto pipeline watching $DOWNLOADS_DIR every 3s (Ctrl+C to stop)..."
+  echo "[ArchiveWatcher] Auto pipeline watching $DOWNLOADS_DIR (and $TARGET_DIR) every 3s (Ctrl+C to stop)..."
   while true; do
     sweep_once || true
     sleep 3

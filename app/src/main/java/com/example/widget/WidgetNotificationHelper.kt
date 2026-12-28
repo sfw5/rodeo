@@ -77,6 +77,7 @@ object WidgetNotificationHelper {
     val repoLabel: String,
     val apkPath: String,
     val confirmIntent: Intent,
+    val webInstallOnly: Boolean = false,
     val updatedAtMs: Long = System.currentTimeMillis(),
   )
 
@@ -271,8 +272,11 @@ object WidgetNotificationHelper {
         ?.takeIf { it.isNotBlank() }
         ?.let(::File)
         ?.takeIf { it.exists() && it.isFile }
+    val latestJobAlreadyInstalled =
+      latestTermuxJob?.statusText?.startsWith("Installed", ignoreCase = true) == true
     val hasDistinctReadyTermuxApk =
       latestTermuxApk != null &&
+        !latestJobAlreadyInstalled &&
         stagedInstallRepos.none { repo ->
           runCatching { File(repo.stagedApkPath).canonicalPath }.getOrDefault(repo.stagedApkPath) ==
             runCatching { latestTermuxApk.canonicalPath }.getOrDefault(latestTermuxApk.absolutePath)
@@ -284,6 +288,7 @@ object WidgetNotificationHelper {
           !latestTermuxJob.statusText.startsWith("Failed", ignoreCase = true) &&
           !latestTermuxJob.statusText.contains("APK ready", ignoreCase = true) &&
           !latestTermuxJob.statusText.startsWith("Built", ignoreCase = true) &&
+          !latestTermuxJob.statusText.startsWith("Installed", ignoreCase = true) &&
           !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true))
 
     val newBuildsCount =
@@ -356,6 +361,7 @@ object WidgetNotificationHelper {
           it.isNotBlank() &&
             !it.startsWith("Failed", ignoreCase = true) &&
             !it.startsWith("Built", ignoreCase = true) &&
+            !it.startsWith("Installed", ignoreCase = true) &&
             !it.contains("APK ready", ignoreCase = true)
         }.orEmpty().ifBlank { "Compiling APK in Termux" }
       return ActiveBuildNotificationInfo(
@@ -400,11 +406,14 @@ object WidgetNotificationHelper {
   private fun isOpenAppNotifId(id: Int): Boolean =
     id in OPEN_APP_NOTIF_BASE until (OPEN_APP_NOTIF_BASE + OPEN_APP_NOTIF_RANGE)
 
-  private fun cancelSecondaryNotifications(mgr: NotificationManager) {
+  private fun cancelSecondaryNotifications(
+    mgr: NotificationManager,
+    cancelOpenApp: Boolean = false,
+  ) {
     mgr.cancel(BADGE_NOTIF_ID)
     runCatching {
       mgr.activeNotifications
-        .filter { it.id != UNIFIED_NOTIF_ID && !isOpenAppNotifId(it.id) }
+        .filter { it.id != UNIFIED_NOTIF_ID && (cancelOpenApp || !isOpenAppNotifId(it.id)) }
         .forEach { mgr.cancel(it.id) }
     }
   }
@@ -494,11 +503,20 @@ object WidgetNotificationHelper {
 
   fun pendingSystemInstallNotifId(repoLabel: String): Int = UNIFIED_NOTIF_ID
 
-  fun cancelPendingSystemInstallNotification(context: Context, repoLabel: String) {
-    if (repoLabel.isBlank()) return
+  fun cancelPendingSystemInstallNotification(
+    context: Context,
+    repoLabel: String,
+    apkPath: String = "",
+  ) {
+    if (repoLabel.isBlank() && apkPath.isBlank()) return
+    val cleanLabel = repoLabel.trim()
+    val cleanPath = apkPath.trim()
     synchronized(stateLock) {
       val cur = pendingSystemInstallState
-      if (cur == null || cur.repoLabel.equals(repoLabel.trim(), ignoreCase = true)) {
+      if (cur == null ||
+        (cleanLabel.isNotBlank() && cur.repoLabel.equals(cleanLabel, ignoreCase = true)) ||
+        (cleanPath.isNotBlank() && cur.apkPath == cleanPath)
+      ) {
         pendingSystemInstallState = null
       }
     }
@@ -539,16 +557,16 @@ object WidgetNotificationHelper {
   private fun refreshUnifiedNotification(context: Context) {
     val appCtx = context.applicationContext
     val mgr = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    cancelSecondaryNotifications(mgr)
+    val sysInstall = pendingSystemInstallState
+    cancelSecondaryNotifications(mgr, cancelOpenApp = sysInstall?.webInstallOnly == true)
     clearExpiredTransient()
 
     val isMonitor = WidgetSyncService.isMonitorRunning.value
     val inForeground = isAppInForeground()
     val notificationsEnabled = WidgetSyncEngine.loadConfig(appCtx).notificationsEnabled
 
-    val sysInstall = pendingSystemInstallState
-    val confirm = if (inForeground) null else pendingConfirmState
-    val alert = if (inForeground) null else transientAlertState
+    val confirm = if (inForeground || sysInstall != null) null else pendingConfirmState
+    val alert = if (inForeground || sysInstall != null) null else transientAlertState
 
     if (!hasPermission(appCtx)) {
       if (!isMonitor) mgr.cancel(UNIFIED_NOTIF_ID)
@@ -648,6 +666,48 @@ object WidgetNotificationHelper {
 
     val inForeground = isAppInForeground()
     val sysInstall = pendingSystemInstallState
+    if (sysInstall != null) {
+      val installContentPi =
+        resolveUnifiedContentIntent(
+          context = context,
+          sysInstall = sysInstall,
+          confirm = null,
+          alert = null,
+          activeBuild = null,
+        )
+      val titleText = "Install · ${sysInstall.repoLabel}"
+      val bodyText = "Tap Install to install ${sysInstall.repoLabel}."
+      val extras = Bundle().apply {
+        putBoolean(EXTRA_IS_PENDING_SYS_INSTALL, true)
+      }
+      val sysBuilder =
+        NotificationCompat.Builder(context, CHANNEL_BUILDS)
+          .setSmallIcon(android.R.drawable.stat_sys_download_done)
+          .setContentTitle(titleText)
+          .setContentText(bodyText)
+          .setStyle(NotificationCompat.BigTextStyle().bigText(bodyText))
+          .setPriority(NotificationCompat.PRIORITY_HIGH)
+          .setNumber(1)
+          .setBadgeIconType(NotificationCompat.BADGE_ICON_SMALL)
+          .setOngoing(forceOngoing)
+          .setAutoCancel(!forceOngoing)
+          .setOnlyAlertOnce(true)
+          .setProgress(0, 0, false)
+          .setContentIntent(installContentPi)
+          .addExtras(extras)
+      attachUnifiedActions(
+        context = context,
+        builder = sysBuilder,
+        isMonitorMode = isMonitorMode,
+        sysInstall = sysInstall,
+        confirm = null,
+        alert = null,
+        activeBuild = null,
+        stagedRepos = emptyList(),
+        readyRepos = emptyList(),
+      )
+      return sysBuilder.build()
+    }
     val confirm = if (inForeground) null else pendingConfirmState
     val alert = if (inForeground) null else transientAlertState
 
@@ -1006,9 +1066,15 @@ object WidgetNotificationHelper {
         Intent(sysInstall.confirmIntent).apply {
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+      val reqCode =
+        if (directIntent.component?.className == InstallTrampolineActivity::class.java.name) {
+          UNIFIED_NOTIF_ID + 17
+        } else {
+          UNIFIED_NOTIF_ID + 11
+        }
       return PendingIntent.getActivity(
         context,
-        UNIFIED_NOTIF_ID + 11,
+        reqCode,
         directIntent,
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
@@ -1112,7 +1178,15 @@ object WidgetNotificationHelper {
     readyRepos: List<RepoWidgetItem>,
   ) {
     if (sysInstall != null) {
-      if (isMonitorMode) addStopAction(context, builder)
+      val installPi =
+        resolveUnifiedContentIntent(
+          context = context,
+          sysInstall = sysInstall,
+          confirm = null,
+          alert = null,
+          activeBuild = null,
+        )
+      builder.addAction(0, "Install", installPi)
       return
     }
 
@@ -1382,6 +1456,7 @@ object WidgetNotificationHelper {
     val appCtx = context.applicationContext
     val cleanLabel = displayLabel.ifBlank { apkFile.nameWithoutExtension.ifBlank { apkFile.name } }
     synchronized(stateLock) {
+      if (pendingSystemInstallState?.webInstallOnly == true) return
       pendingConfirmState =
         PendingConfirmState(
           apkFile = apkFile,
@@ -1470,21 +1545,46 @@ object WidgetNotificationHelper {
     refreshUnifiedNotification(appCtx)
   }
 
-  fun showPendingSystemInstallNotification(
+  fun showWebInstallNotification(
     context: Context,
     repoLabel: String,
     apkPath: String,
     confirmIntent: Intent,
   ) {
+    showPendingSystemInstallNotification(
+      context = context,
+      repoLabel = repoLabel,
+      apkPath = apkPath,
+      confirmIntent = confirmIntent,
+      webInstallOnly = true,
+    )
+  }
+
+  fun showPendingSystemInstallNotification(
+    context: Context,
+    repoLabel: String,
+    apkPath: String,
+    confirmIntent: Intent,
+    webInstallOnly: Boolean = false,
+  ) {
     if (!hasPermission(context)) return
     val appCtx = context.applicationContext
     val cleanLabel = repoLabel.ifBlank { File(apkPath).nameWithoutExtension.ifBlank { "App" } }
     synchronized(stateLock) {
+      val cur = pendingSystemInstallState
+      val keepWebOnly =
+        webInstallOnly ||
+          (cur?.webInstallOnly == true &&
+            (cur.repoLabel.equals(cleanLabel, ignoreCase = true) ||
+              (apkPath.isNotBlank() && cur.apkPath == apkPath)))
+      pendingConfirmState = null
+      transientAlertState = null
       pendingSystemInstallState =
         PendingSystemInstallState(
           repoLabel = cleanLabel,
           apkPath = apkPath,
           confirmIntent = confirmIntent,
+          webInstallOnly = keepWebOnly,
         )
     }
     refreshUnifiedNotification(appCtx)

@@ -4269,6 +4269,18 @@ class ZipExtractionEngineTest {
       assertEquals(port, stateJson.getInt("serverPort"))
       assertTrue(stateJson.getJSONObject("autoPipeline").getBoolean("enabled"))
 
+      // 2b. GET /api/shortcut returns one-click launcher scripts for PC
+      val winConn = java.net.URL("http://127.0.0.1:$port/api/shortcut?os=win").openConnection() as java.net.HttpURLConnection
+      assertEquals(200, winConn.responseCode)
+      val winScript = winConn.inputStream.bufferedReader().readText()
+      assertTrue(winScript.contains("set \"PORT=$port\""))
+      assertTrue(winScript.contains("adb -s \"%SERIAL%\" forward tcp:%PORT% tcp:%PORT%"))
+      assertTrue(winScript.contains("http://localhost:%PORT%"))
+
+      val macSpec = com.example.web.WebShortcutScripts.forOs("mac", port)
+      assertEquals("ArchiveWatcher.command", macSpec.fileName)
+      assertTrue(macSpec.content.contains("PORT=\"$port\""))
+
       // 3. POST /api/actions/toggle-auto-pipeline toggles preference on device
       val toggleConn =
         (java.net.URL("http://127.0.0.1:$port/api/actions/toggle-auto-pipeline").openConnection() as java.net.HttpURLConnection).apply {
@@ -4369,6 +4381,302 @@ class ZipExtractionEngineTest {
     )
     val startedLaunch = org.robolectric.Shadows.shadowOf(openNotif.contentIntent).savedIntent
     assertEquals(targetPkg, startedLaunch.`package` ?: startedLaunch.component?.packageName)
+  }
+
+  @Test
+  fun `termux pipeline reads AI Studio export unzips builds and installs via adb with fallback`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val assetsDir =
+      listOf(
+        File("app/src/main/assets"),
+        File("src/main/assets"),
+      ).firstOrNull { it.isDirectory }
+    assertNotNull("Expected assets directory", assetsDir)
+    val watchScript = File(assetsDir!!, "termux-watch-downloads.sh")
+    assertTrue(watchScript.exists())
+
+    val sandbox = File(context.cacheDir, "termux_adb_pipeline_${System.currentTimeMillis()}").apply { mkdirs() }
+    try {
+      val fakeHome = File(sandbox, "home").apply { mkdirs() }
+      val fakeBin = File(sandbox, "bin").apply { mkdirs() }
+      val dlDir = File(sandbox, "Download").apply { mkdirs() }
+      val targetDir = File(dlDir, "ai-studio").apply { mkdirs() }
+      val adbLog = File(sandbox, "adb_calls.log")
+
+      // Mock adb executable reporting a connected wireless device and recording install flags
+      File(fakeBin, "adb").apply {
+        writeText(
+          """
+          #!/usr/bin/env bash
+          printf '%s\n' "$*" >> "${adbLog.absolutePath}"
+          if [ "${'$'}1" = "devices" ]; then
+            printf 'List of devices attached\n127.0.0.1:5555\tdevice\n'
+            exit 0
+          fi
+          if [ "${'$'}1" = "-s" ] && [ "${'$'}3" = "install" ]; then
+            printf 'Performing Streamed Install\nSuccess\n'
+            exit 0
+          fi
+          exit 0
+          """.trimIndent(),
+        )
+        setExecutable(true)
+      }
+
+      // Mock keytool & am & pkg so sweep stays isolated
+      File(fakeBin, "am").apply {
+        writeText("#!/usr/bin/env bash\nprintf 'AM:%s\\n' \"$*\" >> \"${adbLog.absolutePath}\"\n")
+        setExecutable(true)
+      }
+
+      // Create an AI Studio export zip with top-level folder, metadata.json, app/build.gradle.kts, and gradlew
+      val exportZip = File(dlDir, "ai_studio_demo.zip")
+      java.util.zip.ZipOutputStream(exportZip.outputStream()).use { zos ->
+        zos.putNextEntry(java.util.zip.ZipEntry("ai_studio_demo/metadata.json"))
+        zos.write("""{"name":"Demo Launcher"}""".toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+
+        zos.putNextEntry(java.util.zip.ZipEntry("ai_studio_demo/settings.gradle.kts"))
+        zos.write("""rootProject.name = "DemoLauncher"""".toByteArray(Charsets.UTF_8))
+        zos.closeEntry()
+
+        zos.putNextEntry(java.util.zip.ZipEntry("ai_studio_demo/app/build.gradle.kts"))
+        zos.write(
+          """
+          android {
+            namespace = "com.example.demolauncher"
+            defaultConfig {
+              applicationId = "com.example.demolauncher"
+              versionCode = 1
+              versionName = "1.0"
+            }
+          }
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+        )
+        zos.closeEntry()
+
+        zos.putNextEntry(java.util.zip.ZipEntry("ai_studio_demo/gradlew"))
+        zos.write(
+          """
+          #!/usr/bin/env bash
+          mkdir -p app/build/outputs/apk/debug
+          printf 'PK\003\004FAKE_APK' > app/build/outputs/apk/debug/app-debug.apk
+          exit 0
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+        )
+        zos.closeEntry()
+      }
+
+      val systemPath = System.getenv("PATH") ?: "/usr/bin:/bin"
+      val pb =
+        ProcessBuilder("bash", watchScript.absolutePath, targetDir.absolutePath).apply {
+          environment()["HOME"] = fakeHome.absolutePath
+          environment()["DOWNLOADS_DIR"] = dlDir.absolutePath
+          environment()["PATH"] = "${fakeBin.absolutePath}:$systemPath"
+          environment()["AW_INSTALL_VIA_ADB"] = "1"
+          redirectErrorStream(true)
+        }
+      val proc = pb.start()
+      val out = proc.inputStream.bufferedReader().readText()
+      val exitCode = proc.waitFor()
+      assertEquals("Pipeline failed (exit=$exitCode):\n$out", 0, exitCode)
+
+      assertTrue("Expected processed zip moved into ArchiveWatcher_Processed", File(targetDir, "ArchiveWatcher_Processed/ai_studio_demo.zip").exists())
+      val statusText = File(targetDir, "ArchiveWatcher_Built/.build_status").readText()
+      assertTrue("Expected DONE|...|ADB_INSTALLED:... status, got: $statusText", statusText.contains("DONE|ai_studio_demo|ADB_INSTALLED:"))
+      val adbCalls = adbLog.readText()
+      assertTrue("Expected adb -s 127.0.0.1:5555 install -r -d -t call, got:\n$adbCalls", adbCalls.contains("-s 127.0.0.1:5555 install -r -d -t"))
+      assertFalse("Should not launch MainActivity fallback when ADB install succeeded:\n$adbCalls", adbCalls.contains("AM:"))
+    } finally {
+      sandbox.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `ExportBuildPipeline handles ADB_INSTALLED completion without prompting PackageInstaller`(): Unit = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.widget.BuildActivityStore.clear(context)
+
+    val sandbox = File(context.cacheDir, "adb_complete_${System.currentTimeMillis()}").apply { mkdirs() }
+    try {
+      val fakeApk = File(sandbox, "demo-v1.0-debug.apk").apply { writeText("fake-apk-bytes") }
+      val jobId = "demo_adb_job_${System.currentTimeMillis()}"
+      com.example.engine.TermuxApkBuilder.recordJob(
+        context,
+        com.example.engine.TermuxBuildJob(
+          id = jobId,
+          projectName = "Demo App",
+          zipName = "demo.zip",
+          extractedSourceDir = sandbox.absolutePath,
+          sharedInputPath = File(sandbox, "demo.zip").absolutePath,
+          sharedOutputDir = sandbox.absolutePath,
+          variant = "debug",
+          statusText = "Compiling…",
+          triggeredAtMs = System.currentTimeMillis(),
+        ),
+      )
+
+      val events = mutableListOf<com.example.engine.TermuxStatusEvent>()
+      val collectJob =
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch {
+          com.example.engine.TermuxApkBuilder.statusEvents.collect { events.add(it) }
+        }
+      try {
+        com.example.engine.ExportBuildPipeline.onTermuxBuildCompleted(
+          context = context,
+          jobId = jobId,
+          projectName = "Demo App",
+          outputDir = sandbox.absolutePath,
+          success = true,
+          doneApkPath = "${com.example.engine.TermuxApkBuilder.ADB_INSTALLED_PREFIX}${fakeApk.absolutePath}",
+        )
+      } finally {
+        collectJob.cancel()
+      }
+
+      val updatedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).firstOrNull { it.id == jobId }
+      assertNotNull(updatedJob)
+      assertTrue("Expected Installed via ADB job status, got: ${updatedJob?.statusText}", updatedJob!!.statusText.startsWith("Installed via ADB"))
+      assertTrue("Expected AdbInstalled event emitted", events.any { it is com.example.engine.TermuxStatusEvent.AdbInstalled && it.jobId == jobId })
+      assertFalse("Must not emit ApkReady when already installed via ADB", events.any { it is com.example.engine.TermuxStatusEvent.ApkReady })
+
+      assertTrue(com.example.engine.TermuxApkBuilder.loadConfig(context).installViaAdbEnabled)
+      com.example.engine.TermuxApkBuilder.setInstallViaAdbEnabled(context, false)
+      assertFalse(com.example.engine.TermuxApkBuilder.loadConfig(context).installViaAdbEnabled)
+      com.example.engine.TermuxApkBuilder.setInstallViaAdbEnabled(context, true)
+    } finally {
+      com.example.engine.ExportBuildPipeline.clearForTest(context)
+      com.example.engine.TermuxApkBuilder.clearJobs(context)
+      sandbox.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `clicking Install on web app shows single notification with only Install button and no downloads or extra notifications`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val app = context as android.app.Application
+    org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+    val notifMgr = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+    val shadowNotifMgr = org.robolectric.Shadows.shadowOf(notifMgr)
+
+    com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    WidgetSyncEngine.saveNotificationsEnabled(context, true)
+    com.example.widget.WidgetNotificationHelper.setAppInForegroundForTest(false)
+
+    val sandbox = File(context.cacheDir, "web_install_notif_${System.currentTimeMillis()}").apply { mkdirs() }
+    val stagedApk = File(sandbox, "my_app.apk").apply { writeText("apk-bytes") }
+    try {
+      // Seed active download, ready-to-download repo, and extra notifications
+      val repos =
+        listOf(
+          RepoWidgetItem(
+            repoSlug = "owner/my-app",
+            runNumber = 10,
+            stage = WidgetRepoStage.STAGED,
+            stagedApkPath = stagedApk.absolutePath,
+            progressPercent = 100,
+          ),
+          RepoWidgetItem(
+            repoSlug = "owner/downloading-repo",
+            runNumber = 11,
+            stage = WidgetRepoStage.DOWNLOADING,
+            progressPercent = 55,
+            detailText = "Downloading APK",
+          ),
+          RepoWidgetItem(
+            repoSlug = "owner/download-ready",
+            runNumber = 12,
+            stage = WidgetRepoStage.READY,
+            downloadUrl = "https://example.invalid/app.apk",
+          ),
+        )
+      WidgetSyncEngine.saveTrackedRepos(context, repos.map { it.repoSlug })
+      WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = repos))
+
+      val extraBadge =
+        android.app.Notification.Builder(context)
+          .setSmallIcon(android.R.drawable.stat_sys_download)
+          .setContentTitle("Extra Download")
+          .build()
+      notifMgr.notify(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID, extraBadge)
+      notifMgr.notify(com.example.widget.WidgetNotificationHelper.OPEN_APP_NOTIF_BASE + 7, extraBadge)
+      assertTrue(shadowNotifMgr.allNotifications.size >= 2)
+
+      // 1. Direct POST /api/actions/install from web dashboard triggers install-only notification cleanly
+      // Allow PackageInstaller permission in Robolectric shadow if supported
+      runCatching {
+        val shadowPm = org.robolectric.Shadows.shadowOf(context.packageManager)
+        val method = shadowPm.javaClass.methods.firstOrNull { it.name == "setCanRequestPackageInstalls" }
+        method?.invoke(shadowPm, true)
+      }
+      assertTrue(com.example.web.LocalWebMirrorServer.start(context, port = 0))
+      try {
+        val port = com.example.web.LocalWebMirrorServer.activePort.value
+        val conn =
+          (java.net.URL("http://127.0.0.1:$port/api/actions/install").openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use {
+              it.write("""{"slug":"owner/my-app","apkPath":"${stagedApk.absolutePath}"}""".toByteArray(Charsets.UTF_8))
+            }
+          }
+        assertEquals(200, conn.responseCode)
+      } finally {
+        com.example.web.LocalWebMirrorServer.stop()
+      }
+
+      // Simulate Android PackageInstaller returning STATUS_PENDING_USER_ACTION to ApkInstallResultReceiver
+      // after showWebInstallNotification (whether canRequestPackageInstalls shadow is enabled or not)
+      com.example.widget.WidgetNotificationHelper.showWebInstallNotification(
+        context = context,
+        repoLabel = "owner/my-app",
+        apkPath = stagedApk.absolutePath,
+        confirmIntent = android.content.Intent("com.example.FALLBACK_TRAMPOLINE"),
+      )
+      val receiver = com.example.engine.ApkInstallResultReceiver()
+      val sysConfirmIntent = android.content.Intent("android.content.pm.action.CONFIRM_INSTALL")
+      val pendingActionIntent =
+        android.content.Intent(com.example.engine.ApkInstallResultReceiver.ACTION_INSTALL_RESULT).apply {
+          putExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION)
+          putExtra(android.content.Intent.EXTRA_INTENT, sysConfirmIntent)
+          putExtra(com.example.engine.ApkInstallResultReceiver.EXTRA_APK_PATH, stagedApk.absolutePath)
+          putExtra(com.example.engine.ApkInstallResultReceiver.EXTRA_REPO_LABEL, "owner/my-app")
+        }
+      receiver.onReceive(context, pendingActionIntent)
+
+      // Even if syncAppBadgeDot runs afterward, only the single Install notification must appear
+      com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+
+      assertEquals(1, shadowNotifMgr.allNotifications.size)
+      assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.BADGE_NOTIF_ID))
+      assertNull(shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.OPEN_APP_NOTIF_BASE + 7))
+
+      val notif = shadowNotifMgr.getNotification(com.example.widget.WidgetNotificationHelper.UNIFIED_NOTIF_ID)
+      assertNotNull(notif)
+      val actions = notif!!.actions.orEmpty().map { it.title.toString() }
+      assertEquals("Expected strictly one Install action button, got: $actions", listOf("Install"), actions)
+
+      val title = notif.extras.getString(android.app.Notification.EXTRA_TITLE).orEmpty()
+      val body = notif.extras.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString().orEmpty()
+      val bigText = notif.extras.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)?.toString().orEmpty()
+      assertEquals("Install · owner/my-app", title)
+      assertFalse("Must not include download text: $bigText", bigText.contains("download", ignoreCase = true))
+      assertFalse("Must not include progress percentage: $bigText", bigText.contains("55%"))
+      assertFalse("Body must not mention downloads: $body", body.contains("download", ignoreCase = true))
+      assertEquals(0, notif.extras.getInt(android.app.Notification.EXTRA_PROGRESS))
+      assertEquals(0, notif.extras.getInt(android.app.Notification.EXTRA_PROGRESS_MAX))
+
+      val installActionIntent = org.robolectric.Shadows.shadowOf(notif.actions[0].actionIntent).savedIntent
+      assertEquals("android.content.pm.action.CONFIRM_INSTALL", installActionIntent.action)
+    } finally {
+      com.example.widget.WidgetNotificationHelper.cancelAllNotifications(context)
+      sandbox.deleteRecursively()
+    }
   }
 }
 
