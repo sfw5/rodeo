@@ -4678,6 +4678,49 @@ class ZipExtractionEngineTest {
       sandbox.deleteRecursively()
     }
   }
+
+  @Test
+  fun `ArchiveWatcher bat is packaged in project root, APK assets, local web server, and CI workflow`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val expected = com.example.web.WebShortcutScripts.forOs("win", com.example.web.LocalWebMirrorServer.DEFAULT_PORT)
+    assertEquals("ArchiveWatcher.bat", expected.fileName)
+    assertTrue("Generated script should use CRLF line endings", expected.content.contains("\r\n"))
+
+    val rootDir =
+      listOf(File("."), File("..")).firstOrNull { File(it, "ArchiveWatcher.bat").isFile }
+    assertNotNull("Expected packaged ArchiveWatcher.bat in project root", rootDir)
+    val rootBat = File(rootDir!!, "ArchiveWatcher.bat").readText()
+    assertEquals(
+      "Root ArchiveWatcher.bat must stay synced with WebShortcutScripts",
+      expected.content.replace("\r\n", "\n"),
+      rootBat.replace("\r\n", "\n"),
+    )
+
+    val assetBat = context.assets.open("ArchiveWatcher.bat").bufferedReader().use { it.readText() }
+    assertEquals(
+      "Bundled asset ArchiveWatcher.bat must stay synced with WebShortcutScripts",
+      expected.content.replace("\r\n", "\n"),
+      assetBat.replace("\r\n", "\n"),
+    )
+
+    val workflowFile = File(rootDir, ".github/workflows/build-apk.yml")
+    assertTrue("Expected CI workflow file", workflowFile.exists())
+    val workflowText = workflowFile.readText()
+    assertTrue("CI workflow should upload ArchiveWatcher.bat artifact", workflowText.contains("path: ArchiveWatcher.bat"))
+    assertTrue("CI release should attach ArchiveWatcher.bat", workflowText.contains("ArchiveWatcher.bat"))
+
+    assertTrue(com.example.web.LocalWebMirrorServer.start(context, port = 0))
+    try {
+      val port = com.example.web.LocalWebMirrorServer.activePort.value
+      val conn = java.net.URL("http://127.0.0.1:$port/ArchiveWatcher.bat").openConnection() as java.net.HttpURLConnection
+      assertEquals(200, conn.responseCode)
+      val downloaded = conn.inputStream.bufferedReader().readText()
+      assertTrue(downloaded.contains("set \"PORT=$port\""))
+      assertTrue(downloaded.contains("winget install -e --id Google.PlatformTools"))
+    } finally {
+      com.example.web.LocalWebMirrorServer.stop()
+    }
+  }
 }
 
 

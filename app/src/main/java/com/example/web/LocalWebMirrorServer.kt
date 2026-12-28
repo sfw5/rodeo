@@ -189,14 +189,19 @@ object LocalWebMirrorServer {
           )
         }
 
-        req.method == "GET" && cleanPath == "/api/shortcut" -> {
+        req.method == "GET" &&
+          (cleanPath == "/api/shortcut" || cleanPath.equals("/ArchiveWatcher.bat", ignoreCase = true)) -> {
           val query = req.path.substringAfter('?', "")
           val os =
-            query.split('&')
-              .firstOrNull { it.startsWith("os=", ignoreCase = true) }
-              ?.substringAfter('=')
-              .orEmpty()
-              .ifBlank { "win" }
+            if (cleanPath.equals("/ArchiveWatcher.bat", ignoreCase = true)) {
+              "win"
+            } else {
+              query.split('&')
+                .firstOrNull { it.startsWith("os=", ignoreCase = true) }
+                ?.substringAfter('=')
+                .orEmpty()
+                .ifBlank { "win" }
+            }
           val port = _activePort.value.takeIf { it > 0 } ?: DEFAULT_PORT
           val spec = WebShortcutScripts.forOs(os = os, port = port)
           writeResponse(

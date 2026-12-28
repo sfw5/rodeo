@@ -118,6 +118,13 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
+      - name: Upload Windows PC Launcher
+        uses: actions/upload-artifact@v4
+        with:
+          name: pc-windows-launcher
+          path: ArchiveWatcher.bat
+          if-no-files-found: error
+
       - name: Publish GitHub Release (on version tags)
         if: github.ref_type == 'tag'
         env:
@@ -129,13 +136,13 @@ jobs:
           sha256sum "$RELEASE_APK" > "${RELEASE_APK}.sha256"
           NOTES_FILE="$(ls -1 fastlane/metadata/android/en-US/changelogs/*.txt 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
-            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" \
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" ArchiveWatcher.bat \
               --title "Archive Watcher ${GITHUB_REF_NAME}" \
               --notes-file "$NOTES_FILE" || \
-            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" ArchiveWatcher.bat --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" \
+            gh release create "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" ArchiveWatcher.bat \
               --title "Archive Watcher ${GITHUB_REF_NAME}" \
               --generate-notes || \
-            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" --clobber
+            gh release upload "$GITHUB_REF_NAME" "$RELEASE_APK" "${RELEASE_APK}.sha256" ArchiveWatcher.bat --clobber
           fi
