@@ -562,6 +562,172 @@ class ZipExtractionEngine(private val context: Context) {
     removed
   }
 
+  private fun isStagedOrBuiltApkInstalled(apkFile: File): Boolean {
+    if (!apkFile.exists() || !apkFile.isFile) return false
+    val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, apkFile) ?: return false
+    val sha = ApkPackageInstaller.computeFileSha256(apkFile).orEmpty()
+    val refTime = apkFile.lastModified()
+    return ApkPackageInstaller.doesExportApkPredateInstall(context, apkFile, refTime) ||
+      ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = pkgInfo.packageName,
+        requiredVersionCode = pkgInfo.versionCode,
+        requiredVersionName = pkgInfo.versionName,
+        stagedApkSha256 = sha,
+        stagedApkFile = apkFile,
+      )
+  }
+
+  /**
+   * Deletes artificial / leftover staged export APKs and clears stale Termux install prompts
+   * when there are no new .zip files waiting to be built.
+   * When [force] is false (automatic sweep), freshly finished (< 10 min) uninstalled Termux
+   * build APKs are preserved so regular installation isn't interrupted.
+   */
+  suspend fun cleanArtificialZipInstalls(force: Boolean = false): Int = withContext(Dispatchers.IO) {
+    var removed = 0
+    val nowMs = System.currentTimeMillis()
+    val githubStagedPaths =
+      runCatching {
+        com.example.widget.WidgetSyncEngine.loadSnapshot(context).repos
+          .mapNotNull { it.stagedApkPath.takeIf { p -> p.isNotBlank() } }
+          .map { runCatching { File(it).canonicalPath }.getOrDefault(it) }
+          .toSet()
+      }.getOrDefault(emptySet())
+
+    val protectedCanonPaths = mutableSetOf<String>()
+    val protectedNames = mutableSetOf<String>()
+    if (!force) {
+      runCatching {
+        TermuxApkBuilder.loadRecentJobs(context).forEach { job ->
+          val apkPath = job.builtApkPath
+          if (apkPath.isBlank()) return@forEach
+          val isTerminalDoneOrBad =
+            job.statusText.startsWith("Failed", ignoreCase = true) ||
+              job.statusText.startsWith("Cancelled", ignoreCase = true) ||
+              job.statusText.startsWith("Cleaned", ignoreCase = true) ||
+              job.statusText.startsWith("Installed", ignoreCase = true)
+          if (isTerminalDoneOrBad) return@forEach
+          if (job.triggeredAtMs > 0L && (nowMs - job.triggeredAtMs) > 10L * 60L * 1000L) return@forEach
+          val f = File(apkPath)
+          if (f.exists() && f.isFile && !isStagedOrBuiltApkInstalled(f)) {
+            protectedCanonPaths.add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath))
+            protectedNames.add(f.name)
+            protectedNames.add(f.name.removePrefix("termux_"))
+          }
+        }
+      }
+      runCatching {
+        val exportCfg = ExportFolderWatcher.loadConfig(context)
+        val builtDir = File(TermuxApkBuilder.resolveExportTargetDir(exportCfg.treeUri), TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+        val live = TermuxApkBuilder.readLiveBuildStatus(builtDir.absolutePath)
+        if (live != null && live.state == "DONE" && live.detail.isNotBlank() &&
+          live.updatedAtMs > 0L && (nowMs - live.updatedAtMs) <= 5L * 60L * 1000L
+        ) {
+          val f = File(live.detail)
+          if (f.exists() && f.isFile && !isStagedOrBuiltApkInstalled(f)) {
+            protectedCanonPaths.add(runCatching { f.canonicalPath }.getOrDefault(f.absolutePath))
+            protectedNames.add(f.name)
+            protectedNames.add("termux_${f.name}")
+          }
+        }
+      }
+    }
+
+    val deletedPaths = mutableSetOf<String>()
+
+    // 1. Delete staged export/termux APKs from internal apks/ folder
+    val apksDir = getCentralOutputDir()
+    apksDir.listFiles()?.forEach { file ->
+      if (!file.isFile || !file.name.lowercase(Locale.US).endsWith(".apk")) return@forEach
+      val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+      if (!force && (canon in protectedCanonPaths || file.name in protectedNames)) return@forEach
+      val lower = file.name.lowercase(Locale.US)
+      val isExportFile =
+        lower.startsWith("export_") ||
+          lower.startsWith("termux_") ||
+          lower.startsWith("picked_") ||
+          canon !in githubStagedPaths
+      if (isExportFile) {
+        if (file.delete()) {
+          deletedPaths.add(canon)
+          removed++
+        }
+      }
+    }
+
+    // 2. Delete ArchiveWatcher_Built APKs
+    runCatching {
+      val exportCfg = ExportFolderWatcher.loadConfig(context)
+      val targetBaseDir = File(TermuxApkBuilder.resolveExportTargetDir(exportCfg.treeUri))
+      val builtDir = File(targetBaseDir, TermuxApkBuilder.BUILT_APK_SUBFOLDER)
+      @Suppress("DEPRECATION")
+      val downloadRoot = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+      val legacyBuilt = downloadRoot?.let { File(it, TermuxApkBuilder.BUILT_APK_SUBFOLDER) }
+      listOfNotNull(builtDir, legacyBuilt)
+        .distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        .forEach { dir ->
+          if (dir.exists() && dir.isDirectory) {
+            dir.listFiles()?.forEach { file ->
+              if (file.isFile && file.name.lowercase(Locale.US).endsWith(".apk")) {
+                val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                if (!force && (canon in protectedCanonPaths || file.name in protectedNames || "termux_${file.name}" in protectedNames)) {
+                  return@forEach
+                }
+                if (file.delete()) {
+                  deletedPaths.add(canon)
+                  removed++
+                }
+              }
+            }
+          }
+        }
+    }
+
+    // 3. Clear Termux jobs that reference deleted/artificial built APKs or had ready install status
+    runCatching {
+      TermuxApkBuilder.loadRecentJobs(context).forEach { job ->
+        val apkPath = job.builtApkPath
+        val hasApkPath = apkPath.isNotBlank()
+        val apkFile = if (hasApkPath) File(apkPath) else null
+        val canon = apkFile?.let { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }.orEmpty()
+        if (!force && canon.isNotBlank() && canon in protectedCanonPaths) return@forEach
+        val wasDeleted = canon.isNotBlank() && canon in deletedPaths
+        if (wasDeleted || (apkFile != null && apkFile.exists() && apkFile.delete())) {
+          removed++
+        }
+        if (hasApkPath || job.statusText.contains("Install", ignoreCase = true) || job.statusText.contains("APK ready", ignoreCase = true)) {
+          TermuxApkBuilder.updateJobStatus(
+            context = context,
+            jobId = job.id,
+            projectName = job.projectName,
+            statusText = if (job.statusText.contains("Install", ignoreCase = true) || job.statusText.contains("APK ready", ignoreCase = true)) "Cleaned" else job.statusText,
+            builtApkPath = "",
+          )
+        }
+      }
+    }
+
+    if (force || protectedCanonPaths.isEmpty()) {
+      // 4. Cancel any pending system install or confirmation notifications for deleted APKs
+      com.example.widget.WidgetNotificationHelper.cancelBuildAlertNotifications(context)
+
+      // 5. Clear pending install in sync engine if pointing to an export APK
+      val pending = com.example.widget.WidgetSyncEngine.loadPendingInstall(context)
+      if (pending != null && (pending.repoSlug.isBlank() || pending.repoSlug.startsWith("export", ignoreCase = true) || pending.repoSlug.startsWith("termux", ignoreCase = true))) {
+        com.example.widget.WidgetSyncEngine.clearPendingInstall(context)
+      }
+
+      // 6. Update 1x1 widget if it was showing DONE
+      com.example.widget.AutoPipelineWidgetEngine.saveAndUpdateWidget(context, com.example.widget.AutoPipelineStatus.READY)
+    }
+
+    // 7. Refresh unified notification and badge dot
+    com.example.widget.WidgetNotificationHelper.syncAppBadgeDot(context)
+
+    removed
+  }
+
   suspend fun cleanExpiredCaches(maxAgeMs: Long = 7L * 24L * 60L * 60L * 1000L): Int = withContext(Dispatchers.IO) {
     val now = System.currentTimeMillis()
     var removed = cleanExportsPredatingInstalls()

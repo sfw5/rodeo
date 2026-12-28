@@ -8,6 +8,7 @@ import com.example.engine.ExportBuildPipeline
 import com.example.engine.ExportFolderWatcher
 import com.example.engine.InstallLaunchResult
 import com.example.engine.TermuxApkBuilder
+import com.example.engine.ZipExtractionEngine
 import com.example.widget.AutoPipelineStatus
 import com.example.widget.AutoPipelineWidgetEngine
 import com.example.widget.BuildActivityStore
@@ -463,6 +464,38 @@ object LocalWebMirrorServer {
               put("message", result.message)
             }
         }
+      }
+
+      "/api/actions/cancel" -> {
+        val slug = body.optString("slug", "").trim()
+        if (slug.isBlank()) return 400 to JSONObject(jsonError("Missing repo slug"))
+        WidgetSyncEngine.cancelDownload(appCtx, slug)
+        _stateChangedEvents.tryEmit(Unit)
+        200 to jsonOk("Cancelled $slug")
+      }
+
+      "/api/actions/cancel-termux" -> {
+        val clearQueue = body.optBoolean("clearQueue", false)
+        ExportBuildPipeline.cancelActiveBuild(appCtx, clearQueue = clearQueue)
+        _stateChangedEvents.tryEmit(Unit)
+        200 to jsonOk("Cancelled Termux build")
+      }
+
+      "/api/actions/clear-termux-job" -> {
+        val jobId = body.optString("jobId", "").trim()
+        if (jobId.isBlank()) return 400 to JSONObject(jsonError("Missing jobId"))
+        TermuxApkBuilder.clearJob(appCtx, jobId)
+        _stateChangedEvents.tryEmit(Unit)
+        200 to jsonOk("Deleted Termux job")
+      }
+
+      "/api/actions/clean-artificial-zips" -> {
+        val removed = ZipExtractionEngine(appCtx).cleanArtificialZipInstalls(force = true)
+        _stateChangedEvents.tryEmit(Unit)
+        200 to jsonOk(
+          if (removed > 0) "Cleaned $removed artificial install(s)"
+          else "No artificial installs found",
+        )
       }
 
       "/api/actions/clear-activity" -> {

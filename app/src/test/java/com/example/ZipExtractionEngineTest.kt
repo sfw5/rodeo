@@ -4384,7 +4384,7 @@ class ZipExtractionEngineTest {
   }
 
   @Test
-  fun `termux pipeline reads AI Studio export unzips builds and installs via adb with fallback`() {
+  fun `termux pipeline reads AI Studio export unzips builds and hands off to regular APK installer without adb`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val assetsDir =
       listOf(
@@ -4393,39 +4393,35 @@ class ZipExtractionEngineTest {
       ).firstOrNull { it.isDirectory }
     assertNotNull("Expected assets directory", assetsDir)
     val watchScript = File(assetsDir!!, "termux-watch-downloads.sh")
+    val buildScript = File(assetsDir, "termux-build-apk.sh")
     assertTrue(watchScript.exists())
+    assertTrue(buildScript.exists())
+    assertFalse("termux-watch-downloads.sh must not invoke adb", watchScript.readText().contains("adb "))
+    assertFalse("termux-build-apk.sh must not invoke adb", buildScript.readText().contains("adb "))
 
-    val sandbox = File(context.cacheDir, "termux_adb_pipeline_${System.currentTimeMillis()}").apply { mkdirs() }
+    val sandbox = File(context.cacheDir, "termux_regular_pipeline_${System.currentTimeMillis()}").apply { mkdirs() }
     try {
       val fakeHome = File(sandbox, "home").apply { mkdirs() }
       val fakeBin = File(sandbox, "bin").apply { mkdirs() }
       val dlDir = File(sandbox, "Download").apply { mkdirs() }
       val targetDir = File(dlDir, "ai-studio").apply { mkdirs() }
-      val adbLog = File(sandbox, "adb_calls.log")
+      val callLog = File(sandbox, "calls.log")
 
-      // Mock adb executable reporting a connected wireless device and recording install flags
+      // Mock adb executable to ensure it is NEVER called by the on-device script
       File(fakeBin, "adb").apply {
         writeText(
           """
           #!/usr/bin/env bash
-          printf '%s\n' "$*" >> "${adbLog.absolutePath}"
-          if [ "${'$'}1" = "devices" ]; then
-            printf 'List of devices attached\n127.0.0.1:5555\tdevice\n'
-            exit 0
-          fi
-          if [ "${'$'}1" = "-s" ] && [ "${'$'}3" = "install" ]; then
-            printf 'Performing Streamed Install\nSuccess\n'
-            exit 0
-          fi
-          exit 0
+          printf 'ADB:%s\n' "$*" >> "${callLog.absolutePath}"
+          exit 99
           """.trimIndent(),
         )
         setExecutable(true)
       }
 
-      // Mock keytool & am & pkg so sweep stays isolated
+      // Mock am so wake-up intent for regular APK installation is recorded
       File(fakeBin, "am").apply {
-        writeText("#!/usr/bin/env bash\nprintf 'AM:%s\\n' \"$*\" >> \"${adbLog.absolutePath}\"\n")
+        writeText("#!/usr/bin/env bash\nprintf 'AM:%s\\n' \"$*\" >> \"${callLog.absolutePath}\"\n")
         setExecutable(true)
       }
 
@@ -4473,7 +4469,6 @@ class ZipExtractionEngineTest {
           environment()["HOME"] = fakeHome.absolutePath
           environment()["DOWNLOADS_DIR"] = dlDir.absolutePath
           environment()["PATH"] = "${fakeBin.absolutePath}:$systemPath"
-          environment()["AW_INSTALL_VIA_ADB"] = "1"
           redirectErrorStream(true)
         }
       val proc = pb.start()
@@ -4483,26 +4478,27 @@ class ZipExtractionEngineTest {
 
       assertTrue("Expected processed zip moved into ArchiveWatcher_Processed", File(targetDir, "ArchiveWatcher_Processed/ai_studio_demo.zip").exists())
       val statusText = File(targetDir, "ArchiveWatcher_Built/.build_status").readText()
-      assertTrue("Expected DONE|...|ADB_INSTALLED:... status, got: $statusText", statusText.contains("DONE|ai_studio_demo|ADB_INSTALLED:"))
-      val adbCalls = adbLog.readText()
-      assertTrue("Expected adb -s 127.0.0.1:5555 install -r -d -t call, got:\n$adbCalls", adbCalls.contains("-s 127.0.0.1:5555 install -r -d -t"))
-      assertFalse("Should not launch MainActivity fallback when ADB install succeeded:\n$adbCalls", adbCalls.contains("AM:"))
+      assertTrue("Expected DONE|ai_studio_demo|<dest_apk> status, got: $statusText", statusText.startsWith("DONE|ai_studio_demo|"))
+      assertFalse("Must not contain ADB_INSTALLED marker: $statusText", statusText.contains("ADB_INSTALLED:"))
+      val calls = callLog.readText()
+      assertFalse("Must never run adb commands on-device, got:\n$calls", calls.contains("ADB:"))
+      assertTrue("Expected am start to wake Archive Watcher for regular APK install:\n$calls", calls.contains("--ez trigger_export_scan true"))
     } finally {
       sandbox.deleteRecursively()
     }
   }
 
   @Test
-  fun `ExportBuildPipeline handles ADB_INSTALLED completion without prompting PackageInstaller`(): Unit = kotlinx.coroutines.runBlocking {
+  fun `ExportBuildPipeline routes completed Termux build to regular ApkReady install flow without ADB`(): Unit = kotlinx.coroutines.runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     com.example.engine.ExportBuildPipeline.clearForTest(context)
     com.example.engine.TermuxApkBuilder.clearJobs(context)
     com.example.widget.BuildActivityStore.clear(context)
 
-    val sandbox = File(context.cacheDir, "adb_complete_${System.currentTimeMillis()}").apply { mkdirs() }
+    val sandbox = File(context.cacheDir, "regular_complete_${System.currentTimeMillis()}").apply { mkdirs() }
     try {
       val fakeApk = File(sandbox, "demo-v1.0-debug.apk").apply { writeText("fake-apk-bytes") }
-      val jobId = "demo_adb_job_${System.currentTimeMillis()}"
+      val jobId = "demo_job_${System.currentTimeMillis()}"
       com.example.engine.TermuxApkBuilder.recordJob(
         context,
         com.example.engine.TermuxBuildJob(
@@ -4530,7 +4526,7 @@ class ZipExtractionEngineTest {
           projectName = "Demo App",
           outputDir = sandbox.absolutePath,
           success = true,
-          doneApkPath = "${com.example.engine.TermuxApkBuilder.ADB_INSTALLED_PREFIX}${fakeApk.absolutePath}",
+          doneApkPath = fakeApk.absolutePath,
         )
       } finally {
         collectJob.cancel()
@@ -4538,14 +4534,9 @@ class ZipExtractionEngineTest {
 
       val updatedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).firstOrNull { it.id == jobId }
       assertNotNull(updatedJob)
-      assertTrue("Expected Installed via ADB job status, got: ${updatedJob?.statusText}", updatedJob!!.statusText.startsWith("Installed via ADB"))
-      assertTrue("Expected AdbInstalled event emitted", events.any { it is com.example.engine.TermuxStatusEvent.AdbInstalled && it.jobId == jobId })
-      assertFalse("Must not emit ApkReady when already installed via ADB", events.any { it is com.example.engine.TermuxStatusEvent.ApkReady })
-
-      assertTrue(com.example.engine.TermuxApkBuilder.loadConfig(context).installViaAdbEnabled)
-      com.example.engine.TermuxApkBuilder.setInstallViaAdbEnabled(context, false)
-      assertFalse(com.example.engine.TermuxApkBuilder.loadConfig(context).installViaAdbEnabled)
-      com.example.engine.TermuxApkBuilder.setInstallViaAdbEnabled(context, true)
+      assertFalse("Job status must not mention ADB, got: ${updatedJob!!.statusText}", updatedJob.statusText.contains("ADB", ignoreCase = true))
+      assertTrue("Job builtApkPath must be populated for regular APK install", updatedJob.builtApkPath.isNotBlank())
+      assertTrue("Expected ApkReady event emitted", events.any { it is com.example.engine.TermuxStatusEvent.ApkReady && it.jobId == jobId })
     } finally {
       com.example.engine.ExportBuildPipeline.clearForTest(context)
       com.example.engine.TermuxApkBuilder.clearJobs(context)
@@ -4721,6 +4712,162 @@ class ZipExtractionEngineTest {
       com.example.web.LocalWebMirrorServer.stop()
     }
   }
+
+  @Test
+  fun `cancelDownload and cancelActiveBuild cancel in-progress work via engine and Web Mirror API`(): Unit = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    val engine = ZipExtractionEngine(context)
+    engine.getCentralOutputDir().listFiles()?.forEach { it.delete() }
+
+    val sandbox = File(context.cacheDir, "cancel_test_${System.currentTimeMillis()}").apply { mkdirs() }
+    try {
+      val dlRepo =
+        RepoWidgetItem(
+          repoSlug = "owner/active-dl",
+          runNumber = 42,
+          stage = WidgetRepoStage.DOWNLOADING,
+          progressPercent = 48,
+          detailText = "Downloading APK…",
+          downloadUrl = "https://example.invalid/artifact.zip",
+        )
+      WidgetSyncEngine.saveTrackedRepos(context, listOf(dlRepo.repoSlug))
+      WidgetSyncEngine.saveSnapshot(context, com.example.widget.WidgetSnapshot(repos = listOf(dlRepo)))
+
+      val jobId = "active_job_${System.currentTimeMillis()}"
+      com.example.engine.TermuxApkBuilder.recordJob(
+        context,
+        com.example.engine.TermuxBuildJob(
+          id = jobId,
+          projectName = "Active Build",
+          zipName = "active.zip",
+          extractedSourceDir = sandbox.absolutePath,
+          sharedInputPath = File(sandbox, "active.zip").absolutePath,
+          sharedOutputDir = sandbox.absolutePath,
+          variant = "debug",
+          statusText = "Compiling…",
+          triggeredAtMs = System.currentTimeMillis(),
+        ),
+      )
+
+      assertTrue(com.example.web.LocalWebMirrorServer.start(context, port = 0))
+      try {
+        val port = com.example.web.LocalWebMirrorServer.activePort.value
+        fun post(path: String, json: String): Int {
+          val conn = (java.net.URL("http://127.0.0.1:$port$path").openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+          }
+          return conn.responseCode
+        }
+
+        assertEquals(200, post("/api/actions/cancel", """{"slug":"owner/active-dl"}"""))
+        val updatedRepo = WidgetSyncEngine.loadSnapshot(context).repos.firstOrNull { it.repoSlug == "owner/active-dl" }
+        assertNotNull(updatedRepo)
+        assertEquals(WidgetRepoStage.IDLE, updatedRepo!!.stage)
+        assertTrue(updatedRepo.detailText.contains("Cancelled", ignoreCase = true))
+
+        assertEquals(200, post("/api/actions/cancel-termux", """{"clearQueue":true}"""))
+        assertNull(com.example.engine.ExportBuildPipeline.loadActiveBuild(context))
+        assertEquals(0, com.example.engine.ExportBuildPipeline.getQueuedCount(context))
+
+        assertEquals(200, post("/api/actions/clear-termux-job", """{"jobId":"$jobId"}"""))
+        assertTrue(com.example.engine.TermuxApkBuilder.loadRecentJobs(context).none { it.id == jobId })
+      } finally {
+        com.example.web.LocalWebMirrorServer.stop()
+      }
+    } finally {
+      com.example.engine.ExportBuildPipeline.clearForTest(context)
+      com.example.engine.TermuxApkBuilder.clearJobs(context)
+      sandbox.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun `cleanArtificialZipInstalls deletes leftover zip installs when no new zips exist while protecting fresh uninstalled Termux build`(): Unit = kotlinx.coroutines.runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    com.example.engine.ExportBuildPipeline.clearForTest(context)
+    com.example.engine.TermuxApkBuilder.clearJobs(context)
+    val engine = ZipExtractionEngine(context)
+    val apksDir = engine.getCentralOutputDir()
+    apksDir.listFiles()?.forEach { it.delete() }
+
+    try {
+      val leftoverExportApk = File(apksDir, "export_old_artificial.apk").apply { writeText("old-artificial-bytes") }
+      val freshTermuxApk = File(apksDir, "termux_fresh_app.apk").apply { writeText("fresh-apk-bytes") }
+      val githubStagedApk = File(apksDir, "github_repo_app.apk").apply { writeText("github-apk-bytes") }
+
+      WidgetSyncEngine.saveTrackedRepos(context, listOf("owner/gh-app"))
+      WidgetSyncEngine.saveSnapshot(
+        context,
+        com.example.widget.WidgetSnapshot(
+          repos =
+            listOf(
+              RepoWidgetItem(
+                repoSlug = "owner/gh-app",
+                stage = WidgetRepoStage.STAGED,
+                stagedApkPath = githubStagedApk.absolutePath,
+              ),
+            ),
+        ),
+      )
+
+      val freshJobId = "fresh_job_${System.currentTimeMillis()}"
+      com.example.engine.TermuxApkBuilder.recordJob(
+        context,
+        com.example.engine.TermuxBuildJob(
+          id = freshJobId,
+          projectName = "Fresh App",
+          zipName = "fresh.zip",
+          extractedSourceDir = apksDir.absolutePath,
+          sharedInputPath = File(context.cacheDir, "fresh.zip").absolutePath,
+          sharedOutputDir = apksDir.absolutePath,
+          variant = "debug",
+          statusText = "APK ready — tap Install",
+          triggeredAtMs = System.currentTimeMillis(),
+          builtApkPath = freshTermuxApk.absolutePath,
+        ),
+      )
+
+      // Automatic sweep (force = false): deletes leftover artificial APK, keeps fresh uninstalled Termux APK & GitHub APK
+      val autoRemoved = engine.cleanArtificialZipInstalls(force = false)
+      assertTrue("Expected leftover artificial export APK deleted", autoRemoved >= 1)
+      assertFalse("Leftover export APK should be deleted", leftoverExportApk.exists())
+      assertTrue("Fresh uninstalled Termux APK should be protected during automatic sweep", freshTermuxApk.exists())
+      assertTrue("GitHub staged APK must remain untouched", githubStagedApk.exists())
+
+      // Manual / Web API force cleanup: clears remaining Termux APK & job prompt too
+      assertTrue(com.example.web.LocalWebMirrorServer.start(context, port = 0))
+      try {
+        val port = com.example.web.LocalWebMirrorServer.activePort.value
+        val conn =
+          (java.net.URL("http://127.0.0.1:$port/api/actions/clean-artificial-zips").openConnection() as java.net.HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+          }
+        assertEquals(200, conn.responseCode)
+      } finally {
+        com.example.web.LocalWebMirrorServer.stop()
+      }
+
+      assertFalse("Forced clean should delete export/Termux staged APKs", freshTermuxApk.exists())
+      assertTrue("Forced clean must still keep tracked GitHub staged APKs", githubStagedApk.exists())
+      val updatedJob = com.example.engine.TermuxApkBuilder.loadRecentJobs(context).firstOrNull { it.id == freshJobId }
+      assertNotNull(updatedJob)
+      assertEquals("", updatedJob!!.builtApkPath)
+      assertEquals("Cleaned", updatedJob.statusText)
+    } finally {
+      com.example.engine.ExportBuildPipeline.clearForTest(context)
+      com.example.engine.TermuxApkBuilder.clearJobs(context)
+      apksDir.listFiles()?.forEach { it.delete() }
+    }
+  }
 }
+
 
 

@@ -365,6 +365,9 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   private suspend fun loadLocalStateIntoUi() {
     ZipExtractionEngine(appCtx).cleanExpiredCaches()
+    if (!ExportFolderWatcher.hasNewZips(appCtx) && ExportBuildPipeline.loadActiveBuild(appCtx) == null) {
+      runCatching { ZipExtractionEngine(appCtx).cleanArtificialZipInstalls(force = false) }
+    }
     val config = WidgetSyncEngine.loadConfig(appCtx)
     val lastConfirm = WidgetSyncEngine.verifyPendingInstall(appCtx, clearOnUnverified = false)
     val snapshot = preserveSyncingFlag(WidgetSyncEngine.reconcileWithDevicePackages(appCtx))
@@ -507,23 +510,48 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
 
   fun cancelBuildOrDownload(repoSlug: String) {
     viewModelScope.launch(Dispatchers.IO) {
-      emitMessage("Cancelled action for $repoSlug")
-      val current = _uiState.value.widgetSnapshot
-      val updatedRepos = current.repos.map { r ->
-        if (r.repoSlug.equals(repoSlug, ignoreCase = true)) {
-          r.copy(stage = WidgetRepoStage.IDLE, badgeText = "", stagedApkPath = "", downloadUrl = "", detailText = "Cancelled")
-        } else r
-      }
-      val updatedSnapshot = current.copy(repos = updatedRepos)
-      _uiState.update { it.copy(widgetSnapshot = updatedSnapshot) }
+      WidgetSyncEngine.cancelDownload(appCtx, repoSlug)
+      emitMessage("Cancelled download/build for $repoSlug")
+      loadLocalStateIntoUi()
     }
   }
 
   fun cancelTermuxJob(jobId: String) {
     viewModelScope.launch(Dispatchers.IO) {
+      ExportBuildPipeline.cancelActiveBuild(appCtx, clearQueue = false)
       TermuxApkBuilder.updateJobStatus(appCtx, jobId, "Job", "Cancelled")
       reloadState()
       emitMessage("Cancelled Termux job")
+    }
+  }
+
+  fun cancelActiveTermuxBuild(clearQueue: Boolean = false) {
+    viewModelScope.launch(Dispatchers.IO) {
+      ExportBuildPipeline.cancelActiveBuild(appCtx, clearQueue = clearQueue)
+      reloadState()
+      emitMessage("Cancelled in-progress Termux build")
+    }
+  }
+
+  fun deleteTermuxJob(jobId: String) {
+    viewModelScope.launch(Dispatchers.IO) {
+      TermuxApkBuilder.clearJob(appCtx, jobId)
+      reloadState()
+      emitMessage("Deleted job")
+    }
+  }
+
+  fun cancelInstallAll() {
+    installAllCoordinator.clear()
+    _uiState.update { it.copy(isInstallingAll = false, installAllRemainingCount = 0) }
+    emitMessage("Cancelled Install All queue")
+  }
+
+  fun deleteArtificialZipInstalls() {
+    viewModelScope.launch(Dispatchers.IO) {
+      val removed = ZipExtractionEngine(appCtx).cleanArtificialZipInstalls(force = true)
+      reloadState()
+      emitMessage(if (removed > 0) "Cleaned $removed stale / artificial install(s)" else "No artificial installs found")
     }
   }
 
@@ -1443,17 +1471,6 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
     }
   }
 
-  fun setTermuxInstallViaAdbEnabled(enabled: Boolean) {
-    viewModelScope.launch(Dispatchers.IO) {
-      val updatedCfg = TermuxApkBuilder.setInstallViaAdbEnabled(appCtx, enabled)
-      _uiState.update { it.copy(termuxConfig = updatedCfg) }
-      emitMessage(
-        if (enabled) "Termux ADB auto-install enabled"
-        else "Using Archive Watcher installer after Termux build",
-      )
-    }
-  }
-
   fun setNotificationsEnabled(enabled: Boolean) {
     viewModelScope.launch(Dispatchers.IO) {
       WidgetSyncEngine.saveNotificationsEnabled(appCtx, enabled)
@@ -1738,16 +1755,16 @@ class ZipAppViewModel(application: Application) : AndroidViewModel(application) 
             }
             is TermuxStatusEvent.ApkReady -> {
               reloadState()
-              if (_uiState.value.widgetConfig.confirmBeforeInstall) {
+              val cfg = _uiState.value.widgetConfig
+              if (cfg.confirmBeforeInstall) {
                 emitMessage("Termux APK ready: ${event.displayLabel}")
                 requestInstallConfirmationByPath(event.apkPath, event.displayLabel, InstallSource.EXPORTS)
+              } else if (!cfg.autoInstallEnabled || !ApkPackageInstaller.canInstallPackages(appCtx)) {
+                emitMessage("APK ready: ${event.displayLabel}")
+                installApkByPath(event.apkPath, event.displayLabel, bypassConfirmation = true)
               } else {
                 emitMessage("Built ${event.displayLabel} — installing automatically")
               }
-            }
-            is TermuxStatusEvent.AdbInstalled -> {
-              reloadState()
-              emitMessage("Installed via ADB: ${event.displayLabel}")
             }
             is TermuxStatusEvent.Failed -> {
               reloadState()

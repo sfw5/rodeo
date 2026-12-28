@@ -144,6 +144,89 @@ object ExportFolderWatcher {
     return file.exists() && file.length() == firstSize
   }
 
+  fun hasNewZips(context: Context): Boolean {
+    val appCtx = context.applicationContext
+    val cfg = loadConfig(appCtx)
+    if (cfg.hasDownloadsAccess) {
+      val downloadRoot =
+        @Suppress("DEPRECATION")
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+      val rootZips = filterRootDownloadZipFiles(downloadRoot?.listFiles())
+      val hasPending =
+        rootZips.any { zipFile ->
+          val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
+          !isZipProcessed(appCtx, fp)
+        }
+      if (hasPending) return true
+    }
+    if (cfg.treeUri.isNotBlank()) {
+      val treeUri = runCatching { Uri.parse(cfg.treeUri) }.getOrNull()
+      val rootDocId = treeUri?.let { runCatching { DocumentsContract.getTreeDocumentId(it) }.getOrNull() }
+      if (treeUri != null && !rootDocId.isNullOrBlank()) {
+        val zips = runCatching { collectZipDocuments(appCtx, treeUri, rootDocId) }.getOrDefault(emptyList())
+        val hasPending =
+          zips.any { entry ->
+            val fp = buildZipEntryFingerprint(entry.docId, entry.lastModified, entry.sizeBytes)
+            !isZipProcessed(appCtx, fp)
+          }
+        if (hasPending) return true
+      }
+    }
+    return false
+  }
+
+  private fun hasFreshUninstalledDoneBuild(
+    context: Context,
+    builtDirectories: List<File> = emptyList(),
+  ): Boolean {
+    val nowMs = System.currentTimeMillis()
+    val hasFreshJob =
+      runCatching {
+        TermuxApkBuilder.loadRecentJobs(context).any { job ->
+          val path = job.builtApkPath
+          if (path.isBlank()) return@any false
+          val terminal =
+            job.statusText.startsWith("Failed", ignoreCase = true) ||
+              job.statusText.startsWith("Cancelled", ignoreCase = true) ||
+              job.statusText.startsWith("Cleaned", ignoreCase = true) ||
+              job.statusText.startsWith("Installed", ignoreCase = true)
+          if (terminal) return@any false
+          if (job.triggeredAtMs > 0L && (nowMs - job.triggeredAtMs) > 10L * 60L * 1000L) return@any false
+          val f = File(path)
+          if (!f.exists() || !f.isFile) return@any false
+          val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, f) ?: return@any true
+          val sha = ApkPackageInstaller.computeFileSha256(f).orEmpty()
+          !ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+            context = context,
+            packageName = pkgInfo.packageName,
+            requiredVersionCode = pkgInfo.versionCode,
+            requiredVersionName = pkgInfo.versionName,
+            stagedApkSha256 = sha,
+            stagedApkFile = f,
+          )
+        }
+      }.getOrDefault(false)
+    if (hasFreshJob) return true
+
+    return builtDirectories.any { dir ->
+      val live = TermuxApkBuilder.readLiveBuildStatus(dir.absolutePath) ?: return@any false
+      if (live.state != "DONE" || live.detail.isBlank()) return@any false
+      if (live.updatedAtMs <= 0L || (nowMs - live.updatedAtMs) > 5L * 60L * 1000L) return@any false
+      val f = File(live.detail)
+      if (!f.exists() || !f.isFile) return@any false
+      val pkgInfo = ApkPackageInstaller.inspectApkPackage(context, f) ?: return@any true
+      val sha = ApkPackageInstaller.computeFileSha256(f).orEmpty()
+      !ApkPackageInstaller.isStagedApkCurrentlyInstalled(
+        context = context,
+        packageName = pkgInfo.packageName,
+        requiredVersionCode = pkgInfo.versionCode,
+        requiredVersionName = pkgInfo.versionName,
+        stagedApkSha256 = sha,
+        stagedApkFile = f,
+      )
+    }
+  }
+
   fun loadConfig(context: Context): ExportFolderConfig {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val rawUri = prefs.getString(KEY_TREE_URI, "").orEmpty()
@@ -456,6 +539,21 @@ object ExportFolderWatcher {
       val directScannedZipCount = directResult?.scannedZipCount ?: 0
       var moveWarning: String? = null
 
+      val hasActiveBuild = ExportBuildPipeline.loadActiveBuild(appCtx) != null
+      val safBuiltDir =
+        safBuiltCanonical?.let(::File)?.let { listOf(it) } ?: emptyList()
+      if (candidatesToProcess.isEmpty() && !hasActiveBuild && !ignoreProcessed && !hasFreshUninstalledDoneBuild(appCtx, safBuiltDir)) {
+        // No new zips to process and no active/fresh Termux build: delete artificial / leftover APKs in ArchiveWatcher_Built
+        for (builtEntry in builtApks) {
+          runCatching { DocumentsContract.deleteDocument(appCtx.contentResolver, builtEntry.docUri) }
+        }
+        extractionEngine.cleanArtificialZipInstalls(force = false)
+        return@withLock directResult ?: ExportFolderScanResult(
+          scannedZipCount = zipEntries.size,
+          moveDestLabel = cfg.moveDestFolderLabel,
+        )
+      }
+
       if (candidatesToProcess.isEmpty() && builtApks.isEmpty()) {
         return@withLock directResult ?: ExportFolderScanResult(
           scannedZipCount = zipEntries.size,
@@ -744,6 +842,31 @@ object ExportFolderWatcher {
             .orEmpty()
         }
         .sortedByDescending { it.lastModified() }
+    // 2. Sweep .zip files directly in /storage/emulated/0/Download
+    val pendingZips =
+      rootZips.filter { zipFile ->
+        val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
+        ignoreProcessed || !isZipProcessed(context, fp)
+      }.take(MAX_NEW_ZIPS_PER_SCAN)
+
+    val hasActiveBuild = ExportBuildPipeline.loadActiveBuild(context) != null
+    if (pendingZips.isEmpty() && !hasActiveBuild && !ignoreProcessed && !hasFreshUninstalledDoneBuild(context, builtDirsToScan)) {
+      // There are no new .zips in Download and no active/fresh Termux build. Delete artificial built APKs.
+      for (apkFile in builtApks) {
+        runCatching { apkFile.delete() }
+      }
+      extractionEngine.cleanArtificialZipInstalls(force = false)
+      return ExportFolderScanResult(
+        scannedZipCount = rootZips.size,
+        readyToInstall = emptyList(),
+        sourceProjectsToBuild = emptyList(),
+        movedZipCount = 0,
+        moveDestLabel = cfg.moveDestFolderLabel,
+        alreadyInstalledCount = 0,
+        skippedNoApkCount = 0,
+      )
+    }
+
     for (apkFile in builtApks) {
       val fp = buildZipEntryFingerprint("dl_built:${apkFile.absolutePath}", apkFile.lastModified(), apkFile.length())
       if (!ignoreProcessed && isZipProcessed(context, fp)) continue
@@ -795,13 +918,6 @@ object ExportFolderWatcher {
         )
       }
     }
-
-    // 2. Sweep .zip files directly in /storage/emulated/0/Download
-    val pendingZips =
-      rootZips.filter { zipFile ->
-        val fp = buildZipEntryFingerprint("dl_root:${zipFile.absolutePath}", zipFile.lastModified(), zipFile.length())
-        ignoreProcessed || !isZipProcessed(context, fp)
-      }.take(MAX_NEW_ZIPS_PER_SCAN)
 
     for (zipFile in pendingZips) {
       if (!isFileSizeStable(zipFile)) continue

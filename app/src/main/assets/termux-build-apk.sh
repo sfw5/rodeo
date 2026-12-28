@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/env bash
 # Reads an AI Studio export (.zip or directory), unzips it safely, repairs Termux AIDL,
 # keeps a persistent debug signing keystore, builds the APK (or extracts a prebuilt APK),
-# and installs it directly via adb (falling back cleanly to Archive Watcher's installer).
+# and hands it off cleanly to Archive Watcher's regular APK installer.
 
 set -euo pipefail
 
@@ -9,7 +9,6 @@ INPUT_PATH="${1:-}"
 OUTPUT_DIR="${2:-/storage/emulated/0/Download/ArchiveWatcher_Built}"
 VARIANT="${3:-debug}"
 RETURN_PKG="${4:-com.aistudio.archivewatcher.zpvktm}"
-AW_INSTALL_VIA_ADB="${AW_INSTALL_VIA_ADB:-1}"
 
 if [ -z "$INPUT_PATH" ] || [ ! -e "$INPUT_PATH" ]; then
   echo "[ERROR] Input zip or project directory not found: $INPUT_PATH" >&2
@@ -77,52 +76,6 @@ if [ -f "$SRC_ROOT/metadata.json" ]; then
   [ -n "$EXPORT_TITLE" ] && echo "[ArchiveWatcher] AI Studio export: $EXPORT_TITLE"
 fi
 
-resolve_adb_serial() {
-  if ! command -v adb >/dev/null 2>&1; then
-    command -v pkg >/dev/null 2>&1 && pkg install -y android-tools >/dev/null 2>&1 || true
-  fi
-  command -v adb >/dev/null 2>&1 || return 1
-  local serial=""
-  serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
-  if [ -z "$serial" ] && [ -f "$HOME/.archivewatcher/adb_target" ]; then
-    local saved_target
-    saved_target="$(tr -d '[:space:]' < "$HOME/.archivewatcher/adb_target" 2>/dev/null || true)"
-    if [ -n "$saved_target" ]; then
-      if command -v timeout >/dev/null 2>&1; then
-        timeout 5 adb connect "$saved_target" >/dev/null 2>&1 || true
-      else
-        adb connect "$saved_target" >/dev/null 2>&1 || true
-      fi
-      serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
-    fi
-  fi
-  [ -n "$serial" ] || return 1
-  printf '%s' "$serial"
-}
-
-install_apk_via_adb() {
-  local apk_path="${1:-}"
-  [ "${AW_INSTALL_VIA_ADB:-1}" = "1" ] || return 1
-  [ -n "$apk_path" ] && [ -f "$apk_path" ] || return 1
-  local serial=""
-  serial="$(resolve_adb_serial || true)"
-  if [ -z "$serial" ]; then
-    echo "[ArchiveWatcher] No online ADB device connected; waking Archive Watcher installer."
-    return 1
-  fi
-  local adb_out="" adb_rc=0
-  adb_out="$(adb -s "$serial" install -r -d -t "$apk_path" 2>&1)" || adb_rc=$?
-  printf '[ArchiveWatcher] adb -s %s install -r -d -t %s\n%s\n' "$serial" "$apk_path" "$adb_out"
-  if [ "$adb_rc" -eq 0 ] && ! printf '%s\n' "$adb_out" | grep -qE '^Failure \['; then
-    ADB_SERIAL_USED="$serial"
-    case "$serial" in
-      *:*) printf '%s\n' "$serial" > "$HOME/.archivewatcher/adb_target" 2>/dev/null || true ;;
-    esac
-    return 0
-  fi
-  return 1
-}
-
 # Handle prebuilt APK exports directly if no Gradle build files exist
 HAS_GRADLE=0
 if [ -f "$SRC_ROOT/build.gradle.kts" ] || [ -f "$SRC_ROOT/build.gradle" ] || [ -f "$SRC_ROOT/settings.gradle.kts" ] || [ -f "$SRC_ROOT/settings.gradle" ] || [ -f "$SRC_ROOT/gradlew" ]; then
@@ -135,12 +88,6 @@ if [ "$HAS_GRADLE" -eq 0 ]; then
   if [ -n "$PREBUILT_APK" ] && [ -f "$PREBUILT_APK" ]; then
     DEST_APK="$OUTPUT_DIR/${STEM}.apk"
     cp -f "$PREBUILT_APK" "$DEST_APK"
-    ADB_SERIAL_USED=""
-    if install_apk_via_adb "$DEST_APK"; then
-      printf 'DONE|%s|ADB_INSTALLED:%s|%s\n' "$STEM" "$DEST_APK" "$(date +%s 2>/dev/null || echo 0)" > "$OUTPUT_DIR/.build_status" 2>/dev/null || true
-      echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $DEST_APK"
-      exit 0
-    fi
     printf 'DONE|%s|%s|%s\n' "$STEM" "$DEST_APK" "$(date +%s 2>/dev/null || echo 0)" > "$OUTPUT_DIR/.build_status" 2>/dev/null || true
     if command -v am >/dev/null 2>&1; then
       am start -a android.intent.action.MAIN -n "${RETURN_PKG}/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
@@ -392,14 +339,8 @@ rm -f "$OUTPUT_DIR/${STEM}-"*"-${VARIANT_LOWER}.apk" "$OUTPUT_DIR/${STEM}-${VARI
 cp -f "$BUILT_APK" "$DEST_APK.tmp" && mv -f "$DEST_APK.tmp" "$DEST_APK"
 echo "[ArchiveWatcher] Built APK ready: $DEST_APK (code=$NEXT_VC)"
 
-ADB_SERIAL_USED=""
-if install_apk_via_adb "$DEST_APK"; then
-  printf 'DONE|%s|ADB_INSTALLED:%s|%s\n' "$STEM" "$DEST_APK" "$(date +%s 2>/dev/null || echo 0)" > "$OUTPUT_DIR/.build_status" 2>/dev/null || true
-  echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $DEST_APK"
-else
-  printf 'DONE|%s|%s|%s\n' "$STEM" "$DEST_APK" "$(date +%s 2>/dev/null || echo 0)" > "$OUTPUT_DIR/.build_status" 2>/dev/null || true
-  # Bring Archive Watcher forward to trigger automatic scan & install
-  if command -v am >/dev/null 2>&1; then
-    am start -a android.intent.action.MAIN -n "${RETURN_PKG}/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
-  fi
+printf 'DONE|%s|%s|%s\n' "$STEM" "$DEST_APK" "$(date +%s 2>/dev/null || echo 0)" > "$OUTPUT_DIR/.build_status" 2>/dev/null || true
+# Bring Archive Watcher forward to trigger regular APK scan & install
+if command -v am >/dev/null 2>&1; then
+  am start -a android.intent.action.MAIN -n "${RETURN_PKG}/com.example.MainActivity" --ez trigger_export_scan true >/dev/null 2>&1 || true
 fi

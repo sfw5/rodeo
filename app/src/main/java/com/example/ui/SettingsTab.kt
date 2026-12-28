@@ -101,7 +101,6 @@ fun SettingsTab(
   onSetAutoPipelineEnabled: (Boolean) -> Unit,
   onOpenDownloadsAccess: () -> Unit,
   onTermuxPermissionResult: (Boolean) -> Unit,
-  onSetTermuxInstallViaAdbEnabled: (Boolean) -> Unit = {},
   onToggleNotifications: (Boolean) -> Unit,
   onSendTestNotification: () -> Unit,
   onOpenInstallPermission: () -> Unit,
@@ -109,6 +108,7 @@ fun SettingsTab(
   onSetWebDashboardEnabled: (Boolean) -> Unit,
   onShareWebShortcut: (String) -> Unit,
   onClearUsedZips: () -> Unit,
+  onDeleteArtificialZipInstalls: () -> Unit = {},
   onImportReposConf: (Uri) -> Unit,
   onExportReposConf: () -> Unit,
   onMessage: (String) -> Unit,
@@ -560,62 +560,19 @@ fun SettingsTab(
             )
           }
           if (termuxCfg.isTermuxInstalled) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.SpaceBetween,
+            OutlinedButton(
+              onClick = {
+                val targetDir = TermuxApkBuilder.resolveExportTargetDir(state.exportFolderConfig.treeUri)
+                val cmd = TermuxApkBuilder.buildKeystoreCheckCommand(targetDir)
+                val mgr = context.getSystemService(android.content.ClipboardManager::class.java)
+                mgr?.setPrimaryClip(android.content.ClipData.newPlainText("Termux keystore check", cmd))
+                onMessage("Copied Termux keystore check command (mirrors to ~/ArchiveWatcher_Keystore)")
+              },
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("copy_termux_keystore_cmd_button"),
             ) {
-              Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                Text(
-                  text = "Install via ADB (Termux)",
-                  style = MaterialTheme.typography.titleSmall,
-                  color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                  text =
-                    if (termuxCfg.installViaAdbEnabled) {
-                      "Reads & unzips AI Studio .zips, then runs adb install -r -d -t automatically (falls back if offline)"
-                    } else {
-                      "Disabled — hands built APK to Archive Watcher installer instead of ADB"
-                    },
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-              }
-              Switch(
-                checked = termuxCfg.installViaAdbEnabled,
-                onCheckedChange = onSetTermuxInstallViaAdbEnabled,
-                modifier = Modifier.testTag("termux_adb_install_toggle"),
-              )
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              OutlinedButton(
-                onClick = {
-                  val cmd = TermuxApkBuilder.buildTermuxAdbSetupCommand()
-                  val mgr = context.getSystemService(android.content.ClipboardManager::class.java)
-                  mgr?.setPrimaryClip(android.content.ClipData.newPlainText("Termux ADB setup", cmd))
-                  onMessage("Copied Termux ADB setup command — paste into Termux to pair Wireless Debugging")
-                },
-                modifier = Modifier.weight(1f).height(48.dp).testTag("copy_termux_adb_setup_button"),
-              ) {
-                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Termux ADB Setup", maxLines = 1)
-              }
-              OutlinedButton(
-                onClick = {
-                  val targetDir = TermuxApkBuilder.resolveExportTargetDir(state.exportFolderConfig.treeUri)
-                  val cmd = TermuxApkBuilder.buildKeystoreCheckCommand(targetDir)
-                  val mgr = context.getSystemService(android.content.ClipboardManager::class.java)
-                  mgr?.setPrimaryClip(android.content.ClipData.newPlainText("Termux keystore check", cmd))
-                  onMessage("Copied Termux keystore check command (mirrors to ~/ArchiveWatcher_Keystore)")
-                },
-                modifier = Modifier.weight(1f).height(48.dp).testTag("copy_termux_keystore_cmd_button"),
-              ) {
-                Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("Keystore Check", maxLines = 1)
-              }
+              Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Keystore Check", maxLines = 1)
             }
           }
         }
@@ -1078,6 +1035,14 @@ fun SettingsTab(
                 else "Clear Cache (${FormatUtils.formatBytes(totalZipBytes)})",
               maxLines = 1,
             )
+          }
+          OutlinedButton(
+            onClick = onDeleteArtificialZipInstalls,
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_delete_artificial_zips_button"),
+          ) {
+            Icon(Icons.Outlined.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Clean Stale / Artificial Installs", maxLines = 1)
           }
         }
       }

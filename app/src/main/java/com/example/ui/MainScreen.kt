@@ -216,6 +216,11 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
             onOpenSettings = { currentTab = AssistantTab.SETTINGS },
             onMessage = viewModel::emitMessage,
+            onCancelBuildOrDownload = viewModel::cancelBuildOrDownload,
+            onCancelTermuxBuild = { viewModel.cancelActiveTermuxBuild(false) },
+            onDeleteTermuxJob = viewModel::deleteTermuxJob,
+            onCancelInstallAll = viewModel::cancelInstallAll,
+            onDeleteArtificialZipInstalls = viewModel::deleteArtificialZipInstalls,
           )
 
         AssistantTab.SETTINGS ->
@@ -234,7 +239,6 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetAutoPipelineEnabled = viewModel::setAutoPipelineEnabled,
             onOpenDownloadsAccess = viewModel::openDownloadsAllFilesAccess,
             onTermuxPermissionResult = viewModel::onTermuxPermissionResult,
-            onSetTermuxInstallViaAdbEnabled = viewModel::setTermuxInstallViaAdbEnabled,
             onToggleNotifications = viewModel::setNotificationsEnabled,
             onSendTestNotification = viewModel::sendTestNotification,
             onOpenInstallPermission = viewModel::openInstallPermissionSettings,
@@ -242,6 +246,7 @@ fun MainScreen(viewModel: ZipAppViewModel) {
             onSetWebDashboardEnabled = viewModel::setWebDashboardEnabled,
             onShareWebShortcut = viewModel::shareWebShortcut,
             onClearUsedZips = viewModel::clearUsedZips,
+            onDeleteArtificialZipInstalls = viewModel::deleteArtificialZipInstalls,
             onImportReposConf = viewModel::importReposConf,
             onExportReposConf = viewModel::exportReposConf,
             onMessage = viewModel::emitMessage,

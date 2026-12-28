@@ -2734,6 +2734,27 @@ object WidgetSyncEngine {
     }
   }
 
+  fun cancelDownload(context: Context, repoSlug: String): Boolean {
+    val appCtx = context.applicationContext
+    val dlKey = repoSlug.lowercase(Locale.US)
+    val wasActive = activeDownloads.remove(dlKey)
+    val snap = loadSnapshot(appCtx)
+    val updatedRepos = snap.repos.map { r ->
+      if (r.repoSlug.equals(repoSlug, ignoreCase = true)) {
+        r.copy(
+          stage = WidgetRepoStage.IDLE,
+          badgeText = "",
+          progressPercent = 0,
+          detailText = "Cancelled",
+        )
+      } else r
+    }
+    saveSnapshot(appCtx, snap.copy(repos = updatedRepos))
+    WidgetNotificationHelper.cancelRepoNotification(appCtx, repoSlug)
+    WidgetNotificationHelper.syncAppBadgeDot(appCtx)
+    return wasActive
+  }
+
   suspend fun downloadAndExtractRepo(
     context: Context,
     repoSlug: String,
@@ -2882,6 +2903,10 @@ object WidgetSyncEngine {
             FileOutputStream(partFile).use { output ->
               val buf = ByteArray(16 * 1024)
               while (true) {
+                if (dlKey !in activeDownloads) {
+                  partFile.delete()
+                  throw java.util.concurrent.CancellationException("Download cancelled for $repoSlug")
+                }
                 val read = input.read(buf)
                 if (read <= 0) break
                 output.write(buf, 0, read)

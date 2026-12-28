@@ -44,6 +44,7 @@ import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -106,6 +107,11 @@ fun BuildsTab(
   onOpenDownloadsAccess: () -> Unit,
   onOpenSettings: () -> Unit,
   onMessage: (String) -> Unit,
+  onCancelBuildOrDownload: (String) -> Unit = {},
+  onCancelTermuxBuild: () -> Unit = {},
+  onDeleteTermuxJob: (String) -> Unit = {},
+  onCancelInstallAll: () -> Unit = {},
+  onDeleteArtificialZipInstalls: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val statusColors = LocalStatusColors.current
@@ -173,19 +179,29 @@ fun BuildsTab(
     remember(latestTermuxJob?.builtApkPath) {
       latestTermuxJob?.builtApkPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.exists() && it.isFile }
     }
-  val isTermuxFailed = latestTermuxJob?.statusText?.startsWith("Failed", ignoreCase = true) == true
+  val isTermuxFailed =
+    latestTermuxJob?.let {
+      it.statusText.startsWith("Failed", ignoreCase = true) ||
+        it.statusText.startsWith("Cancelled", ignoreCase = true) ||
+        it.statusText.startsWith("Error", ignoreCase = true)
+    } == true
   val isTermuxReady =
     latestTermuxJob?.let {
       it.statusText.contains("APK ready", ignoreCase = true) ||
         it.statusText.startsWith("Built", ignoreCase = true) ||
         it.statusText.startsWith("Installed", ignoreCase = true)
     } == true
+  val isTermuxTerminal =
+    latestTermuxJob?.let {
+      isTermuxFailed ||
+        isTermuxReady ||
+        it.statusText.startsWith("Finished", ignoreCase = true) ||
+        it.statusText.startsWith("Cleaned", ignoreCase = true)
+    } == true
   val isTermuxRunning =
     latestTermuxJob != null &&
-      !isTermuxFailed &&
-      !isTermuxReady &&
-      termuxBuiltApkFile == null &&
-      !latestTermuxJob.statusText.startsWith("Finished", ignoreCase = true)
+      !isTermuxTerminal &&
+      termuxBuiltApkFile == null
 
   val hasActiveWork =
     state.widgetSnapshot.isSyncing ||
@@ -517,29 +533,43 @@ fun BuildsTab(
                     }
 
                     if (readyCount > 0 || state.isInstallingAll) {
-                      Button(
-                        onClick = onInstallAllReady,
-                        enabled = !state.isInstallingAll,
-                        modifier = Modifier.height(48.dp).testTag("install_all_ready_button"),
-                      ) {
-                        if (state.isInstallingAll) {
-                          CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                          )
-                        } else {
-                          Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        val buttonText =
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                          onClick = onInstallAllReady,
+                          enabled = !state.isInstallingAll,
+                          modifier = Modifier.height(48.dp).testTag("install_all_ready_button"),
+                        ) {
                           if (state.isInstallingAll) {
-                            if (state.installAllRemainingCount > 0) "Installing (${state.installAllRemainingCount})…"
-                            else "Installing…"
+                            CircularProgressIndicator(
+                              modifier = Modifier.size(16.dp),
+                              strokeWidth = 2.dp,
+                              color = MaterialTheme.colorScheme.onPrimary,
+                            )
                           } else {
-                            "Install All ($readyCount)"
+                            Icon(Icons.Outlined.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
                           }
-                        Text(buttonText, maxLines = 1)
+                          Spacer(modifier = Modifier.width(6.dp))
+                          val buttonText =
+                            if (state.isInstallingAll) {
+                              if (state.installAllRemainingCount > 0) "Installing (${state.installAllRemainingCount})…"
+                              else "Installing…"
+                            } else {
+                              "Install All ($readyCount)"
+                            }
+                          Text(buttonText, maxLines = 1)
+                        }
+
+                        if (state.isInstallingAll) {
+                          OutlinedButton(
+                            onClick = onCancelInstallAll,
+                            modifier = Modifier.height(48.dp).testTag("cancel_install_all_button"),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
+                          ) {
+                            Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Cancel", maxLines = 1)
+                          }
+                        }
                       }
                     }
                   }
@@ -564,11 +594,27 @@ fun BuildsTab(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(end = 8.dp),
                           )
-                          Text(
-                            text = "$pct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = statusColors.active,
-                          )
+                          Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                          ) {
+                            Text(
+                              text = "$pct%",
+                              style = MaterialTheme.typography.labelSmall,
+                              color = statusColors.active,
+                            )
+                            IconButton(
+                              onClick = { onCancelBuildOrDownload(primaryDownload.repoSlug) },
+                              modifier = Modifier.testTag("cancel_top_download_button"),
+                            ) {
+                              Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Cancel download",
+                                tint = statusColors.error,
+                                modifier = Modifier.size(18.dp),
+                              )
+                            }
+                          }
                         }
                         LinearProgressIndicator(
                           progress = { pct / 100f },
@@ -588,16 +634,34 @@ fun BuildsTab(
                     primaryBuild != null -> {
                       val pct = primaryBuild.progressPercent.coerceIn(0, 100)
                       Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                          text =
-                            if (primaryBuild.stage == WidgetRepoStage.QUEUED) "Queued · ${primaryBuild.repoSlug}"
-                            else "Building · ${primaryBuild.repoSlug}" +
-                              (if (primaryBuild.runNumber > 0) " #${primaryBuild.runNumber}" else ""),
-                          style = MaterialTheme.typography.labelMedium,
-                          color = MaterialTheme.colorScheme.onSurface,
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Text(
+                            text =
+                              if (primaryBuild.stage == WidgetRepoStage.QUEUED) "Queued · ${primaryBuild.repoSlug}"
+                              else "Building · ${primaryBuild.repoSlug}" +
+                                (if (primaryBuild.runNumber > 0) " #${primaryBuild.runNumber}" else ""),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                          )
+                          IconButton(
+                            onClick = { onCancelBuildOrDownload(primaryBuild.repoSlug) },
+                            modifier = Modifier.testTag("cancel_top_build_button"),
+                          ) {
+                            Icon(
+                              imageVector = Icons.Outlined.Close,
+                              contentDescription = "Cancel build",
+                              tint = statusColors.error,
+                              modifier = Modifier.size(18.dp),
+                            )
+                          }
+                        }
                         if (pct > 0) {
                           LinearProgressIndicator(
                             progress = { pct / 100f },
@@ -682,6 +746,13 @@ fun BuildsTab(
                     ) {
                       Text("Allow", maxLines = 1)
                     }
+                  } else {
+                    TextButton(
+                      onClick = onDeleteArtificialZipInstalls,
+                      modifier = Modifier.height(48.dp).testTag("builds_clean_artificial_button"),
+                    ) {
+                      Text("Clean Stale", maxLines = 1)
+                    }
                   }
                 }
               }
@@ -746,11 +817,46 @@ fun BuildsTab(
                         overflow = TextOverflow.Ellipsis,
                       )
                     }
-                    if (termuxBuiltApkFile != null) {
+                    if (isTermuxRunning) {
                       Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                       ) {
+                        OutlinedButton(
+                          onClick = onCancelTermuxBuild,
+                          modifier = Modifier.height(48.dp).testTag("builds_cancel_termux_button"),
+                          colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
+                        ) {
+                          Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                          Spacer(modifier = Modifier.width(4.dp))
+                          Text("Cancel", maxLines = 1)
+                        }
+                        IconButton(
+                          onClick = onOpenTermux,
+                          modifier = Modifier.testTag("builds_open_termux_button"),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Outlined.Terminal,
+                            contentDescription = "Open Termux window",
+                            modifier = Modifier.size(20.dp),
+                          )
+                        }
+                      }
+                    } else if (termuxBuiltApkFile != null) {
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                      ) {
+                        IconButton(
+                          onClick = { onDeleteTermuxJob(latestTermuxJob.id) },
+                          modifier = Modifier.testTag("builds_delete_termux_job_button"),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Delete job",
+                            modifier = Modifier.size(18.dp),
+                          )
+                        }
                         IconButton(
                           onClick = onOpenTermux,
                           modifier = Modifier.testTag("builds_open_termux_button"),
@@ -770,21 +876,27 @@ fun BuildsTab(
                           Text("Install", maxLines = 1)
                         }
                       }
-                    } else if (!state.exportFolderConfig.isPipelineReady) {
-                      FilledTonalButton(
-                        onClick = {
-                          pickApkLauncher.launch(arrayOf("*/*"))
-                        },
-                        modifier = Modifier.height(48.dp).testTag("builds_install_termux_apk_button"),
-                      ) {
-                        Text("Install APK", maxLines = 1)
-                      }
                     } else {
-                      OutlinedButton(
-                        onClick = onOpenTermux,
-                        modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+                      Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                       ) {
-                        Text("Termux", maxLines = 1)
+                        IconButton(
+                          onClick = { onDeleteTermuxJob(latestTermuxJob.id) },
+                          modifier = Modifier.testTag("builds_delete_termux_job_button"),
+                        ) {
+                          Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Delete job",
+                            modifier = Modifier.size(18.dp),
+                          )
+                        }
+                        OutlinedButton(
+                          onClick = onOpenTermux,
+                          modifier = Modifier.height(48.dp).testTag("builds_open_termux_button"),
+                        ) {
+                          Text("Termux", maxLines = 1)
+                        }
                       }
                     }
                   }
@@ -865,6 +977,7 @@ fun BuildsTab(
             }
           },
           onDownloadOrRetry = { onDownloadRepo(item.repoSlug) },
+          onCancel = { onCancelBuildOrDownload(item.repoSlug) },
           onOpenLogs = {
             if (item.htmlUrl.isNotBlank()) {
               runCatching {
@@ -1204,6 +1317,7 @@ private fun RepoBuildCard(
   item: RepoWidgetItem,
   onInstall: () -> Unit,
   onDownloadOrRetry: () -> Unit,
+  onCancel: () -> Unit,
   onOpenLogs: () -> Unit,
   onOpenInstalledVia: () -> Unit,
 ) {
@@ -1494,6 +1608,18 @@ private fun RepoBuildCard(
           }
 
           when {
+            showProgress -> {
+              OutlinedButton(
+                onClick = onCancel,
+                modifier = Modifier.height(48.dp).testTag("cancel_repo_${item.repoSlug}"),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColors.error),
+              ) {
+                Icon(Icons.Outlined.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("Cancel", maxLines = 1)
+              }
+            }
+
             isStagedApk -> {
               Button(
                 onClick = onInstall,

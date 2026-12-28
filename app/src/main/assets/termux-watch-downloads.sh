@@ -2,11 +2,10 @@
 # Termux AI Studio Export Pipeline:
 #   1) Reads new AI Studio / Android .zip exports from Download/ & TARGET_DIR
 #   2) Safely unzips them into $HOME/aw_builds/<stem> (unwrapping wrapper folders, repairing AIDL, keeping persistent keystore)
-#   3) Builds or extracts the APK and installs it directly via adb (`adb install -r -d -t`)
-#      (falling back to Archive Watcher's built-in installer when ADB is not connected)
+#   3) Builds or extracts the APK and hands it off to Archive Watcher's regular APK installer
 #
 # Usage:
-#   bash termux-watch-downloads.sh [TARGET_DIR] [--watch] [--no-adb] [--pkg=PACKAGE]
+#   bash termux-watch-downloads.sh [TARGET_DIR] [--watch] [--pkg=PACKAGE]
 # Example:
 #   bash termux-watch-downloads.sh /storage/emulated/0/Download/ai-studio --watch
 
@@ -16,12 +15,10 @@ DOWNLOADS_DIR="${DOWNLOADS_DIR:-/storage/emulated/0/Download}"
 TARGET_DIR="/storage/emulated/0/Download/ai-studio"
 WATCH_MODE=0
 RETURN_PKG="com.aistudio.archivewatcher.zpvktm"
-AW_INSTALL_VIA_ADB="${AW_INSTALL_VIA_ADB:-1}"
 
 for arg in "$@"; do
   case "$arg" in
     --watch) WATCH_MODE=1 ;;
-    --no-adb) AW_INSTALL_VIA_ADB=0 ;;
     --pkg=*) RETURN_PKG="${arg#--pkg=}" ;;
     *)
       if [ -n "$arg" ]; then
@@ -81,53 +78,6 @@ write_status() {
     mv -f "$STATUS_FILE.tmp" "$STATUS_FILE" 2>/dev/null || true
 }
 
-resolve_adb_serial() {
-  if ! command -v adb >/dev/null 2>&1; then
-    command -v pkg >/dev/null 2>&1 && pkg install -y android-tools >/dev/null 2>&1 || true
-  fi
-  command -v adb >/dev/null 2>&1 || return 1
-  local serial=""
-  serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
-  if [ -z "$serial" ] && [ -f "$HOME/.archivewatcher/adb_target" ]; then
-    local saved_target
-    saved_target="$(tr -d '[:space:]' < "$HOME/.archivewatcher/adb_target" 2>/dev/null || true)"
-    if [ -n "$saved_target" ]; then
-      if command -v timeout >/dev/null 2>&1; then
-        timeout 5 adb connect "$saved_target" >/dev/null 2>&1 || true
-      else
-        adb connect "$saved_target" >/dev/null 2>&1 || true
-      fi
-      serial="$(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1; exit}' || true)"
-    fi
-  fi
-  [ -n "$serial" ] || return 1
-  printf '%s' "$serial"
-}
-
-install_apk_via_adb() {
-  local apk_path="${1:-}" slug="${2:-app}" log_file="${3:-}"
-  [ "${AW_INSTALL_VIA_ADB:-1}" = "1" ] || return 1
-  [ -n "$apk_path" ] && [ -f "$apk_path" ] || return 1
-  local serial=""
-  serial="$(resolve_adb_serial || true)"
-  if [ -z "$serial" ]; then
-    [ -n "$log_file" ] && echo "[ArchiveWatcher] No online ADB device; falling back to Archive Watcher installer." >>"$log_file"
-    return 1
-  fi
-  write_status INSTALLING "$slug" "Installing via ADB ($serial)…"
-  local adb_out="" adb_rc=0
-  adb_out="$(adb -s "$serial" install -r -d -t "$apk_path" 2>&1)" || adb_rc=$?
-  [ -n "$log_file" ] && printf '[ArchiveWatcher] adb -s %s install -r -d -t %s\n%s\n' "$serial" "$apk_path" "$adb_out" >>"$log_file"
-  if [ "$adb_rc" -eq 0 ] && ! printf '%s\n' "$adb_out" | grep -qE '^Failure \['; then
-    ADB_SERIAL_USED="$serial"
-    case "$serial" in
-      *:*) printf '%s\n' "$serial" > "$HOME/.archivewatcher/adb_target" 2>/dev/null || true ;;
-    esac
-    return 0
-  fi
-  return 1
-}
-
 sync_persistent_keystore() {
   local src_root="${1:-}"
   local shared_ks="$HOME/.archivewatcher/shared-debug.keystore"
@@ -166,16 +116,8 @@ process_apk_zip() {
     local dest_apk="$BUILT_DIR/${stem}.apk"
     cp -f "$best_apk" "$dest_apk.tmp" && mv -f "$dest_apk.tmp" "$dest_apk"
     rm -rf "$tmp_dir"
-    ADB_SERIAL_USED=""
-    if install_apk_via_adb "$dest_apk" "$stem" "$log_file"; then
-      write_status DONE "$stem" "ADB_INSTALLED:$dest_apk"
-      echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $dest_apk"
-      LAST_PRODUCED_ADB=1
-    else
-      write_status DONE "$stem" "$dest_apk"
-      echo "[ArchiveWatcher] Ready APK: $dest_apk"
-      LAST_PRODUCED_ADB=0
-    fi
+    write_status DONE "$stem" "$dest_apk"
+    echo "[ArchiveWatcher] Ready APK: $dest_apk"
     return 0
   fi
   rm -rf "$tmp_dir"
@@ -378,16 +320,8 @@ process_gradle_zip() {
     rm -f "$BUILT_DIR/${stem}-"*"-debug.apk" "$BUILT_DIR/${stem}-debug.apk" "$dest_apk.tmp" 2>/dev/null || true
     cp -f "$built_apk" "$dest_apk.tmp" && mv -f "$dest_apk.tmp" "$dest_apk"
     rm -rf "$work_dir"
-    ADB_SERIAL_USED=""
-    if install_apk_via_adb "$dest_apk" "$stem" "$log_file"; then
-      write_status DONE "$stem" "ADB_INSTALLED:$dest_apk"
-      echo "[ArchiveWatcher] Installed via ADB ($ADB_SERIAL_USED): $dest_apk (code=$NEXT_VC)"
-      LAST_PRODUCED_ADB=1
-    else
-      write_status DONE "$stem" "$dest_apk"
-      echo "[ArchiveWatcher] Built APK ready: $dest_apk (code=$NEXT_VC)"
-      LAST_PRODUCED_ADB=0
-    fi
+    write_status DONE "$stem" "$dest_apk"
+    echo "[ArchiveWatcher] Built APK ready: $dest_apk (code=$NEXT_VC)"
     return 0
   fi
   rm -rf "$work_dir"
@@ -445,14 +379,13 @@ sweep_once() {
           has_primary_apk=1
         fi
 
-        LAST_PRODUCED_ADB=0
         if [ "$has_primary_apk" -eq 1 ]; then
-          if process_apk_zip "$dest_zip" "$stem" && [ "$LAST_PRODUCED_ADB" -eq 0 ]; then
+          if process_apk_zip "$dest_zip" "$stem"; then
             fallback_wake_count=$((fallback_wake_count + 1))
           fi
         elif [ "$has_gradle" -eq 1 ]; then
           if process_gradle_zip "$dest_zip" "$stem"; then
-            [ "$LAST_PRODUCED_ADB" -eq 0 ] && fallback_wake_count=$((fallback_wake_count + 1))
+            fallback_wake_count=$((fallback_wake_count + 1))
           else
             write_status ERROR "$stem" "Termux build failed for $base — check ArchiveWatcher_Built/last_build.log"
           fi

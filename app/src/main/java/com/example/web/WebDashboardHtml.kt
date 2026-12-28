@@ -149,6 +149,7 @@ internal object WebDashboardHtml {
       <a href="/api/shortcut?os=linux" download="ArchiveWatcher.sh" style="text-decoration:none;"><button type="button" class="tonal" title="Download Linux one-click launcher">Linux Shortcut</button></a>
       <button id="syncBtn" class="primary">Sync Now</button>
       <button id="sweepBtn" class="tonal">Sweep Downloads</button>
+      <button id="cleanBtn" class="tonal">Clean Stale</button>
     </div>
   </div>
 
@@ -337,6 +338,11 @@ function renderRepos(state) {
     sel.addEventListener('change', () => postAction('/api/actions/repo-variant', { slug: repo.repoSlug, variant: sel.value }));
     actions.appendChild(sel);
 
+    if (repo.stage === 'downloading' || repo.stage === 'building' || repo.stage === 'queued') {
+      const cancelBtn = el('button', 'danger', 'Cancel');
+      cancelBtn.addEventListener('click', () => postAction('/api/actions/cancel', { slug: repo.repoSlug }));
+      actions.appendChild(cancelBtn);
+    }
     if (repo.stage === 'ready' && repo.downloadUrl) {
       const dlBtn = el('button', 'tonal', 'Download');
       dlBtn.addEventListener('click', () => postAction('/api/actions/download', { slug: repo.repoSlug }));
@@ -380,11 +386,32 @@ function renderTermux(state) {
     left.appendChild(el('div', 'item-title', job.projectName || job.zipName || 'Build'));
     left.appendChild(el('div', 'item-detail', (job.statusText || '') + (job.triggeredAtMs ? ' · ' + fmtTime(job.triggeredAtMs) : '')));
     top.appendChild(left);
+    const jobActions = el('div', 'item-actions');
+    const st = (job.statusText || '').toLowerCase();
+    const isStoppedOrDone = !!job.builtApkPath ||
+      st.startsWith('finished') ||
+      st.startsWith('built') ||
+      st.startsWith('installed') ||
+      st.startsWith('failed') ||
+      st.startsWith('error') ||
+      st.startsWith('cancelled') ||
+      st.startsWith('cleaned') ||
+      st.includes('apk ready');
     if (job.builtApkPath) {
       const inst = el('button', 'primary', 'Install');
       inst.addEventListener('click', () => postAction('/api/actions/install', { slug: job.projectName, apkPath: job.builtApkPath }));
-      top.appendChild(inst);
+      jobActions.appendChild(inst);
     }
+    if (!isStoppedOrDone) {
+      const cancelJobBtn = el('button', 'danger', 'Cancel');
+      cancelJobBtn.addEventListener('click', () => postAction('/api/actions/cancel-termux', { clearQueue: false }));
+      jobActions.appendChild(cancelJobBtn);
+    } else if (job.id) {
+      const delJobBtn = el('button', 'danger', 'Delete');
+      delJobBtn.addEventListener('click', () => postAction('/api/actions/clear-termux-job', { jobId: job.id }));
+      jobActions.appendChild(delJobBtn);
+    }
+    top.appendChild(jobActions);
     item.appendChild(top);
     list.appendChild(item);
   }
@@ -445,6 +472,7 @@ async function refreshState() {
 
 document.getElementById('syncBtn').addEventListener('click', () => postAction('/api/actions/sync'));
 document.getElementById('sweepBtn').addEventListener('click', () => postAction('/api/actions/export-sweep'));
+document.getElementById('cleanBtn').addEventListener('click', () => postAction('/api/actions/clean-artificial-zips'));
 document.getElementById('clearActivityBtn').addEventListener('click', () => postAction('/api/actions/clear-activity'));
 document.getElementById('pollSelect').addEventListener('change', (e) => {
   postAction('/api/actions/set-poll-interval', { seconds: Number(e.target.value) });
